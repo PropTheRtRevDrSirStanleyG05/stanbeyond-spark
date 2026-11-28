@@ -1,0 +1,12 @@
+[package]
+name = "sprite-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Built-in sprite editor for the STANBEYOND Spark: pixel canvas, palette, tools, undo, animation frames, PNG export (launch-competitiveness item 19)"
+
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

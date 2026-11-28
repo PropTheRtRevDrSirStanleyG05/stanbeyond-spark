@@ -1,0 +1,17 @@
+[package]
+name = "netcode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "STANBEYOND Spark item 10: GGPO-style rollback netcode (2 players, UDP, fixed 1/60 s tick)"
+
+[dependencies]
+# The rollback core itself is std-only (no new external crates).
+# engine-core + physics are in-workspace deps used only by the
+# real-scene adapter (scene_adapter.rs); the core (input / checksum /
+# rollback / transport / session) never touches them.
+engine-core = { path = "../engine-core" }
+physics = { path = "../physics" }
+# world-streaming supplies the chunk grid the interest filter uses as
+# its coarse spatial partition (item 56). No other new dependency.
+world-streaming = { path = "../world-streaming" }

@@ -1,0 +1,516 @@
+{
+  "format": "stanbeyond-1",
+  "name": "Asteroid Alley",
+  "version": "0.1.0",
+  "scenes": [
+    {
+      "name": "Alley",
+      "objects": [
+        {
+          "id": "obj-ship",
+          "name": "Ship",
+          "kind": "sprite2d",
+          "asset": "sprites/ship.png",
+          "position": {
+            "x": 0.0,
+            "y": -3.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          },
+          "visible": true,
+          "physics": {
+            "enabled": true,
+            "is_static": false,
+            "mass_kg": 1.0,
+            "friction": 0.5,
+            "restitution": 0.1,
+            "gravity_scale": 0.0,
+            "ccd": true,
+            "shape": "box"
+          },
+          "behaviours": {
+            "platformer": false,
+            "top_down_movement": true,
+            "draggable": false,
+            "physics": false,
+            "tween": false,
+            "pathfinding": false
+          },
+          "light": null,
+          "material": {
+            "kind": "pbr",
+            "base_colour": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.8,
+            "emissive_strength": 0.0
+          },
+          "auto_collider": {
+            "enabled": true,
+            "picked": null,
+            "manual_override": null
+          }
+        },
+        {
+          "id": "obj-asteroid-1",
+          "name": "Asteroid 1",
+          "kind": "sprite2d",
+          "asset": "sprites/asteroid.png",
+          "position": {
+            "x": -3.0,
+            "y": 2.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          },
+          "visible": true,
+          "physics": {
+            "enabled": true,
+            "is_static": false,
+            "mass_kg": 3.0,
+            "friction": 0.5,
+            "restitution": 0.1,
+            "gravity_scale": 0.0,
+            "ccd": true,
+            "shape": "sphere"
+          },
+          "behaviours": {
+            "platformer": false,
+            "top_down_movement": false,
+            "draggable": false,
+            "physics": false,
+            "tween": false,
+            "pathfinding": false
+          },
+          "light": null,
+          "material": {
+            "kind": "pbr",
+            "base_colour": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.8,
+            "emissive_strength": 0.0
+          },
+          "auto_collider": {
+            "enabled": true,
+            "picked": null,
+            "manual_override": null
+          }
+        },
+        {
+          "id": "obj-asteroid-2",
+          "name": "Asteroid 2",
+          "kind": "sprite2d",
+          "asset": "sprites/asteroid.png",
+          "position": {
+            "x": 0.0,
+            "y": 4.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          },
+          "visible": true,
+          "physics": {
+            "enabled": true,
+            "is_static": false,
+            "mass_kg": 3.0,
+            "friction": 0.5,
+            "restitution": 0.1,
+            "gravity_scale": 0.0,
+            "ccd": true,
+            "shape": "sphere"
+          },
+          "behaviours": {
+            "platformer": false,
+            "top_down_movement": false,
+            "draggable": false,
+            "physics": false,
+            "tween": false,
+            "pathfinding": false
+          },
+          "light": null,
+          "material": {
+            "kind": "pbr",
+            "base_colour": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.8,
+            "emissive_strength": 0.0
+          },
+          "auto_collider": {
+            "enabled": true,
+            "picked": null,
+            "manual_override": null
+          }
+        },
+        {
+          "id": "obj-asteroid-3",
+          "name": "Asteroid 3",
+          "kind": "sprite2d",
+          "asset": "sprites/asteroid.png",
+          "position": {
+            "x": 3.5,
+            "y": 1.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          },
+          "visible": true,
+          "physics": {
+            "enabled": true,
+            "is_static": false,
+            "mass_kg": 3.0,
+            "friction": 0.5,
+            "restitution": 0.1,
+            "gravity_scale": 0.0,
+            "ccd": true,
+            "shape": "sphere"
+          },
+          "behaviours": {
+            "platformer": false,
+            "top_down_movement": false,
+            "draggable": false,
+            "physics": false,
+            "tween": false,
+            "pathfinding": false
+          },
+          "light": null,
+          "material": {
+            "kind": "pbr",
+            "base_colour": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.8,
+            "emissive_strength": 0.0
+          },
+          "auto_collider": {
+            "enabled": true,
+            "picked": null,
+            "manual_override": null
+          }
+        },
+        {
+          "id": "obj-bullet",
+          "name": "Bullet",
+          "kind": "sprite2d",
+          "asset": "sprites/bullet.png",
+          "position": {
+            "x": 0.0,
+            "y": -2.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 0.3,
+            "y": 0.3,
+            "z": 1.0
+          },
+          "visible": true,
+          "physics": {
+            "enabled": true,
+            "is_static": false,
+            "mass_kg": 1.0,
+            "friction": 0.5,
+            "restitution": 0.1,
+            "gravity_scale": 0.0,
+            "ccd": true,
+            "shape": "sphere"
+          },
+          "behaviours": {
+            "platformer": false,
+            "top_down_movement": false,
+            "draggable": false,
+            "physics": false,
+            "tween": false,
+            "pathfinding": false
+          },
+          "light": null,
+          "material": {
+            "kind": "pbr",
+            "base_colour": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.8,
+            "emissive_strength": 0.0
+          },
+          "auto_collider": {
+            "enabled": true,
+            "picked": null,
+            "manual_override": null
+          }
+        }
+      ],
+      "events": [
+        {
+          "when": "on_collision",
+          "when_arg": "Bullet,Asteroid",
+          "condition": "is_visible",
+          "condition_arg": null,
+          "action": "destroy_object",
+          "action_target": "Asteroid",
+          "action_arg": null,
+          "enabled": true
+        },
+        {
+          "when": "on_collision",
+          "when_arg": "Bullet,Asteroid",
+          "condition": "is_visible",
+          "condition_arg": null,
+          "action": "add_score",
+          "action_target": "Asteroid",
+          "action_arg": "25",
+          "enabled": true
+        }
+      ],
+      "background": [
+        0.02,
+        0.02,
+        0.08
+      ],
+      "lighting_quality": "auto",
+      "frame_gen": "auto"
+    }
+  ],
+  "input_bindings": {
+    "profiles": [
+      {
+        "name": "Default",
+        "bindings": [
+          {
+            "action": "move_up",
+            "input": {
+              "key": "W"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_up",
+            "input": {
+              "key": "ArrowUp"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_up",
+            "input": {
+              "gamepad_axis": [
+                "LeftStickY",
+                -1
+              ]
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_down",
+            "input": {
+              "key": "S"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_down",
+            "input": {
+              "key": "ArrowDown"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_down",
+            "input": {
+              "gamepad_axis": [
+                "LeftStickY",
+                1
+              ]
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_left",
+            "input": {
+              "key": "A"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_left",
+            "input": {
+              "key": "ArrowLeft"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_left",
+            "input": {
+              "gamepad_axis": [
+                "LeftStickX",
+                -1
+              ]
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_right",
+            "input": {
+              "key": "D"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_right",
+            "input": {
+              "key": "ArrowRight"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_right",
+            "input": {
+              "gamepad_axis": [
+                "LeftStickX",
+                1
+              ]
+            },
+            "device_id": null
+          },
+          {
+            "action": "jump",
+            "input": {
+              "key": "Space"
+            },
+            "device_id": null
+          },
+          {
+            "action": "jump",
+            "input": {
+              "gamepad_button": "A"
+            },
+            "device_id": null
+          },
+          {
+            "action": "jump",
+            "input": {
+              "touch": "VirtualJump"
+            },
+            "device_id": null
+          },
+          {
+            "action": "interact",
+            "input": {
+              "key": "E"
+            },
+            "device_id": null
+          },
+          {
+            "action": "interact",
+            "input": {
+              "gamepad_button": "X"
+            },
+            "device_id": null
+          },
+          {
+            "action": "interact",
+            "input": {
+              "touch": "VirtualInteract"
+            },
+            "device_id": null
+          },
+          {
+            "action": "attack",
+            "input": {
+              "mouse_button": "Left"
+            },
+            "device_id": null
+          },
+          {
+            "action": "attack",
+            "input": {
+              "gamepad_button": "B"
+            },
+            "device_id": null
+          },
+          {
+            "action": "pause",
+            "input": {
+              "key": "Escape"
+            },
+            "device_id": null
+          },
+          {
+            "action": "pause",
+            "input": {
+              "key": "P"
+            },
+            "device_id": null
+          },
+          {
+            "action": "pause",
+            "input": {
+              "gamepad_button": "Start"
+            },
+            "device_id": null
+          }
+        ]
+      }
+    ],
+    "active_profile": "Default"
+  },
+  "gdevelop_compat": {
+    "layouts": [],
+    "properties": {
+      "name": "Asteroid Alley",
+      "version": "5.0.0"
+    }
+  }
+}

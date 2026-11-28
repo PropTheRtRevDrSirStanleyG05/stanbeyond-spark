@@ -1,0 +1,524 @@
+//! Core navmesh types: points, rects, triangles, errors, dropdown enums.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BinaryHeap, HashMap};
+use std::cmp::Ordering;
+
+/// A point on the XZ ground plane.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Vec2 {
+    pub x: f32,
+    pub z: f32,
+}
+
+impl Vec2 {
+    pub fn new(x: f32, z: f32) -> Self {
+        Self { x, z }
+    }
+
+    pub fn distance(self, other: Vec2) -> f32 {
+        ((self.x - other.x).powi(2) + (self.z - other.z).powi(2)).sqrt()
+    }
+
+    pub fn sub(self, other: Vec2) -> Vec2 {
+        Vec2::new(self.x - other.x, self.z - other.z)
+    }
+}
+
+/// An axis-aligned rectangle on the XZ plane.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Rect {
+    pub min_x: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_z: f32,
+}
+
+impl Rect {
+    pub fn new(min_x: f32, min_z: f32, max_x: f32, max_z: f32) -> Self {
+        debug_assert!(max_x >= min_x && max_z >= min_z, "inverted rect");
+        Self { min_x, min_z, max_x, max_z }
+    }
+
+    pub fn width(&self) -> f32 {
+        self.max_x - self.min_x
+    }
+
+    pub fn depth(&self) -> f32 {
+        self.max_z - self.min_z
+    }
+
+    pub fn contains(&self, p: Vec2) -> bool {
+        p.x >= self.min_x && p.x <= self.max_x && p.z >= self.min_z && p.z <= self.max_z
+    }
+
+    /// Inflate by `amount` on every side (agent-radius clearance).
+    pub fn inflated(&self, amount: f32) -> Rect {
+        Rect::new(
+            self.min_x - amount,
+            self.min_z - amount,
+            self.max_x + amount,
+            self.max_z + amount,
+        )
+    }
+
+    /// True when the two rects overlap with positive area.
+    pub fn overlaps(&self, other: &Rect) -> bool {
+        self.min_x < other.max_x
+            && self.max_x > other.min_x
+            && self.min_z < other.max_z
+            && self.max_z > other.min_z
+    }
+}
+
+/// Dropdown-friendly agent-size presets. The builder inflates obstacles
+/// by the radius and sizes grid cells to the diameter.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentRadiusPreset {
+    /// Small creature / child NPC — radius 0.3 m.
+    Small,
+    /// Human-sized character — radius 0.5 m (default).
+    Medium,
+    /// Large creature / vehicle — radius 0.8 m.
+    Large,
+    /// Explicit radius in metres (must be > 0).
+    Custom { radius: f32 },
+}
+
+impl Default for AgentRadiusPreset {
+    fn default() -> Self {
+        AgentRadiusPreset::Medium
+    }
+}
+
+impl AgentRadiusPreset {
+    pub fn radius(&self) -> f32 {
+        match self {
+            AgentRadiusPreset::Small => 0.3,
+            AgentRadiusPreset::Medium => 0.5,
+            AgentRadiusPreset::Large => 0.8,
+            AgentRadiusPreset::Custom { radius } => radius.max(0.05),
+        }
+    }
+
+    /// Dropdown labels in editor order.
+    pub fn dropdown_options() -> &'static [&'static str] {
+        &["Small (0.3 m)", "Medium (0.5 m)", "Large (0.8 m)", "Custom"]
+    }
+}
+
+/// Terrain cost kind of a navmesh triangle. A* multiplies the step
+/// distance by the triangle's cost, so paths prefer cheap terrain.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AreaKind {
+    /// Normal ground, cost multiplier 1.0.
+    Walkable,
+    /// Rough ground (mud, rubble), cost multiplier 2.0.
+    Rough,
+    /// Slow ground (deep water, thick snow), cost multiplier 4.0.
+    Slow,
+}
+
+impl AreaKind {
+    pub fn cost_multiplier(self) -> f32 {
+        match self {
+            AreaKind::Walkable => 1.0,
+            AreaKind::Rough => 2.0,
+            AreaKind::Slow => 4.0,
+        }
+    }
+}
+
+/// One walkable triangle of the navmesh.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Triangle {
+    /// Indices into [`NavMesh::vertices`].
+    pub verts: [u32; 3],
+    /// Precomputed centroid (used as the A* node position).
+    pub centroid: Vec2,
+    /// Terrain kind / traversal cost of this triangle.
+    pub area: AreaKind,
+}
+
+/// A generated navmesh: vertices, triangles, and edge adjacency.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NavMesh {
+    pub vertices: Vec<Vec2>,
+    pub triangles: Vec<Triangle>,
+    /// `neighbours[i]` = indices of triangles sharing an edge with `i`.
+    pub neighbours: Vec<Vec<usize>>,
+    /// Obstacles inflated by the agent radius (used by line-of-sight
+    /// smoothing, so smoothed paths never clip a corner).
+    pub inflated_obstacles: Vec<Rect>,
+    /// Bounds the mesh was built from.
+    pub bounds: Rect,
+    /// Agent radius the mesh was built for.
+    pub agent_radius: f32,
+}
+
+impl NavMesh {
+    /// Triangle containing `p`, or `None` when `p` is on blocked ground.
+    pub fn triangle_containing(&self, p: Vec2) -> Option<usize> {
+        self.triangles.iter().position(|t| {
+            let a = self.vertices[t.verts[0] as usize];
+            let b = self.vertices[t.verts[1] as usize];
+            let c = self.vertices[t.verts[2] as usize];
+            point_in_triangle(p, a, b, c)
+        })
+    }
+
+    /// Nearest triangle centroid to `p` (used when `p` itself is on
+    /// blocked ground: the agent starts from the closest walkable spot).
+    pub fn nearest_triangle(&self, p: Vec2) -> Option<usize> {
+        self.triangles
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                a.centroid
+                    .distance(p)
+                    .partial_cmp(&b.centroid.distance(p))
+                    .unwrap_or(Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// A* from `start` to `goal`, returning a smoothed waypoint list
+    /// (start point, intermediate waypoints, goal point).
+    ///
+    /// Errors are values, never panics: an unreachable goal, a start
+    /// with no walkable ground anywhere, or an empty mesh all return
+    /// [`NavmeshError`].
+    pub fn find_path(&self, start: Vec2, goal: Vec2) -> Result<Vec<Vec2>, NavmeshError> {
+        if self.triangles.is_empty() {
+            return Err(NavmeshError::NoWalkableArea);
+        }
+        if start.distance(goal) < 1e-6 {
+            return Ok(vec![start]);
+        }
+        let start_tri = self
+            .triangle_containing(start)
+            .or_else(|| self.nearest_triangle(start))
+            .ok_or(NavmeshError::NoWalkableArea)?;
+        // The goal must be on walkable ground: a goal inside an
+        // obstacle (or sealed off from it) is unreachable, not
+        // silently snapped to somewhere else.
+        let goal_tri = self
+            .triangle_containing(goal)
+            .ok_or(NavmeshError::GoalUnreachable { goal })?;
+
+        let tri_path = astar(self, start_tri, goal_tri).ok_or(NavmeshError::NoPath {
+            start,
+            goal,
+        })?;
+
+        // Raw waypoints: start, then each triangle centroid, then goal.
+        let mut raw: Vec<Vec2> = Vec::with_capacity(tri_path.len() + 2);
+        raw.push(start);
+        for &t in &tri_path {
+            raw.push(self.triangles[t].centroid);
+        }
+        raw.push(goal);
+        Ok(smooth_path(&raw, &self.inflated_obstacles))
+    }
+}
+
+/// Errors from navmesh building / pathfinding. All are plain values;
+/// `find_path` never panics on bad input.
+#[derive(Debug, Clone, PartialEq, thiserror::Error, Serialize, Deserialize)]
+pub enum NavmeshError {
+    #[error("no walkable area: the bounds are fully blocked or empty")]
+    NoWalkableArea,
+    #[error("goal {goal:?} is on blocked ground and cannot be reached")]
+    GoalUnreachable { goal: Vec2 },
+    #[error("no path exists from {start:?} to {goal:?}: the goal is sealed off by obstacles")]
+    NoPath { start: Vec2, goal: Vec2 },
+    #[error("invalid navmesh config: {0}")]
+    InvalidConfig(String),
+}
+
+fn point_in_triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
+    // Barycentric test with a small epsilon so shared edges count.
+    let v0 = c.sub(a);
+    let v1 = b.sub(a);
+    let v2 = p.sub(a);
+    let den = v0.x * v1.z - v1.x * v0.z;
+    if den.abs() < 1e-9 {
+        return false;
+    }
+    let u = (v2.x * v1.z - v1.x * v2.z) / den;
+    let v = (v0.x * v2.z - v2.x * v0.z) / den;
+    let eps = -1e-4;
+    u >= eps && v >= eps && u + v <= 1.0 - eps
+}
+
+/// A* over triangle centroids. `heuristic` is straight-line distance
+/// to the goal triangle's centroid (admissible: no step can cost less
+/// than the straight line, since multipliers are >= 1).
+fn astar(mesh: &NavMesh, start: usize, goal: usize) -> Option<Vec<usize>> {
+    #[derive(PartialEq)]
+    struct Node {
+        f: f32,
+        idx: usize,
+    }
+    impl Eq for Node {}
+    impl PartialOrd for Node {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            // Reverse for a min-heap; break ties by lower index so the
+            // result is deterministic.
+            other
+                .f
+                .partial_cmp(&self.f)
+                .map(|o| o.then_with(|| self.idx.cmp(&other.idx)))
+        }
+    }
+    impl Ord for Node {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.partial_cmp(other).unwrap_or(Ordering::Equal)
+        }
+    }
+
+    let goal_pos = mesh.triangles[goal].centroid;
+    let mut open: BinaryHeap<Node> = BinaryHeap::new();
+    let mut g_score: HashMap<usize, f32> = HashMap::new();
+    let mut came_from: HashMap<usize, usize> = HashMap::new();
+    g_score.insert(start, 0.0);
+    open.push(Node {
+        f: mesh.triangles[start].centroid.distance(goal_pos),
+        idx: start,
+    });
+
+    while let Some(Node { idx, .. }) = open.pop() {
+        if idx == goal {
+            let mut path = vec![goal];
+            let mut cur = goal;
+            while let Some(&prev) = came_from.get(&cur) {
+                path.push(prev);
+                cur = prev;
+            }
+            path.reverse();
+            return Some(path);
+        }
+        let cur_g = *g_score.get(&idx).unwrap_or(&f32::INFINITY);
+        let cur_pos = mesh.triangles[idx].centroid;
+        for &nb in &mesh.neighbours[idx] {
+            let nb_tri = &mesh.triangles[nb];
+            let step = cur_pos.distance(nb_tri.centroid) * nb_tri.area.cost_multiplier();
+            let tentative = cur_g + step;
+            if tentative < *g_score.get(&nb).unwrap_or(&f32::INFINITY) {
+                g_score.insert(nb, tentative);
+                came_from.insert(nb, idx);
+                let f = tentative + nb_tri.centroid.distance(goal_pos);
+                open.push(Node { f, idx: nb });
+            }
+        }
+    }
+    None
+}
+
+/// Greedy line-of-sight smoothing: from each kept waypoint, jump to
+/// the furthest later waypoint visible (segment clears every inflated
+/// obstacle). Never moves a waypoint — only drops redundant ones — so
+/// the smoothed path stays on walkable ground.
+fn smooth_path(raw: &[Vec2], obstacles: &[Rect]) -> Vec<Vec2> {
+    if raw.len() <= 2 {
+        return raw.to_vec();
+    }
+    let mut out = vec![raw[0]];
+    let mut i = 0;
+    while i < raw.len() - 1 {
+        let mut furthest = i + 1;
+        for j in (i + 2..raw.len()).rev() {
+            if line_of_sight(raw[i], raw[j], obstacles) {
+                furthest = j;
+                break;
+            }
+        }
+        out.push(raw[furthest]);
+        i = furthest;
+    }
+    out
+}
+
+/// True when the segment `a..b` does not cross any obstacle rect.
+/// Touching a rect edge counts as blocked (the agent has radius).
+pub fn line_of_sight(a: Vec2, b: Vec2, obstacles: &[Rect]) -> bool {
+    !obstacles.iter().any(|r| segment_hits_rect(a, b, r))
+}
+
+fn segment_hits_rect(a: Vec2, b: Vec2, r: &Rect) -> bool {
+    if r.contains(a) || r.contains(b) {
+        return true;
+    }
+    // Slab test: parametric t range where the segment is inside the
+    // rect's x-slab and z-slab simultaneously.
+    let dx = b.x - a.x;
+    let dz = b.z - a.z;
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for (p, d, lo, hi) in [(a.x, dx, r.min_x, r.max_x), (a.z, dz, r.min_z, r.max_z)] {
+        if d.abs() < 1e-9 {
+            if p < lo || p > hi {
+                return false;
+            }
+        } else {
+            let mut ta = (lo - p) / d;
+            let mut tb = (hi - p) / d;
+            if ta > tb {
+                std::mem::swap(&mut ta, &mut tb);
+            }
+            t0 = t0.max(ta);
+            t1 = t1.min(tb);
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+    t0 <= 1.0 && t1 >= 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_mesh() -> NavMesh {
+        crate::NavmeshBuilder::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn open_ground_straight_path_is_short() {
+        let mesh = open_mesh();
+        let path = mesh.find_path(Vec2::new(1.0, 1.0), Vec2::new(9.0, 9.0)).unwrap();
+        // Smoothed: just start + goal (direct line of sight).
+        assert_eq!(path.len(), 2, "path: {path:?}");
+        assert_eq!(path[0], Vec2::new(1.0, 1.0));
+        assert_eq!(path[1], Vec2::new(9.0, 9.0));
+    }
+
+    #[test]
+    fn path_routes_around_a_blocking_obstacle() {
+        // A wall across the middle, with a gap on the left side only.
+        let mesh = crate::NavmeshBuilder::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+            .obstacle(Rect::new(3.0, 4.0, 10.0, 6.0))
+            .build()
+            .unwrap();
+        let path = mesh.find_path(Vec2::new(5.0, 1.0), Vec2::new(5.0, 9.0)).unwrap();
+        // Every waypoint must clear the inflated wall (inflated by 0.5).
+        let wall = Rect::new(3.0, 4.0, 10.0, 6.0).inflated(0.5);
+        for w in &path {
+            assert!(!wall.contains(*w), "waypoint {w:?} inside inflated wall");
+        }
+        // And every leg must clear it too.
+        for leg in path.windows(2) {
+            assert!(
+                line_of_sight(leg[0], leg[1], &[wall]),
+                "leg {leg:?} crosses the wall"
+            );
+        }
+        // The route must actually go around the left end (x < 3).
+        assert!(path.iter().any(|w| w.x < 3.0), "path never went around: {path:?}");
+        assert!(path.len() >= 3, "path should detour: {path:?}");
+    }
+
+    #[test]
+    fn unreachable_goal_returns_clean_error_not_panic() {
+        // Goal sealed inside a ring of obstacles (goal cell blocked).
+        let mesh = crate::NavmeshBuilder::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+            .obstacle(Rect::new(4.0, 4.0, 6.0, 6.0))
+            .build()
+            .unwrap();
+        let err = mesh
+            .find_path(Vec2::new(1.0, 1.0), Vec2::new(5.0, 5.0))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            NavmeshError::GoalUnreachable {
+                goal: Vec2::new(5.0, 5.0)
+            }
+        );
+    }
+
+    #[test]
+    fn sealed_off_goal_with_walkable_ground_returns_no_path() {
+        // Goal on walkable ground but walled off by a full barrier.
+        let mesh = crate::NavmeshBuilder::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+            .obstacle(Rect::new(0.0, 4.0, 10.0, 6.0))
+            .build()
+            .unwrap();
+        let err = mesh
+            .find_path(Vec2::new(5.0, 1.0), Vec2::new(5.0, 9.0))
+            .unwrap_err();
+        assert!(
+            matches!(err, NavmeshError::NoPath { .. }),
+            "expected NoPath, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn fully_blocked_bounds_reports_no_walkable_area() {
+        let mesh = crate::NavmeshBuilder::new(Rect::new(0.0, 0.0, 4.0, 4.0))
+            .obstacle(Rect::new(0.0, 0.0, 4.0, 4.0))
+            .build()
+            .unwrap();
+        assert!(mesh.triangles.is_empty());
+        let err = mesh
+            .find_path(Vec2::new(1.0, 1.0), Vec2::new(3.0, 3.0))
+            .unwrap_err();
+        assert_eq!(err, NavmeshError::NoWalkableArea);
+    }
+
+    #[test]
+    fn rough_terrain_costs_more_than_walkable() {
+        assert_eq!(AreaKind::Walkable.cost_multiplier(), 1.0);
+        assert_eq!(AreaKind::Rough.cost_multiplier(), 2.0);
+        assert_eq!(AreaKind::Slow.cost_multiplier(), 4.0);
+        // Triangles inside a rough rect carry the Rough kind.
+        let mesh = crate::NavmeshBuilder::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+            .rough_area(Rect::new(0.0, 0.0, 5.0, 10.0), AreaKind::Rough)
+            .build()
+            .unwrap();
+        assert!(mesh.triangles.iter().any(|t| t.area == AreaKind::Rough));
+        assert!(mesh.triangles.iter().any(|t| t.area == AreaKind::Walkable));
+    }
+
+    #[test]
+    fn agent_radius_presets() {
+        assert_eq!(AgentRadiusPreset::Small.radius(), 0.3);
+        assert_eq!(AgentRadiusPreset::Medium.radius(), 0.5);
+        assert_eq!(AgentRadiusPreset::Large.radius(), 0.8);
+        assert_eq!(
+            AgentRadiusPreset::Custom { radius: 1.25 }.radius(),
+            1.25
+        );
+        // A large agent cannot fit through a 2 m gap; a small one can.
+        let gap_mesh = |preset| {
+            crate::NavmeshBuilder::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+                .agent(preset)
+                .obstacle(Rect::new(0.0, 4.5, 4.0, 5.5))
+                .obstacle(Rect::new(6.0, 4.5, 10.0, 5.5))
+                .build()
+                .unwrap()
+        };
+        assert!(gap_mesh(AgentRadiusPreset::Small)
+            .find_path(Vec2::new(5.0, 1.0), Vec2::new(5.0, 9.0))
+            .is_ok());
+        assert!(gap_mesh(AgentRadiusPreset::Large)
+            .find_path(Vec2::new(5.0, 1.0), Vec2::new(5.0, 9.0))
+            .is_err());
+    }
+
+    #[test]
+    fn navmesh_config_serde_round_trip() {
+        let cfg = crate::NavmeshConfig {
+            bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+            agent: AgentRadiusPreset::Large,
+            obstacles: vec![Rect::new(2.0, 2.0, 4.0, 4.0)],
+            rough_areas: vec![(Rect::new(6.0, 6.0, 8.0, 8.0), AreaKind::Slow)],
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: crate::NavmeshConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+    }
+}

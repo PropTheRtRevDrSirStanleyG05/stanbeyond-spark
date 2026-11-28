@@ -1,0 +1,834 @@
+//! `NetSession`: one 2-player networked session.
+//!
+//! Wraps a [`RollbackSession`](crate::rollback::RollbackSession) with
+//! the UDP transport: handshake (host / join), per-tick input
+//! exchange with redundancy, per-tick checksum exchange, and the
+//! settle phase that drains late packets after the last tick.
+//!
+//! Interest management (item 56) is wired into the live path here:
+//! when an entity provider is set (see
+//! [`NetSession::set_entity_provider`]), each tick — after the sim
+//! advances — the session runs the provider's entities through its
+//! per-remote-player [`InterestFilter`](crate::interest::InterestFilter)
+//! and sends the resulting Snapshot / Delta / Despawn packets as
+//! `Entity` messages (protocol v2). Inputs and checksums never pass
+//! through the filter: they travel on their own message types, so
+//! filtering can only ever suppress auxiliary entity updates.
+//! Incoming `Entity` messages are applied to the session's
+//! [`RemoteEntityView`](crate::interest::RemoteEntityView) (see
+//! [`NetSession::remote_entity_view`]).
+//!
+//! Roles: the **host** binds a port and waits for a `Hello`; the
+//! **joiner** binds an ephemeral port and sends `Hello` (re-sent every
+//! tick until the `JoinAck` arrives). Both sides are slot-fixed —
+//! host is player 0, joiner is player 1 — and both start simulating
+//! from tick 0; the host may start a few ticks before the joiner's
+//! `JoinAck` lands, which is exactly what input prediction is for.
+//!
+//! `set_outgoing_delay_ticks` is the local latency simulator: outgoing
+//! datagrams are held for that many sim ticks before being sent. It
+//! exists so the two-instance proof (and a developer) can force
+//! late-packet rollbacks on loopback, where real latency is ~0. It
+//! defaults to 0 and is a test/dev feature, not gameplay.
+
+use crate::interest::{
+    BandwidthStats, InterestConfig, InterestFilter, RemoteEntityView, ReplicationChannel,
+    TrackedEntity,
+};
+use crate::input::PlayerInput;
+use crate::rollback::RollbackSession;
+use crate::sim::{RollbackSim, MAX_PLAYERS};
+use crate::transport::{is_version_mismatch_error, Message, UdpTransport, INPUT_REDUNDANCY};
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+/// Which side of the handshake this session is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Host,
+    Joiner,
+}
+
+/// One tick's entity-replication input: what the interest filter
+/// runs for the remote player. Built by the caller-supplied entity
+/// provider (see [`NetSession::set_entity_provider`]) from the
+/// post-step sim state — the provider owns the mapping from sim
+/// state to tracked entities, so the session never assumes what an
+/// entity is.
+#[derive(Debug, Clone)]
+pub struct EntityReplicationFrame {
+    /// This tick's tracked entities (players, NPCs, props, ...).
+    pub entities: Vec<TrackedEntity>,
+    /// Player positions by slot, (x, z) in metres — the filter
+    /// reads `player_positions[remote_slot]` for the receiving
+    /// player. Both slots are supplied because either side can be
+    /// the sender.
+    pub player_positions: [(f64, f64); MAX_PLAYERS],
+}
+
+impl EntityReplicationFrame {
+    pub fn new(entities: Vec<TrackedEntity>, player_positions: [(f64, f64); MAX_PLAYERS]) -> Self {
+        Self {
+            entities,
+            player_positions,
+        }
+    }
+}
+
+/// Counters for the session (displayed by the editor hook / proof).
+#[derive(Debug, Clone, Default)]
+pub struct SessionStats {
+    pub packets_sent: u64,
+    pub packets_received: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub messages_decoded: u64,
+    pub messages_rejected: u64,
+    pub inputs_received: u64,
+    pub checksums_received: u64,
+    /// Entity (`Message::Entity`) packets sent / received on the
+    /// interest-filtered channel. A far entity contributes 0 here —
+    /// see [`InterestFilter`](crate::interest::InterestFilter).
+    pub entity_packets_sent: u64,
+    pub entity_packets_received: u64,
+    /// Entity packets that decoded but could not be applied to the
+    /// remote view (e.g. a delta for an entity with no snapshot):
+    /// counted, never a panic, never a session error.
+    pub entity_packets_rejected: u64,
+    /// Datagrams rejected specifically for a protocol-version
+    /// mismatch (an old peer). Distinct from other garbage so a v1
+    /// peer is visible, not silent.
+    pub version_mismatches: u64,
+}
+
+/// A live 2-player session over UDP.
+pub struct NetSession<S: RollbackSim> {
+    rollback: RollbackSession<S>,
+    transport: UdpTransport,
+    role: Role,
+    peer: Option<SocketAddr>,
+    connected: bool,
+    outgoing_delay_ticks: u32,
+    delayed_outgoing: VecDeque<(u32, Vec<u8>)>,
+    stats: SessionStats,
+    /// Local inputs already sampled, keyed by the tick they apply to.
+    /// (The rollback session holds them too once queued; this map is
+    /// the send window: what this side has told the peer about.)
+    sent_through_tick: Option<u32>,
+    /// Next tick whose checksum has not been sent yet. Checksums are
+    /// sent in tick order, and only once the confirmed prefix covers
+    /// them (see [`RollbackSession::confirmed_prefix`]): a checksum
+    /// sent from a predicted state goes stale when its sender rolls
+    /// back, so sending it early would report a false desync.
+    next_checksum_tick: u32,
+    /// Interest filter for the remote player (item 56). Evaluated
+    /// once per tick, after the sim advances, when an entity
+    /// provider is set. One filter per session: the session has one
+    /// remote player, so one set.
+    interest_filter: InterestFilter,
+    /// Interest filtering on/off (default ON). Turning it off sends
+    /// no entity packets at all — it never falls back to sending
+    /// everything unfiltered, and it never touches inputs or
+    /// checksums either way.
+    interest_enabled: bool,
+    /// Builds this tick's [`EntityReplicationFrame`] from the
+    /// post-step sim state. Called with the tick that just
+    /// simulated (0 for the first tick) and `&sim`. `None` means no
+    /// entity replication: the session sends no `Entity` messages.
+    entity_provider: Option<Box<dyn Fn(u32, &S) -> EntityReplicationFrame + Send>>,
+    /// This side's view of the entities the peer replicates to it.
+    remote_view: RemoteEntityView,
+}
+
+impl<S: RollbackSim> NetSession<S> {
+    fn new(sim: S, local_player: usize, role: Role, transport: UdpTransport) -> Self {
+        Self {
+            rollback: RollbackSession::new(sim, local_player),
+            transport,
+            role,
+            peer: None,
+            connected: false,
+            outgoing_delay_ticks: 0,
+            delayed_outgoing: VecDeque::new(),
+            stats: SessionStats::default(),
+            sent_through_tick: None,
+            next_checksum_tick: 0,
+            interest_filter: InterestFilter::with_default_config(),
+            interest_enabled: true,
+            entity_provider: None,
+            remote_view: RemoteEntityView::new(),
+        }
+    }
+
+    /// Host a session: bind `addr` (e.g. `"127.0.0.1:7777"` or
+    /// `"0.0.0.0:7777"` for LAN) and wait for a joiner's `Hello`.
+    /// This side is player 0.
+    pub fn host(sim: S, addr: &str) -> std::io::Result<Self> {
+        Ok(Self::new(sim, 0, Role::Host, UdpTransport::bind(addr)?))
+    }
+
+    /// Join a session at `host_addr`. Binds an ephemeral loopback
+    /// port, sends the first `Hello` immediately, and re-sends it on
+    /// every [`tick`](Self::tick) until the `JoinAck` arrives.
+    /// This side is player 1.
+    pub fn join(sim: S, host_addr: SocketAddr) -> std::io::Result<Self> {
+        let mut session = Self::new(sim, 1, Role::Joiner, UdpTransport::bind_ephemeral()?);
+        session.peer = Some(host_addr);
+        session.transport.connect_peer(host_addr)?;
+        session.send_now(&Message::Hello.encode());
+        Ok(session)
+    }
+
+    /// The address this session is bound to (share the host's with the
+    /// joiner).
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.transport.local_addr()
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.peer
+    }
+
+    pub fn rollback(&self) -> &RollbackSession<S> {
+        &self.rollback
+    }
+
+    pub fn rollback_mut(&mut self) -> &mut RollbackSession<S> {
+        &mut self.rollback
+    }
+
+    pub fn stats(&self) -> &SessionStats {
+        &self.stats
+    }
+
+    /// Current sim tick (next tick to simulate).
+    pub fn current_tick(&self) -> u32 {
+        self.rollback.current_tick()
+    }
+
+    /// Hold outgoing datagrams for `ticks` sim ticks before sending
+    /// (local latency simulation; 0 = send immediately). Used by the
+    /// two-instance proof to force late packets on loopback.
+    /// Applies to gameplay packets (inputs + checksums) only: the
+    /// handshake (`Hello` / `JoinAck`) is never delayed, because the
+    /// delay is counted in sim ticks and the sim does not tick before
+    /// the handshake completes — a delayed `JoinAck` could never be
+    /// delivered.
+    pub fn set_outgoing_delay_ticks(&mut self, ticks: u32) {
+        self.outgoing_delay_ticks = ticks;
+    }
+
+    pub fn outgoing_delay_ticks(&self) -> u32 {
+        self.outgoing_delay_ticks
+    }
+
+    /// Set the entity provider: the closure that builds each tick's
+    /// [`EntityReplicationFrame`] from the post-step sim state.
+    /// Called with the tick that just simulated (0 for the first
+    /// tick) and `&sim`. Setting a provider turns entity
+    /// replication on: every tick after the sim advances, the
+    /// session filters the frame for the remote player and sends
+    /// the resulting packets as `Entity` messages. With no provider
+    /// set, the session sends no entity traffic at all.
+    ///
+    /// The provider must be deterministic in the sim state (same
+    /// state -> same frame): the filter's snapshot/delta/despawn
+    /// decisions are a pure function of the frame, and both sides
+    /// converge on the same sim state, so both sides agree on what
+    /// was sent. The provider runs after the sim advances, so a
+    /// rollback + resimulation re-runs it on the corrected state.
+    pub fn set_entity_provider<F>(&mut self, provider: F)
+    where
+        F: Fn(u32, &S) -> EntityReplicationFrame + Send + 'static,
+    {
+        self.entity_provider = Some(Box::new(provider));
+    }
+
+    /// Replace the interest filter's config (radius / exit margin).
+    /// Applies to the remote player's set from the next tick.
+    pub fn set_interest_config(&mut self, config: InterestConfig) {
+        self.interest_filter.set_config(config);
+    }
+
+    pub fn interest_config(&self) -> InterestConfig {
+        self.interest_filter.config()
+    }
+
+    /// Turn interest filtering on/off (default ON). Off sends no
+    /// entity packets; inputs and checksums are unaffected either
+    /// way — they never pass through the filter (see
+    /// [`ReplicationChannel::may_filter`]).
+    pub fn set_interest_enabled(&mut self, enabled: bool) {
+        self.interest_enabled = enabled;
+    }
+
+    pub fn interest_enabled(&self) -> bool {
+        self.interest_enabled
+    }
+
+    /// This side's view of the entities the peer replicates to it:
+    /// snapshots fully replace, deltas patch on top, despawns
+    /// remove (see [`RemoteEntityView`]).
+    pub fn remote_entity_view(&self) -> &RemoteEntityView {
+        &self.remote_view
+    }
+
+    /// Bandwidth accounting for the entity channel to the remote
+    /// player (bytes / snapshots / deltas / despawns / suppressions
+    /// sent this session). Zeroed when no provider is set.
+    pub fn interest_bandwidth(&self) -> BandwidthStats {
+        self.interest_filter.bandwidth(self.rollback.remote_player())
+    }
+
+    /// Send raw datagram bytes to the connected peer immediately,
+    /// bypassing the outgoing delay. A diagnostic / test hook: it
+    /// is how a test injects a stale-version or garbage datagram
+    /// from the legitimate peer to prove the session rejects it
+    /// cleanly. Not part of gameplay — gameplay always goes through
+    /// the typed `Message` constructors.
+    pub fn send_raw_datagram(&mut self, bytes: &[u8]) {
+        self.send_now(bytes);
+    }
+
+    /// Send (or queue, when an outgoing delay is set) one datagram
+    /// to the connected peer.
+    fn send(&mut self, bytes: &[u8]) {
+        if self.outgoing_delay_ticks == 0 {
+            self.send_now(bytes);
+        } else {
+            let deliver_at = self.current_tick() + self.outgoing_delay_ticks;
+            self.delayed_outgoing.push_back((deliver_at, bytes.to_vec()));
+        }
+    }
+
+    fn send_now(&mut self, bytes: &[u8]) {
+        match self.transport.send(bytes) {
+            Ok(n) => {
+                self.stats.packets_sent += 1;
+                self.stats.bytes_sent += n as u64;
+            }
+            Err(_) => {
+                // UDP send failure (peer gone, buffer full): the
+                // session keeps simulating on predictions. Counted
+                // nowhere in v0.1 beyond the missing packets the peer
+                // sees; a send error is not a session error.
+            }
+        }
+    }
+
+    /// Flush delayed outgoing datagrams whose delivery tick has come.
+    fn flush_delayed(&mut self) {
+        let now = self.current_tick();
+        while let Some((deliver_at, _)) = self.delayed_outgoing.front() {
+            if *deliver_at > now {
+                break;
+            }
+            let (_, bytes) = self.delayed_outgoing.pop_front().unwrap();
+            self.send_now(&bytes);
+        }
+    }
+
+    /// Flush every delayed outgoing datagram immediately, regardless
+    /// of its delivery tick. Used by [`settle`](Self::settle): after
+    /// the last tick the sim tick is frozen, so packets queued with a
+    /// delivery tick past the end would otherwise never flush — the
+    /// peer would wait forever for the final inputs. The latency
+    /// simulation already did its job during the game; holding the
+    /// tail past the end serves nothing.
+    fn flush_delayed_all(&mut self) {
+        while let Some((_, bytes)) = self.delayed_outgoing.pop_front() {
+            self.send_now(&bytes);
+        }
+    }
+
+    /// Pump the handshake without advancing the sim: drain the socket
+    /// (the host answers `Hello`s, the joiner learns the `JoinAck`)
+    /// and, for the joiner, re-send `Hello`. Returns whether the
+    /// session is connected now. Use this in a loop before the first
+    /// [`tick`](Self::tick) so both sides start simulating from tick 0
+    /// (a handshake `tick()` would advance one tick on the side that
+    /// connects first and skew the tick counts).
+    pub fn pump_handshake(&mut self) -> bool {
+        self.poll();
+        if !self.connected && self.role == Role::Joiner && self.peer.is_some() {
+            self.send_now(&Message::Hello.encode());
+        }
+        self.connected
+    }
+
+    /// Drain the socket and apply every message. Safe to call any
+    /// time; never blocks.
+    pub fn poll(&mut self) {
+        for (bytes, from) in self.transport.recv_all() {
+            self.stats.packets_received += 1;
+            self.stats.bytes_received += bytes.len() as u64;
+            match Message::decode(&bytes) {
+                Ok(msg) => {
+                    self.stats.messages_decoded += 1;
+                    self.handle_message(msg, from);
+                }
+                Err(e) => {
+                    self.stats.messages_rejected += 1;
+                    if is_version_mismatch_error(&e) {
+                        // An old peer: visible in the stats, never a
+                        // silent misparse, never a panic. The session
+                        // keeps running on the current protocol.
+                        self.stats.version_mismatches += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_message(&mut self, msg: Message, from: SocketAddr) {
+        match msg {
+            Message::Hello => {
+                if self.role == Role::Host {
+                    if self.peer.is_none() {
+                        self.peer = Some(from);
+                        // Connect the socket to the joiner first: the
+                        // transport sends on a connected socket.
+                        let _ = self.transport.connect_peer(from);
+                    }
+                    if self.peer == Some(from) {
+                        // (Re-)acknowledge: the joiner may have missed
+                        // the first JoinAck and be re-sending Hello.
+                        // Sent immediately, never through the outgoing
+                        // delay: the handshake is not gameplay, and a
+                        // delayed JoinAck could never flush before the
+                        // sim starts ticking.
+                        self.send_now(
+                            &Message::JoinAck {
+                                slot: 1,
+                                start_tick: 0,
+                            }
+                            .encode(),
+                        );
+                        self.connected = true;
+                    }
+                }
+            }
+            Message::JoinAck { slot, start_tick: _ } => {
+                if self.role == Role::Joiner && slot == 1 {
+                    self.connected = true;
+                }
+            }
+            Message::Input {
+                slot,
+                base_tick,
+                inputs,
+            } => {
+                if Some(from) != self.peer {
+                    return;
+                }
+                let remote = self.rollback.remote_player();
+                if slot as usize != remote {
+                    return;
+                }
+                for (i, input) in inputs.into_iter().enumerate() {
+                    let tick = base_tick + i as u32;
+                    self.stats.inputs_received += 1;
+                    self.rollback.queue_remote_input(tick, input);
+                }
+            }
+            Message::Checksum { tick, sum } => {
+                if Some(from) != self.peer {
+                    return;
+                }
+                self.stats.checksums_received += 1;
+                self.rollback.note_remote_checksum(tick, sum);
+            }
+            Message::Entity { packet } => {
+                if Some(from) != self.peer {
+                    return;
+                }
+                self.stats.entity_packets_received += 1;
+                // A packet that decoded but cannot be applied (a
+                // delta for an entity with no snapshot) is counted
+                // and dropped — never a panic, never a session error.
+                if self.remote_view.apply(&packet).is_err() {
+                    self.stats.entity_packets_rejected += 1;
+                }
+            }
+        }
+    }
+
+    /// Run one tick:
+    /// 1. Sample the local input for `current_tick + input_delay`
+    ///    (the caller supplies it as a function of the tick it
+    ///    applies to) and queue it.
+    /// 2. Flush delayed outgoing datagrams, then drain the socket.
+    /// 3. Advance the simulation one tick.
+    /// 4. Send this side's recent inputs (redundancy window) and the
+    ///    checksums of any ticks that have newly become confirmed
+    ///    (below the confirmed prefix — never a predicted checksum).
+    ///
+    /// Before the handshake completes, this only polls and (for the
+    /// joiner) re-sends `Hello`; the sim does not advance.
+    pub fn tick<F: Fn(u32) -> PlayerInput>(&mut self, sample_local: F) {
+        self.poll();
+        if !self.connected {
+            if self.role == Role::Joiner {
+                if self.peer.is_some() {
+                    self.send_now(&Message::Hello.encode());
+                }
+            }
+            return;
+        }
+        let now = self.current_tick();
+        let delay = self.rollback.input_delay();
+        let apply_tick = now + delay;
+        let input = sample_local(apply_tick);
+        self.rollback.queue_local_input(apply_tick, input);
+        self.flush_delayed();
+        self.poll();
+        self.rollback.advance();
+        // Send the redundancy window: local inputs for the last
+        // INPUT_REDUNDANCY ticks up to apply_tick, so a dropped packet
+        // does not stall the peer.
+        if self.peer.is_some() {
+            let window_start = apply_tick.saturating_sub(INPUT_REDUNDANCY as u32 - 1);
+            let mut inputs = Vec::new();
+            for t in window_start..=apply_tick {
+                // Reconstruct what was queued for tick t: the rollback
+                // session is the source of truth for simulated ticks;
+                // for future ticks the sampled input just queued.
+                if t == apply_tick {
+                    inputs.push(input);
+                } else if let Some(used) = self.rollback_inputs_used(t) {
+                    inputs.push(used);
+                } else {
+                    // Gap (should not happen in a steady run): pad
+                    // with NONE rather than shortening the window.
+                    inputs.push(PlayerInput::NONE);
+                }
+            }
+            // Only send ticks the peer may still need: trim the window
+            // to what has not been fully sent before... simpler and
+            // correct: send the whole window every tick (8 inputs =
+            // 32 bytes + header; trivial on loopback/LAN).
+            let _ = self.sent_through_tick.insert(apply_tick);
+            self.send(
+                &Message::Input {
+                    slot: self.rollback.local_player() as u8,
+                    base_tick: window_start,
+                    inputs,
+                }
+                .encode(),
+            );
+        }
+        // Send checksums for newly confirmed ticks (in order, only
+        // below the confirmed prefix — never a predicted checksum).
+        self.send_pending_checksums();
+        // Interest-filtered entity replication (item 56, live path):
+        // the provider's frame for the tick that just simulated,
+        // filtered for the remote player. Inputs and checksums above
+        // never pass through the filter — only entity updates do
+        // (ReplicationChannel::EntityUpdate is the only channel
+        // whose may_filter() is true).
+        self.send_filtered_entities();
+    }
+
+    /// Filter this tick's entities for the remote player and send
+    /// the resulting packets as `Entity` messages. No-op when no
+    /// provider is set, filtering is off, or no peer is connected.
+    /// Entity packets go through the normal (possibly delayed) send
+    /// path, like inputs and checksums — the outgoing-delay latency
+    /// simulation applies to them too, and `settle` flushes the
+    /// tail, so no entity packet is lost to the delay at the end of
+    /// a session.
+    fn send_filtered_entities(&mut self) {
+        if !self.interest_enabled || self.entity_provider.is_none() || self.peer.is_none() {
+            return;
+        }
+        // The bypass, stated in code as well as in the docs: only
+        // the entity-update channel may be filtered. If this ever
+        // stops being true, the debug build fails loudly instead of
+        // silently dropping rollback-critical traffic.
+        debug_assert!(ReplicationChannel::EntityUpdate.may_filter());
+        debug_assert!(!ReplicationChannel::Input.may_filter());
+        debug_assert!(!ReplicationChannel::Checksum.may_filter());
+        // The tick that just simulated: advance() already moved
+        // current_tick() one past it.
+        let tick = self.current_tick().saturating_sub(1);
+        let frame = {
+            let provider = self.entity_provider.as_ref().expect("checked above");
+            provider(tick, self.rollback.sim())
+        };
+        let remote = self.rollback.remote_player();
+        let filtered = self
+            .interest_filter
+            .filter_tick(remote, frame.player_positions[remote], &frame.entities);
+        for packet in filtered.packets {
+            self.stats.entity_packets_sent += 1;
+            self.send(&Message::Entity { packet }.encode());
+        }
+    }
+
+    /// The local input the rollback session used (or has queued) for
+    /// `tick`, if this side is the one that produced it. Used to build
+    /// the redundancy window.
+    fn rollback_inputs_used(&self, tick: u32) -> Option<PlayerInput> {
+        // The session does not expose per-tick inputs directly; recover
+        // them from the checksum-era record via a narrow accessor on
+        // the session below. (Kept as a method so the window logic
+        // stays in one place.)
+        self.rollback.input_used(tick, self.rollback.local_player())
+    }
+
+    /// Send the checksums for every tick below the confirmed prefix
+    /// that has not been sent yet, in tick order, through the normal
+    /// (possibly delayed) send path. Call once per tick, after the
+    /// sim advances.
+    fn send_pending_checksums(&mut self) {
+        if self.peer.is_none() {
+            return;
+        }
+        let prefix = self.rollback.confirmed_prefix();
+        while self.next_checksum_tick < prefix {
+            let tick = self.next_checksum_tick;
+            if let Some(sum) = self.rollback.checksum(tick) {
+                self.send(&Message::Checksum { tick, sum }.encode());
+            }
+            self.next_checksum_tick += 1;
+        }
+    }
+
+    /// Same as [`send_pending_checksums`](Self::send_pending_checksums),
+    /// but sent immediately (bypassing the outgoing delay). Used by
+    /// [`settle`](Self::settle): after the last tick no more ticks
+    /// advance, so a delayed checksum would never flush.
+    fn send_pending_checksums_now(&mut self) {
+        if self.peer.is_none() {
+            return;
+        }
+        let prefix = self.rollback.confirmed_prefix();
+        while self.next_checksum_tick < prefix {
+            let tick = self.next_checksum_tick;
+            if let Some(sum) = self.rollback.checksum(tick) {
+                self.send_now(&Message::Checksum { tick, sum }.encode());
+            }
+            self.next_checksum_tick += 1;
+        }
+    }
+
+    /// Keep polling until every remote input for every simulated tick
+    /// has arrived (or `timeout` expires), then verify checksums.
+    /// Call after the last tick: it drains the late packets the tick
+    /// loop could not wait for and lets final rollbacks land.
+    /// Returns `true` when all remote inputs are confirmed.
+    pub fn settle(&mut self, timeout: Duration) -> bool {
+        // Deliver the delayed tail first (see flush_delayed_all):
+        // the final inputs/checksums are still queued past the end.
+        self.flush_delayed_all();
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.poll();
+            self.flush_delayed();
+            if self.rollback.all_remote_confirmed() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The last ticks' checksums only became confirmed during this
+        // settle: send them now (undelayed — no more ticks advance),
+        // give the peer a moment to receive them, then final-verify.
+        self.send_pending_checksums_now();
+        std::thread::sleep(Duration::from_millis(100));
+        self.poll();
+        self.rollback.verify_pending_checksums();
+        self.rollback.all_remote_confirmed()
+    }
+
+    /// Convenience: has this session recorded a desync?
+    pub fn desynced(&self) -> bool {
+        self.rollback.desynced()
+    }
+
+    /// Rollback statistics, for the proof report.
+    pub fn rollback_count(&self) -> u32 {
+        self.rollback.rollback_count()
+    }
+
+    pub fn resimulated_ticks(&self) -> u64 {
+        self.rollback.resimulated_ticks()
+    }
+
+    pub fn max_resimulated(&self) -> u32 {
+        self.rollback.max_resimulated()
+    }
+
+    pub fn missed_rollbacks(&self) -> u32 {
+        self.rollback.missed_rollbacks()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::BUTTON_JUMP;
+    use crate::test_sim::DeterministicSim;
+    use std::net::SocketAddr;
+
+    fn scripted(tick: u32, player: usize) -> PlayerInput {
+        // Same formula as the rollback tests: player 1 is non-trivial
+        // from tick 0 (phase 2, full-left), so predictions of NONE are
+        // wrong from the start and late packets must roll back.
+        let phase = (tick / 15 + player as u32 * 2) % 4;
+        let move_x = match phase {
+            0 => 127,
+            1 => 0,
+            2 => -127,
+            _ => 64,
+        };
+        let mut buttons = 0;
+        if tick % 37 == (player as u32 * 11) % 37 {
+            buttons |= BUTTON_JUMP;
+        }
+        PlayerInput {
+            buttons,
+            move_x,
+            move_y: 0,
+        }
+    }
+
+    /// Drive two sessions (same process, real UDP loopback sockets)
+    /// for `ticks` ticks. Returns both sessions.
+    ///
+    /// The two peer threads are paced by a per-tick barrier: both
+    /// advance one tick, then both wait for each other. That is the
+    /// test's stand-in for the wall-clock 60 Hz pacing of a real
+    /// session — without it, one thread could race through all its
+    /// ticks while the other is still starting, and the artificial
+    /// outgoing delay (counted in the sender's ticks) would never
+    /// make a packet late at the receiver.
+    fn run_pair(
+        ticks: u32,
+        host_delay: u32,
+        join_delay: u32,
+    ) -> (NetSession<DeterministicSim>, NetSession<DeterministicSim>) {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+        let mut host = NetSession::host(DeterministicSim::new(), "127.0.0.1:0").unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let mut join = NetSession::join(DeterministicSim::new(), host_addr).unwrap();
+        host.set_outgoing_delay_ticks(host_delay);
+        join.set_outgoing_delay_ticks(join_delay);
+        // Handshake: pump without advancing, so both sides start from tick 0.
+        for _ in 0..2000 {
+            let hc = host.pump_handshake();
+            let jc = join.pump_handshake();
+            if hc && jc {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(host.is_connected(), "host never connected");
+        assert!(join.is_connected(), "joiner never connected");
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = barrier.clone();
+        let b2 = barrier.clone();
+        let host_thread = thread::spawn(move || drive_peer(host, 0, b1, ticks));
+        let join_thread = thread::spawn(move || drive_peer(join, 1, b2, ticks));
+        let mut host = host_thread.join().expect("host thread panicked");
+        let mut join = join_thread.join().expect("joiner thread panicked");
+        host.settle(Duration::from_secs(5));
+        join.settle(Duration::from_secs(5));
+        (host, join)
+    }
+
+    /// Drive one peer for `ticks` ticks, waiting at the barrier after
+    /// each tick so both peers advance in lockstep.
+    fn drive_peer(
+        mut session: NetSession<DeterministicSim>,
+        slot: usize,
+        barrier: std::sync::Arc<std::sync::Barrier>,
+        ticks: u32,
+    ) -> NetSession<DeterministicSim> {
+        for _ in 0..ticks {
+            session.tick(|t| scripted(t, slot));
+            barrier.wait();
+        }
+        session
+    }
+
+    #[test]
+    fn host_join_handshake_connects_both_sides() {
+        let mut host = NetSession::host(DeterministicSim::new(), "127.0.0.1:0").unwrap();
+        let host_addr: SocketAddr = host.local_addr().unwrap();
+        let mut join = NetSession::join(DeterministicSim::new(), host_addr).unwrap();
+        for _ in 0..2000 {
+            let hc = host.pump_handshake();
+            let jc = join.pump_handshake();
+            if hc && jc {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(host.is_connected());
+        assert!(join.is_connected());
+        assert_eq!(host.role(), Role::Host);
+        assert_eq!(join.role(), Role::Joiner);
+        assert_eq!(host.peer_addr(), Some(join.local_addr().unwrap()));
+        assert_eq!(join.peer_addr(), Some(host_addr));
+    }
+
+    #[test]
+    fn two_sessions_agree_with_no_artificial_delay() {
+        let (host, join) = run_pair(120, 0, 0);
+        assert_eq!(host.current_tick(), join.current_tick());
+        assert_eq!(
+            host.rollback().checksum_history(),
+            join.rollback().checksum_history(),
+            "per-tick checksums must match with no delay"
+        );
+        assert_eq!(host.rollback().sim(), join.rollback().sim());
+        assert!(!host.desynced());
+        assert!(!join.desynced());
+        assert!(host.rollback().all_remote_confirmed());
+        assert!(join.rollback().all_remote_confirmed());
+    }
+
+    #[test]
+    fn two_sessions_agree_with_forced_late_packets() {
+        // Host's outgoing packets are held 5 ticks: the joiner
+        // mispredicts the host's inputs, rolls back, resimulates —
+        // and still ends with identical checksums.
+        let (host, join) = run_pair(120, 5, 0);
+        assert!(
+            join.rollback_count() > 0,
+            "joiner must have rolled back on the host's late packets"
+        );
+        assert_eq!(
+            host.rollback().checksum_history(),
+            join.rollback().checksum_history(),
+            "per-tick checksums must match after rollback + resimulation"
+        );
+        assert_eq!(host.rollback().sim(), join.rollback().sim());
+        assert!(!host.desynced());
+        assert!(!join.desynced());
+    }
+
+    #[test]
+    fn session_exposes_input_arrival_stats() {
+        let (host, join) = run_pair(60, 3, 3);
+        assert!(host.stats().packets_sent > 0);
+        assert!(join.stats().packets_received > 0);
+        assert!(host.stats().inputs_received > 0);
+        assert!(join.stats().checksums_received > 0);
+        assert_eq!(host.missed_rollbacks(), 0);
+        assert_eq!(join.missed_rollbacks(), 0);
+    }
+}

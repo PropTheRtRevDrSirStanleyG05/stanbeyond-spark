@@ -1,0 +1,527 @@
+{
+  "format": "stanbeyond-1",
+  "name": "Grove Explorer",
+  "version": "0.1.0",
+  "scenes": [
+    {
+      "name": "Grove",
+      "objects": [
+        {
+          "id": "obj-ground",
+          "name": "Ground",
+          "kind": "box3d",
+          "asset": null,
+          "position": {
+            "x": 0.0,
+            "y": -0.5,
+            "z": 0.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 20.0,
+            "y": 1.0,
+            "z": 20.0
+          },
+          "visible": true,
+          "physics": {
+            "enabled": true,
+            "is_static": true,
+            "mass_kg": 1.0,
+            "friction": 0.8,
+            "restitution": 0.0,
+            "gravity_scale": 1.0,
+            "ccd": true,
+            "shape": "box"
+          },
+          "behaviours": {
+            "platformer": false,
+            "top_down_movement": false,
+            "draggable": false,
+            "physics": false,
+            "tween": false,
+            "pathfinding": false
+          },
+          "light": null,
+          "material": {
+            "kind": "pbr",
+            "base_colour": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.8,
+            "emissive_strength": 0.0
+          },
+          "auto_collider": {
+            "enabled": true,
+            "picked": null,
+            "manual_override": null
+          }
+        },
+        {
+          "id": "obj-hero",
+          "name": "Hero",
+          "kind": "model3d",
+          "asset": "models/hero.glb",
+          "position": {
+            "x": 0.0,
+            "y": 3.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          },
+          "visible": true,
+          "physics": {
+            "enabled": true,
+            "is_static": false,
+            "mass_kg": 1.0,
+            "friction": 0.6,
+            "restitution": 0.0,
+            "gravity_scale": 1.0,
+            "ccd": true,
+            "shape": "capsule"
+          },
+          "behaviours": {
+            "platformer": false,
+            "top_down_movement": true,
+            "draggable": false,
+            "physics": false,
+            "tween": false,
+            "pathfinding": false
+          },
+          "light": null,
+          "material": {
+            "kind": "pbr",
+            "base_colour": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.8,
+            "emissive_strength": 0.0
+          },
+          "auto_collider": {
+            "enabled": true,
+            "picked": null,
+            "manual_override": null
+          }
+        },
+        {
+          "id": "obj-tree",
+          "name": "Oak Tree",
+          "kind": "model3d",
+          "asset": "models/oak.glb",
+          "position": {
+            "x": -4.0,
+            "y": 1.0,
+            "z": -3.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.5,
+            "y": 3.0,
+            "z": 1.5
+          },
+          "visible": true,
+          "physics": {
+            "enabled": true,
+            "is_static": true,
+            "mass_kg": 1.0,
+            "friction": 0.6,
+            "restitution": 0.0,
+            "gravity_scale": 1.0,
+            "ccd": true,
+            "shape": "mesh"
+          },
+          "behaviours": {
+            "platformer": false,
+            "top_down_movement": false,
+            "draggable": false,
+            "physics": false,
+            "tween": false,
+            "pathfinding": false
+          },
+          "light": null,
+          "material": {
+            "kind": "pbr",
+            "base_colour": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.8,
+            "emissive_strength": 0.0
+          },
+          "auto_collider": {
+            "enabled": true,
+            "picked": null,
+            "manual_override": null
+          }
+        },
+        {
+          "id": "obj-rock",
+          "name": "Rock",
+          "kind": "model3d",
+          "asset": "models/rock.glb",
+          "position": {
+            "x": 3.0,
+            "y": 0.5,
+            "z": 2.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          },
+          "visible": true,
+          "physics": {
+            "enabled": true,
+            "is_static": true,
+            "mass_kg": 1.0,
+            "friction": 0.6,
+            "restitution": 0.0,
+            "gravity_scale": 1.0,
+            "ccd": true,
+            "shape": "sphere"
+          },
+          "behaviours": {
+            "platformer": false,
+            "top_down_movement": false,
+            "draggable": false,
+            "physics": false,
+            "tween": false,
+            "pathfinding": false
+          },
+          "light": null,
+          "material": {
+            "kind": "pbr",
+            "base_colour": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.8,
+            "emissive_strength": 0.0
+          },
+          "auto_collider": {
+            "enabled": true,
+            "picked": null,
+            "manual_override": null
+          }
+        },
+        {
+          "id": "obj-sun",
+          "name": "Sun",
+          "kind": "light",
+          "asset": null,
+          "position": {
+            "x": 5.0,
+            "y": 10.0,
+            "z": 5.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          },
+          "visible": true,
+          "physics": {
+            "enabled": false,
+            "is_static": false,
+            "mass_kg": 1.0,
+            "friction": 0.5,
+            "restitution": 0.0,
+            "gravity_scale": 1.0,
+            "ccd": true,
+            "shape": "box"
+          },
+          "behaviours": {
+            "platformer": false,
+            "top_down_movement": false,
+            "draggable": false,
+            "physics": false,
+            "tween": false,
+            "pathfinding": false
+          },
+          "light": {
+            "light_type": "directional",
+            "intensity": 1.4,
+            "colour": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "shadows": true,
+            "range": 0.0,
+            "angle_deg": 0.0
+          },
+          "material": {
+            "kind": "pbr",
+            "base_colour": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.8,
+            "emissive_strength": 0.0
+          },
+          "auto_collider": {
+            "enabled": true,
+            "picked": null,
+            "manual_override": null
+          }
+        }
+      ],
+      "events": [
+        {
+          "when": "on_collision",
+          "when_arg": "Hero,Rock",
+          "condition": "is_visible",
+          "condition_arg": null,
+          "action": "add_score",
+          "action_target": "Rock",
+          "action_arg": "5",
+          "enabled": true
+        },
+        {
+          "when": "on_start",
+          "when_arg": null,
+          "condition": "always",
+          "condition_arg": null,
+          "action": "play_sound",
+          "action_target": null,
+          "action_arg": null,
+          "enabled": true
+        }
+      ],
+      "background": [
+        0.35,
+        0.55,
+        0.35
+      ],
+      "lighting_quality": "auto",
+      "frame_gen": "auto"
+    }
+  ],
+  "input_bindings": {
+    "profiles": [
+      {
+        "name": "Default",
+        "bindings": [
+          {
+            "action": "move_up",
+            "input": {
+              "key": "W"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_up",
+            "input": {
+              "key": "ArrowUp"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_up",
+            "input": {
+              "gamepad_axis": [
+                "LeftStickY",
+                -1
+              ]
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_down",
+            "input": {
+              "key": "S"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_down",
+            "input": {
+              "key": "ArrowDown"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_down",
+            "input": {
+              "gamepad_axis": [
+                "LeftStickY",
+                1
+              ]
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_left",
+            "input": {
+              "key": "A"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_left",
+            "input": {
+              "key": "ArrowLeft"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_left",
+            "input": {
+              "gamepad_axis": [
+                "LeftStickX",
+                -1
+              ]
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_right",
+            "input": {
+              "key": "D"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_right",
+            "input": {
+              "key": "ArrowRight"
+            },
+            "device_id": null
+          },
+          {
+            "action": "move_right",
+            "input": {
+              "gamepad_axis": [
+                "LeftStickX",
+                1
+              ]
+            },
+            "device_id": null
+          },
+          {
+            "action": "jump",
+            "input": {
+              "key": "Space"
+            },
+            "device_id": null
+          },
+          {
+            "action": "jump",
+            "input": {
+              "gamepad_button": "A"
+            },
+            "device_id": null
+          },
+          {
+            "action": "jump",
+            "input": {
+              "touch": "VirtualJump"
+            },
+            "device_id": null
+          },
+          {
+            "action": "interact",
+            "input": {
+              "key": "E"
+            },
+            "device_id": null
+          },
+          {
+            "action": "interact",
+            "input": {
+              "gamepad_button": "X"
+            },
+            "device_id": null
+          },
+          {
+            "action": "interact",
+            "input": {
+              "touch": "VirtualInteract"
+            },
+            "device_id": null
+          },
+          {
+            "action": "attack",
+            "input": {
+              "mouse_button": "Left"
+            },
+            "device_id": null
+          },
+          {
+            "action": "attack",
+            "input": {
+              "gamepad_button": "B"
+            },
+            "device_id": null
+          },
+          {
+            "action": "pause",
+            "input": {
+              "key": "Escape"
+            },
+            "device_id": null
+          },
+          {
+            "action": "pause",
+            "input": {
+              "key": "P"
+            },
+            "device_id": null
+          },
+          {
+            "action": "pause",
+            "input": {
+              "gamepad_button": "Start"
+            },
+            "device_id": null
+          }
+        ]
+      }
+    ],
+    "active_profile": "Default"
+  },
+  "gdevelop_compat": {
+    "layouts": [],
+    "properties": {
+      "name": "Grove Explorer",
+      "version": "5.0.0"
+    }
+  }
+}

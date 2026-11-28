@@ -1,0 +1,46 @@
+[package]
+name = "vr-xr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VR/XR via OpenXR for STANBEYOND Spark (item 36): session lifecycle, stereo views, head/hand tracking into the scene, graceful no-runtime degradation"
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# The real OpenXR binding (openxr 0.19.0, MIT/Apache-2.0 — see
+# LICENSES.md). Default ON so the real backend is compiled and
+# tested in-tree; the crate still builds and runs with
+# --no-default-features, where every runtime probe reports
+# "unavailable" and the mock backend covers tests. The `openxr`
+# crate loads the system loader dynamically at runtime
+# (libloading), so no XR runtime is needed at link time and a
+# machine without a runtime still builds, launches and runs.
+# wasm32 exception (2026-11-28, ship fix): openxr-sys does not
+# build for wasm32-unknown-unknown (libc::timespec / wchar_t do
+# not exist there), so the dep is native-only; on wasm32 the
+# `openxr` feature is inert and the crate builds with the
+# feature-off path (probe reports unavailable, mock covers
+# tests) — same as --no-default-features on native.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.openxr]
+version = "0.19"
+optional = true
+
+[features]
+default = ["openxr"]
+openxr = ["dep:openxr"]
+
+[dev-dependencies]
+# Example-only (never shipped): raw Vulkan for the Monado
+# emulator proof — the example builds a VkInstance/VkDevice
+# via XR_KHR_vulkan_enable2 and hands the handles to the real
+# backend, so the session path is proven against a real
+# runtime. ash is MIT OR Apache-2.0.
+ash = "0.38"
+
+[[example]]
+name = "vulkan_session"
+required-features = ["openxr"]

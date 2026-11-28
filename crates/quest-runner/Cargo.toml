@@ -1,0 +1,17 @@
+[package]
+name = "quest-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+engine-core = { path = "../engine-core" }
+mcp-server = { path = "../mcp-server" }
+
+[dev-dependencies]
+physics = { path = "../physics" }

@@ -1,0 +1,13 @@
+[package]
+name = "navmesh"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Navmesh builder + A* pathfinding + path follower for the STANBEYOND Spark (launch item 27, dropdown-driven, headless-testable)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"

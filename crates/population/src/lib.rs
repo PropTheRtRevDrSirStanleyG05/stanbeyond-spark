@@ -1,0 +1,642 @@
+//! NPC population — crowds, daily schedules, ambient AI (open-world item 52).
+//!
+//! Headless model + runtime only; no UI here. The editor presents NPCs,
+//! schedules and densities as dropdowns/checkboxes (see README.md).
+//!
+//! Tick-rate scaling (documented distances, hysteresis so NPCs never flap):
+//! * **Near** — distance <= 25 m: every tick (interval 1).
+//! * **Mid** — distance <= 75 m: every 4th tick (interval 4).
+//! * **Far** — distance > 75 m: asleep (interval `None`, zero ticks).
+//! Hysteresis margin is 5 m on every band edge: a Near NPC only drops to
+//! Mid past 30 m and only returns below 20 m; a Mid NPC only sleeps past
+//! 80 m and only wakes below 70 m.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum PopulationError {
+    #[error("schedule for NPC '{0}' has no rows")]
+    EmptySchedule(String),
+    #[error("schedule row start_minutes {0} is out of range 0..1440")]
+    BadStartMinutes(u16),
+    #[error("duplicate schedule row at {0} minutes")]
+    DuplicateRow(u16),
+    #[error("density per_100_sqm must be >= 0, got {0}")]
+    BadDensity(f32),
+    #[error("region '{0}' has inverted bounds")]
+    InvertedRegion(String),
+}
+
+/// A 3D position. Kept local (not engine-core's Vec3) so this crate has
+/// no dependency on engine-core; the editor maps between the two.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Vec3 {
+    pub fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+    pub fn distance(&self, other: &Vec3) -> f32 {
+        ((self.x - other.x).powi(2) + (self.y - other.y).powi(2) + (self.z - other.z).powi(2)).sqrt()
+    }
+}
+
+/// Ambient behaviour — a dropdown enum. What an NPC does while its
+/// schedule says it is free / wandering; the schedule activity is the
+/// authoritative state, this is the flavour of how it is performed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmbientBehaviour {
+    Idle,
+    Wander,
+    Patrol,
+    Chat,
+    Work,
+    Browse,
+}
+
+impl AmbientBehaviour {
+    /// Dropdown options: (value, label).
+    pub fn options() -> &'static [(&'static str, &'static str)] {
+        &[
+            ("idle", "Idle"),
+            ("wander", "Wander"),
+            ("patrol", "Patrol"),
+            ("chat", "Chat"),
+            ("work", "Work"),
+            ("browse", "Browse"),
+        ]
+    }
+}
+
+/// What an NPC is doing at a time of day — a dropdown enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Activity {
+    Sleep,
+    Eat,
+    Work,
+    Patrol,
+    Socialize,
+    Shop,
+    Wander,
+    Idle,
+}
+
+impl Activity {
+    /// Dropdown options: (value, label).
+    pub fn options() -> &'static [(&'static str, &'static str)] {
+        &[
+            ("sleep", "Sleep"),
+            ("eat", "Eat"),
+            ("work", "Work"),
+            ("patrol", "Patrol"),
+            ("socialize", "Socialize"),
+            ("shop", "Shop"),
+            ("wander", "Wander"),
+            ("idle", "Idle"),
+        ]
+    }
+}
+
+/// One row of a daily schedule: from `start_minutes` (minutes after
+/// midnight, 0..1440) the NPC does `activity` at `location` until the
+/// next row starts. Rows must be sorted by `start_minutes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRow {
+    pub start_minutes: u16,
+    pub activity: Activity,
+    /// Named place, e.g. "home", "market", "tavern". Free text in the
+    /// model; the editor offers the region's named places as a dropdown.
+    pub location: String,
+}
+
+impl ScheduleRow {
+    pub fn new(start_minutes: u16, activity: Activity, location: impl Into<String>) -> Self {
+        Self { start_minutes, activity, location: location.into() }
+    }
+}
+
+/// A daily schedule: a list of time -> activity rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Schedule {
+    pub rows: Vec<ScheduleRow>,
+}
+
+impl Schedule {
+    /// Validate (non-empty, starts in range, no duplicate starts) and
+    /// sort rows by start time.
+    pub fn new(mut rows: Vec<ScheduleRow>) -> Result<Self, PopulationError> {
+        if rows.is_empty() {
+            return Err(PopulationError::EmptySchedule(String::new()));
+        }
+        rows.sort_by_key(|r| r.start_minutes);
+        let mut prev: Option<u16> = None;
+        for row in &rows {
+            if row.start_minutes >= 1440 {
+                return Err(PopulationError::BadStartMinutes(row.start_minutes));
+            }
+            if prev == Some(row.start_minutes) {
+                return Err(PopulationError::DuplicateRow(row.start_minutes));
+            }
+            prev = Some(row.start_minutes);
+        }
+        Ok(Self { rows })
+    }
+
+    /// The activity (and location) in force at `minutes` past midnight.
+    /// The last row whose start is <= `minutes` wins; before the first
+    /// row the day wraps to the last row (the NPC was doing that since
+    /// yesterday evening).
+    pub fn activity_at(&self, minutes: u16) -> (&Activity, &str) {
+        let minutes = minutes % 1440;
+        let mut current = self.rows.last().unwrap();
+        for row in &self.rows {
+            if row.start_minutes <= minutes {
+                current = row;
+            } else {
+                break;
+            }
+        }
+        (&current.activity, &current.location)
+    }
+}
+
+/// A rectangular region of the world (axis-aligned box). Crowds spawn
+/// inside it; NPCs name it as their home region.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Region {
+    pub id: String,
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl Region {
+    pub fn new(id: impl Into<String>, min: Vec3, max: Vec3) -> Result<Self, PopulationError> {
+        if min.x > max.x || min.y > max.y || min.z > max.z {
+            return Err(PopulationError::InvertedRegion(id.into()));
+        }
+        Ok(Self { id: id.into(), min, max })
+    }
+
+    pub fn contains(&self, p: &Vec3) -> bool {
+        p.x >= self.min.x && p.x <= self.max.x
+            && p.y >= self.min.y && p.y <= self.max.y
+            && p.z >= self.min.z && p.z <= self.max.z
+    }
+
+    /// Ground-plane area in square metres (x * z).
+    pub fn area_sq_m(&self) -> f32 {
+        (self.max.x - self.min.x) * (self.max.z - self.min.z)
+    }
+}
+
+/// Crowd density parameters (editor dropdowns / number fields).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Density {
+    /// NPCs per 100 m^2 of region ground area.
+    pub per_100_sqm: f32,
+    /// Hard cap on NPCs spawned in one region, whatever the density says.
+    pub max_npcs: u32,
+}
+
+impl Density {
+    pub fn new(per_100_sqm: f32, max_npcs: u32) -> Result<Self, PopulationError> {
+        if !(per_100_sqm >= 0.0) {
+            return Err(PopulationError::BadDensity(per_100_sqm));
+        }
+        Ok(Self { per_100_sqm, max_npcs })
+    }
+
+    /// How many NPCs this density asks for in `region` (before the cap).
+    pub fn count_for(&self, region: &Region) -> u32 {
+        let wanted = (region.area_sq_m() / 100.0 * self.per_100_sqm).floor() as u32;
+        wanted.min(self.max_npcs)
+    }
+}
+
+/// One NPC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Npc {
+    pub id: String,
+    pub name: String,
+    pub home_region: String,
+    pub position: Vec3,
+    pub schedule: Schedule,
+    pub activity: Activity,
+    pub location: String,
+    pub ambient: AmbientBehaviour,
+    /// Ticks this NPC has actually run (far/asleep NPCs stay at 0).
+    pub ticks_run: u64,
+    /// Current tick band (hysteresis state — see `TickScaler`).
+    pub band: TickBand,
+}
+
+impl Npc {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        home_region: impl Into<String>,
+        position: Vec3,
+        schedule: Schedule,
+        ambient: AmbientBehaviour,
+    ) -> Self {
+        let (activity, location) = schedule.activity_at(0);
+        let activity = *activity;
+        let location = location.to_string();
+        Self {
+            id: id.into(),
+            name: name.into(),
+            home_region: home_region.into(),
+            position,
+            schedule,
+            activity,
+            location,
+            ambient,
+            ticks_run: 0,
+            band: TickBand::Near,
+        }
+    }
+
+    /// Advance the NPC through its day: set activity/location from the
+    /// schedule at `minutes` past midnight.
+    pub fn advance_to(&mut self, minutes: u16) {
+        let (activity, location) = self.schedule.activity_at(minutes);
+        self.activity = *activity;
+        self.location = location.to_string();
+    }
+}
+
+/// Tick-rate band for one NPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TickBand {
+    Near,
+    Mid,
+    Far,
+}
+
+/// Distance-based tick scaling with hysteresis.
+///
+/// Documented distances: Near <= 25 m (every tick), Mid <= 75 m
+/// (every 4th tick), Far > 75 m (asleep). Hysteresis margin 5 m, so a
+/// band change needs the distance to cross the edge + margin, and the
+/// return crossing is the edge - margin. An NPC hovering at 26 m does
+/// not flap between Near and Mid every frame.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TickScaler {
+    pub near_dist_m: f32,
+    pub mid_dist_m: f32,
+    pub hysteresis_m: f32,
+    /// Tick interval for the Mid band (every Nth tick).
+    pub mid_interval: u32,
+}
+
+impl Default for TickScaler {
+    fn default() -> Self {
+        Self { near_dist_m: 25.0, mid_dist_m: 75.0, hysteresis_m: 5.0, mid_interval: 4 }
+    }
+}
+
+impl TickScaler {
+    /// Band for `distance` given the NPC's current band (hysteresis).
+    /// Settles in one call: a Near NPC 500 m away goes straight to
+    /// Far (asleep), never via a one-tick Mid stop that would let it
+    /// run a tick it should never have run.
+    pub fn band_for(&self, distance: f32, current: TickBand) -> TickBand {
+        match current {
+            TickBand::Near => {
+                if distance > self.mid_dist_m + self.hysteresis_m {
+                    TickBand::Far
+                } else if distance > self.near_dist_m + self.hysteresis_m {
+                    TickBand::Mid
+                } else {
+                    TickBand::Near
+                }
+            }
+            TickBand::Mid => {
+                if distance < self.near_dist_m - self.hysteresis_m {
+                    TickBand::Near
+                } else if distance > self.mid_dist_m + self.hysteresis_m {
+                    TickBand::Far
+                } else {
+                    TickBand::Mid
+                }
+            }
+            TickBand::Far => {
+                if distance < self.near_dist_m - self.hysteresis_m {
+                    TickBand::Near
+                } else if distance < self.mid_dist_m - self.hysteresis_m {
+                    TickBand::Mid
+                } else {
+                    TickBand::Far
+                }
+            }
+        }
+    }
+
+    /// Tick interval for a band: `Some(1)` Near, `Some(mid_interval)`
+    /// Mid, `None` Far (asleep — never ticked).
+    pub fn interval(&self, band: TickBand) -> Option<u32> {
+        match band {
+            TickBand::Near => Some(1),
+            TickBand::Mid => Some(self.mid_interval),
+            TickBand::Far => None,
+        }
+    }
+
+    /// Should an NPC in `band` run on global tick `tick`?
+    pub fn should_tick(&self, band: TickBand, tick: u64) -> bool {
+        match self.interval(band) {
+            Some(n) => tick % u64::from(n) == 0,
+            None => false,
+        }
+    }
+}
+
+/// Deterministic xorshift64 PRNG (no `rand` dependency — seeded
+/// placement must reproduce exactly for a given seed).
+fn next_random(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn random_f32(state: &mut u64) -> f32 {
+    // Top 24 bits -> [0, 1).
+    (next_random(state) >> 40) as f32 / 16_777_216.0
+}
+
+/// Seeded crowd spawner: places NPCs inside a region.
+pub struct CrowdSpawner {
+    pub density: Density,
+}
+
+impl CrowdSpawner {
+    pub fn new(density: Density) -> Self {
+        Self { density }
+    }
+
+    /// Spawn NPCs inside `region`. Count = density for the region's
+    /// area, capped by `density.max_npcs`. Placement is uniform in the
+    /// region bounds, deterministic for a given `seed`, at ground level
+    /// (`region.min.y`). Spawned NPCs get a default day schedule
+    /// (sleep 0–7h, work 7–17h, socialize 17–22h, sleep 22–24h) unless
+    /// the caller replaces it.
+    pub fn spawn(&self, region: &Region, seed: u64, name_prefix: &str) -> Vec<Npc> {
+        let count = self.density.count_for(region);
+        let mut state = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
+        let mut npcs = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let x = region.min.x + random_f32(&mut state) * (region.max.x - region.min.x);
+            let z = region.min.z + random_f32(&mut state) * (region.max.z - region.min.z);
+            let schedule = Schedule::new(vec![
+                ScheduleRow::new(0, Activity::Sleep, "home"),
+                ScheduleRow::new(7 * 60, Activity::Work, "workplace"),
+                ScheduleRow::new(17 * 60, Activity::Socialize, "tavern"),
+                ScheduleRow::new(22 * 60, Activity::Sleep, "home"),
+            ])
+            .expect("built-in default schedule is valid");
+            npcs.push(Npc::new(
+                format!("{name_prefix}-{i}"),
+                format!("{name_prefix} {i}"),
+                region.id.clone(),
+                Vec3::new(x, region.min.y, z),
+                schedule,
+                AmbientBehaviour::Wander,
+            ));
+        }
+        npcs
+    }
+}
+
+/// The live population: all NPCs plus the scaler. `step` is the only
+/// per-tick entry point — it updates each NPC's band from its distance
+/// to the player and ticks only the NPCs that are due.
+#[derive(Debug, Default)]
+pub struct Population {
+    pub npcs: Vec<Npc>,
+    pub scaler: TickScaler,
+}
+
+impl Population {
+    pub fn new(npcs: Vec<Npc>) -> Self {
+        Self { npcs, scaler: TickScaler::default() }
+    }
+
+    pub fn by_id(&mut self, id: &str) -> Option<&mut Npc> {
+        self.npcs.iter_mut().find(|n| n.id == id)
+    }
+
+    /// Run one global tick. `tick` is the ever-increasing tick counter,
+    /// `player_pos` the player's position, `minutes` the time of day.
+    /// Near NPCs tick every call, Mid NPCs every 4th tick, Far NPCs
+    /// never (their `ticks_run` stays put). Returns the number of NPCs
+    /// ticked this call.
+    pub fn step(&mut self, tick: u64, player_pos: &Vec3, minutes: u16) -> usize {
+        let mut ticked = 0;
+        for npc in &mut self.npcs {
+            let distance = npc.position.distance(player_pos);
+            npc.band = self.scaler.band_for(distance, npc.band);
+            if self.scaler.should_tick(npc.band, tick) {
+                npc.advance_to(minutes);
+                npc.ticks_run += 1;
+                ticked += 1;
+            }
+        }
+        ticked
+    }
+
+    /// Serialisable snapshot of NPC last-known positions (for the
+    /// `world-state` crate: keyed by NPC id).
+    pub fn positions(&self) -> HashMap<String, Vec3> {
+        self.npcs.iter().map(|n| (n.id.clone(), n.position)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn day_schedule() -> Schedule {
+        Schedule::new(vec![
+            ScheduleRow::new(0, Activity::Sleep, "home"),
+            ScheduleRow::new(420, Activity::Eat, "home"),
+            ScheduleRow::new(480, Activity::Work, "mill"),
+            ScheduleRow::new(1020, Activity::Socialize, "tavern"),
+            ScheduleRow::new(1320, Activity::Sleep, "home"),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn schedule_advances_npc_through_its_day() {
+        let mut npc = Npc::new(
+            "n1", "Mara", "village",
+            Vec3::new(0.0, 0.0, 0.0), day_schedule(), AmbientBehaviour::Wander,
+        );
+        // 06:00 — still the overnight Sleep row (row starting at 0).
+        npc.advance_to(360);
+        assert_eq!(npc.activity, Activity::Sleep);
+        assert_eq!(npc.location, "home");
+        // 07:00 — Eat.
+        npc.advance_to(420);
+        assert_eq!(npc.activity, Activity::Eat);
+        // 08:00 — Work at the mill.
+        npc.advance_to(480);
+        assert_eq!(npc.activity, Activity::Work);
+        assert_eq!(npc.location, "mill");
+        // 17:00 — Socialize at the tavern.
+        npc.advance_to(1020);
+        assert_eq!(npc.activity, Activity::Socialize);
+        // 22:00 — Sleep again.
+        npc.advance_to(1320);
+        assert_eq!(npc.activity, Activity::Sleep);
+        // 23:59 — still asleep (last row wins to midnight).
+        npc.advance_to(1439);
+        assert_eq!(npc.activity, Activity::Sleep);
+    }
+
+    #[test]
+    fn schedule_rejects_empty_duplicate_and_out_of_range_rows() {
+        assert!(matches!(Schedule::new(vec![]), Err(PopulationError::EmptySchedule(_))));
+        assert!(matches!(
+            Schedule::new(vec![
+                ScheduleRow::new(0, Activity::Sleep, "home"),
+                ScheduleRow::new(0, Activity::Work, "mill"),
+            ]),
+            Err(PopulationError::DuplicateRow(0))
+        ));
+        assert!(matches!(
+            Schedule::new(vec![ScheduleRow::new(1440, Activity::Sleep, "home")]),
+            Err(PopulationError::BadStartMinutes(1440))
+        ));
+    }
+
+    #[test]
+    fn schedule_rows_need_not_be_given_sorted() {
+        let s = Schedule::new(vec![
+            ScheduleRow::new(480, Activity::Work, "mill"),
+            ScheduleRow::new(0, Activity::Sleep, "home"),
+        ])
+        .unwrap();
+        assert_eq!(s.activity_at(60).0, &Activity::Sleep);
+        assert_eq!(s.activity_at(500).0, &Activity::Work);
+    }
+
+    #[test]
+    fn spawner_respects_density_and_region_bounds() {
+        let region = Region::new("market", Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 50.0)).unwrap();
+        // 1000 m^2 at 2 per 100 m^2 -> 20 NPCs.
+        let spawner = CrowdSpawner::new(Density::new(2.0, 100).unwrap());
+        let npcs = spawner.spawn(&region, 42, "villager");
+        assert_eq!(npcs.len(), 20);
+        for npc in &npcs {
+            assert!(region.contains(&npc.position), "spawned outside region: {:?}", npc.position);
+            assert_eq!(npc.home_region, "market");
+        }
+        // Same seed -> identical placement (deterministic).
+        let again = spawner.spawn(&region, 42, "villager");
+        assert_eq!(npcs.iter().map(|n| n.position).collect::<Vec<_>>(), again.iter().map(|n| n.position).collect::<Vec<_>>());
+        // Different seed -> different placement.
+        let other = spawner.spawn(&region, 7, "villager");
+        assert_ne!(npcs[0].position, other[0].position);
+    }
+
+    #[test]
+    fn spawner_respects_max_cap_and_zero_density() {
+        let region = Region::new("plaza", Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 0.0, 100.0)).unwrap();
+        // 10_000 m^2 at 5 per 100 -> 500 wanted, capped at 30.
+        let spawner = CrowdSpawner::new(Density::new(5.0, 30).unwrap());
+        assert_eq!(spawner.spawn(&region, 1, "crowd").len(), 30);
+        let empty = CrowdSpawner::new(Density::new(0.0, 30).unwrap());
+        assert_eq!(empty.spawn(&region, 1, "crowd").len(), 0);
+    }
+
+    #[test]
+    fn tick_scaler_gives_documented_rates_at_documented_distances() {
+        let scaler = TickScaler::default();
+        // Fresh (Near) NPC at 10 m stays Near, interval 1.
+        assert_eq!(scaler.band_for(10.0, TickBand::Near), TickBand::Near);
+        assert_eq!(scaler.interval(TickBand::Near), Some(1));
+        // At 50 m it drops to Mid, interval 4.
+        assert_eq!(scaler.band_for(50.0, TickBand::Near), TickBand::Mid);
+        assert_eq!(scaler.interval(TickBand::Mid), Some(4));
+        // At 100 m it sleeps, interval None.
+        assert_eq!(scaler.band_for(100.0, TickBand::Mid), TickBand::Far);
+        assert_eq!(scaler.interval(TickBand::Far), None);
+        // should_tick: Near every tick, Mid every 4th, Far never.
+        assert!((0..8).all(|t| scaler.should_tick(TickBand::Near, t)));
+        assert_eq!((0..8).filter(|t| scaler.should_tick(TickBand::Mid, *t)).collect::<Vec<_>>(), vec![0, 4]);
+        assert!((0..8).all(|t| !scaler.should_tick(TickBand::Far, t)));
+    }
+
+    #[test]
+    fn tick_scaler_hysteresis_prevents_flapping() {
+        let scaler = TickScaler::default();
+        // Near edge is 25 m, margin 5 m: 27 m stays Near, 31 m drops to Mid.
+        assert_eq!(scaler.band_for(27.0, TickBand::Near), TickBand::Near);
+        assert_eq!(scaler.band_for(31.0, TickBand::Near), TickBand::Mid);
+        // Coming back: 23 m stays Mid, 19 m returns to Near.
+        assert_eq!(scaler.band_for(23.0, TickBand::Mid), TickBand::Mid);
+        assert_eq!(scaler.band_for(19.0, TickBand::Mid), TickBand::Near);
+        // Far edge is 75 m: 78 m stays Mid, 81 m sleeps; wakes only below 70 m.
+        assert_eq!(scaler.band_for(78.0, TickBand::Mid), TickBand::Mid);
+        assert_eq!(scaler.band_for(81.0, TickBand::Mid), TickBand::Far);
+        assert_eq!(scaler.band_for(72.0, TickBand::Far), TickBand::Far);
+        assert_eq!(scaler.band_for(69.0, TickBand::Far), TickBand::Mid);
+        // A far-away NPC settles straight to Far in one call — it
+        // never passes through Mid and never runs a stray tick.
+        assert_eq!(scaler.band_for(500.0, TickBand::Near), TickBand::Far);
+        // ... and a Far NPC walking right up to the player wakes
+        // straight to Near.
+        assert_eq!(scaler.band_for(10.0, TickBand::Far), TickBand::Near);
+    }
+
+    #[test]
+    fn far_npcs_accumulate_zero_ticks_near_tick_every_tick_mid_every_fourth() {
+        let mut pop = Population::new(vec![
+            Npc::new("near", "Near", "v", Vec3::new(0.0, 0.0, 0.0), day_schedule(), AmbientBehaviour::Idle),
+            Npc::new("mid", "Mid", "v", Vec3::new(50.0, 0.0, 0.0), day_schedule(), AmbientBehaviour::Idle),
+            Npc::new("far", "Far", "v", Vec3::new(500.0, 0.0, 0.0), day_schedule(), AmbientBehaviour::Idle),
+        ]);
+        let player = Vec3::new(0.0, 0.0, 0.0);
+        for tick in 0..100u64 {
+            pop.step(tick, &player, 600);
+        }
+        let ticks: HashMap<&str, u64> = pop.npcs.iter().map(|n| (n.id.as_str(), n.ticks_run)).collect();
+        assert_eq!(ticks["near"], 100, "near NPC must tick every tick");
+        assert_eq!(ticks["mid"], 25, "mid NPC must tick every 4th tick");
+        assert_eq!(ticks["far"], 0, "far NPC must accumulate zero ticks");
+        assert_eq!(pop.npcs[2].band, TickBand::Far);
+    }
+
+    #[test]
+    fn population_step_advances_schedule_only_for_ticked_npcs() {
+        let mut pop = Population::new(vec![
+            Npc::new("far", "Far", "v", Vec3::new(500.0, 0.0, 0.0), day_schedule(), AmbientBehaviour::Idle),
+        ]);
+        // 08:00 is Work, but the far NPC never ticks so it keeps its
+        // 00:00 activity (Sleep).
+        pop.step(0, &Vec3::new(0.0, 0.0, 0.0), 480);
+        assert_eq!(pop.npcs[0].activity, Activity::Sleep);
+        assert_eq!(pop.npcs[0].ticks_run, 0);
+    }
+
+    #[test]
+    fn serde_round_trip_for_npc_and_schedule() {
+        let npc = Npc::new("n1", "Mara", "village", Vec3::new(1.0, 0.0, 2.0), day_schedule(), AmbientBehaviour::Chat);
+        let json = serde_json::to_string(&npc).unwrap();
+        let back: Npc = serde_json::from_str(&json).unwrap();
+        assert_eq!(npc, back);
+    }
+}

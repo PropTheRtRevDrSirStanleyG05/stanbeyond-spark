@@ -1,0 +1,13 @@
+[package]
+name = "prefabs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Prefabs for the STANBEYOND Spark: reusable object templates; edit once, every instance updates (launch-competitiveness item 20)"
+
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

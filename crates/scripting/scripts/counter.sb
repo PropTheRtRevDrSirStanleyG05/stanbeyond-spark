@@ -1,0 +1,6 @@
+REM Demo STANBEYOND Basic script: creates a box and counts to three
+LET crate = CREATE BOX "crate"
+MOVE crate, 3, 0
+FOR i = 1 TO 3
+  PRINT "counter.sb: step "; i
+NEXT

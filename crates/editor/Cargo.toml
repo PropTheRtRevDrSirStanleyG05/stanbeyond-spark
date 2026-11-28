@@ -1,0 +1,125 @@
+[package]
+name = "editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+
+# The Android wgpu UI renders through the `renderer` crate, but only
+# when the `android-ui` feature is enabled — desktop builds never pay
+# for it, and Android builds never pull GPUI in (see android_ui.rs).
+[dependencies.renderer]
+path = "../renderer"
+optional = true
+
+# Chat panel (see chat.rs): reuses the workspace crates, never a
+# second client or a second MCP implementation.
+# - byok: the BYOK OpenAI-compatible client (local Ollama / LM Studio
+#   + cloud, key stored locally only).
+# - mcp-server: in-process MCP (SharedState + handle_request); the
+#   chat auto-starts it and auto-connects, no config file.
+# - scripting: STANBEYOND Basic transpile + Lua execution for the
+#   chat -> Basic -> scene proof path.
+# - input: the unified binding model (see bindings.rs).
+# - glb-tab: the 3D Modeling tab's real search + RAG backend
+#   (feature `gpui` only — see `modeling.rs`). The chat still
+#   builds its GLB workflow context locally in chat.rs (see
+#   `glb_tab_context`); the Modeling tab uses `glb-tab` directly.
+# - ai-playtest: the shared `AiAssist` gating config (items 11-12,
+#   doubly optional, OFF by default — see `state.rs` + `chat.rs`).
+#   The editor owns the toggles + chat/MCP wiring; the playtester
+#   and balancer themselves live in `ai-playtest` / `ai-balance`.
+[dependencies.ai-playtest]
+path = "../ai-playtest"
+[dependencies.ai-balance]
+path = "../ai-balance"
+# Mod browser panel (launch item 8): community .sbmod catalogs +
+# install/enable/uninstall, built on engine-core mods + the
+# `mod-browser` crate. The editor owns the panel state; the browser
+# crate owns catalog parsing + the install/trust logic.
+[dependencies.mod-browser]
+path = "../mod-browser"
+[dependencies.byok]
+path = "../byok"
+[dependencies.mcp-server]
+path = "../mcp-server"
+package = "mcp-server"
+[dependencies.scripting]
+path = "../scripting"
+[dependencies.input]
+path = "../input"
+[dependencies.share]
+path = "../share"
+# Live collaboration panel (Round 2, item 18): the editor owns
+# the panel state; the collab crate owns the op model, the doc,
+# the wire protocol and the session.
+[dependencies.collab]
+path = "../collab"
+# VR/XR panel (Round 4, item 36): the editor owns the panel
+# state; the vr-xr crate owns the session, the stereo views and
+# the OpenXR backend. VR is off by default.
+[dependencies.vr-xr]
+path = "../vr-xr"
+
+# Target-specific tokio (see root Cargo.toml): native gets the
+# multi-thread runtime, wasm32 gets current-thread only — tokio
+# refuses rt-multi-thread (and mio/net) on wasm32.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+
+[features]
+# Android wgpu UI frame rendering (scene via renderer + UI overlay
+# rects). The layout / hit-test / touch-dispatch logic in
+# android_ui.rs is always compiled and tested; only the GPU frame
+# render needs this feature.
+android-ui = ["dep:renderer"]
+
+# Gamepad detection (gilrs 0.11). Not default: gilrs has no Android
+# backend, so Android builds must not pull it in.
+gilrs = ["dep:gilrs"]
+
+# GPUI (Zed's UI framework) is OPTIONAL: the editor data model builds
+# without it. Enable the `gpui` feature to build the GPUI shell /
+# probe example. See GPUI_STATUS.md for the honest probe result.
+# The shell also needs the `physics` crate (Play steps real physics
+# and the shell injects the live stepper into the chat's MCP server)
+# and the `glb-tab` crate (the 3D Modeling tab runs the real
+# asset-library search + RAG retrieval against its embedded index).
+gpui = ["dep:gpui", "dep:physics", "dep:glb-tab"]
+
+[dependencies.gpui]
+version = "=0.2.2"
+optional = true
+
+[dependencies.physics]
+path = "../physics"
+optional = true
+
+[dependencies.glb-tab]
+path = "../glb-tab"
+optional = true
+
+# Gamepad detection (see bindings.rs `GilrsDetector`): gilrs 0.11
+# builds AND runs in this VM (probe 2026-11-27: `gilrs ok: 0
+# gamepad(s) connected`). Optional and NOT default: gilrs has no
+# Android backend, so Android builds must not pull it in. Desktop
+# builds enable it with `--features gilrs`.
+[dependencies.gilrs]
+version = "0.11"
+optional = true
+
+[dev-dependencies]
+# Tests build mod-pack fixtures with the same zip version engine-core uses.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[[example]]
+name = "gpui_probe"
+required-features = ["gpui"]

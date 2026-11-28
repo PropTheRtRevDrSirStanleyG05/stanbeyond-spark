@@ -1,0 +1,10 @@
+[package]
+name = "phone-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "One-click phone test for the STANBEYOND Spark: push the built APK to an Android phone over local Wi-Fi via adb"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"

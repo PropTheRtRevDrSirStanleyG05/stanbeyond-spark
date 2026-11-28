@@ -1,0 +1,13 @@
+[package]
+name = "engine-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+input = { path = "../input" }
+zip = { version = "2", default-features = false, features = ["deflate"] }

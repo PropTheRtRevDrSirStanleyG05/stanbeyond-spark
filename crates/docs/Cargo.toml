@@ -1,0 +1,15 @@
+[package]
+name = "docs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Built-in offline docs for the STANBEYOND Spark: bundled Markdown content, keyword search, context help, and a doc-example test harness that proves every documented Lua/Basic example runs"
+
+
+[dependencies]
+# Single source of truth for both language references: the docs
+# crate re-exports scripting::lua_reference() /
+# scripting::basic_reference() and never keeps a second copy.
+scripting = { path = "../scripting" }
+engine-core = { path = "../engine-core" }
+serde_json = "1"

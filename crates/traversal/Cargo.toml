@@ -1,0 +1,13 @@
+[package]
+name = "traversal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vehicles, mounts and flying traversal for the STANBEYOND Spark: fast travel that happens in the world, not a menu (open-world item 57)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"

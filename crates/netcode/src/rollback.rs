@@ -1,0 +1,701 @@
+//! GGPO-style rollback session: the core that drives any
+//! [`RollbackSim`](crate::sim::RollbackSim).
+//!
+//! How it works, per tick:
+//! 1. The session needs one input per player for tick `T`. The local
+//!    player's input for `T` was sampled `input_delay` ticks earlier
+//!    (default 2) so the remote player's input has time to arrive.
+//! 2. If the remote input for `T` has not arrived yet, the session
+//!    **predicts** it (repeats the last confirmed remote input, or
+//!    [`PlayerInput::NONE`](crate::input::PlayerInput::NONE)) and
+//!    simulates anyway — the game never stalls waiting for the network.
+//! 3. When the real remote input for `T` arrives later and differs
+//!    from the prediction, the session **rolls back**: it restores the
+//!    snapshot taken before tick `T` and resimulates `T..current`
+//!    with the corrected input. The player never sees this unless the
+//!    resimulation changes something visible.
+//! 4. Every tick's post-step checksum is recorded. Peers exchange
+//!    checksums; a mismatch on a tick below the confirmed prefix —
+//!    every tick up to it fully confirmed — is a **desync** (the sims
+//!    have diverged for real, not just a late packet), reported via
+//!    [`DesyncInfo`]. A checksum is only final once the whole prefix
+//!    covers it, because the state at tick T depends on every tick
+//!    before T: a rollback to an earlier tick can still change
+//!    checksum(T) even when T's own inputs are confirmed.
+//!
+//! Snapshots are a ring of the last [`DEFAULT_HISTORY`] ticks (4
+//! seconds at 60 Hz). A rollback to a tick older than the ring is a
+//! `missed_rollback` — the session cannot recover that tick locally
+//! (v0.1 reports it; a full state resync is post-v0.1 work).
+
+use crate::checksum::checksum_bytes;
+use crate::input::PlayerInput;
+use crate::sim::{RollbackSim, MAX_PLAYERS};
+use std::collections::{HashMap, VecDeque};
+
+/// Default input delay in ticks: local input sampled now applies 2
+/// ticks from now, giving the remote input 2 ticks (≈33 ms) to arrive
+/// before the tick must simulate. GGPO's standard default.
+pub const DEFAULT_INPUT_DELAY: u32 = 2;
+/// How many pre-tick snapshots are kept (240 ticks = 4 s at 60 Hz).
+/// A snapshot's size is the sim's state size (tens of bytes for the
+/// test sim, a few KB for the scene adapter), so this is cheap.
+pub const DEFAULT_HISTORY: usize = 240;
+
+/// A confirmed desync: both sides simulated tick `tick` with all
+/// inputs confirmed, and their checksums differ. The sims have
+/// genuinely diverged — this is never caused by a late packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesyncInfo {
+    pub tick: u32,
+    pub local_checksum: u64,
+    pub remote_checksum: u64,
+}
+
+/// What a late remote input did, for the caller to log/act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputArrival {
+    /// The input was for a future tick, or matched the prediction:
+    /// nothing to redo.
+    Accepted,
+    /// The input differed from a prediction already simulated:
+    /// the session rolled back and resimulated.
+    RolledBack { from_tick: u32, resimulated: u32 },
+    /// The input was for a tick older than the snapshot ring: the
+    /// session could not roll back to it.
+    TooOld { tick: u32 },
+}
+
+/// The rollback session. Owns the sim; the network layer
+/// ([`crate::session::NetSession`]) feeds it inputs and checksums.
+pub struct RollbackSession<S: RollbackSim> {
+    sim: S,
+    local_player: usize,
+    input_delay: u32,
+    max_history: usize,
+    /// Next tick to simulate.
+    current_tick: u32,
+    /// Pre-tick snapshots: (tick, state before tick `tick`).
+    snapshots: VecDeque<(u32, Vec<u8>)>,
+    /// Inputs actually used per simulated tick (confirmed or predicted).
+    inputs_used: HashMap<u32, [PlayerInput; MAX_PLAYERS]>,
+    /// Per tick, per player: was the used input confirmed (really
+    /// received) or predicted?
+    confirmed: HashMap<u32, [bool; MAX_PLAYERS]>,
+    /// Post-step checksums per tick.
+    checksums: HashMap<u32, u64>,
+    /// Inputs confirmed for future (not yet simulated) ticks.
+    future_inputs: HashMap<u32, [PlayerInput; MAX_PLAYERS]>,
+    future_confirmed: HashMap<u32, [bool; MAX_PLAYERS]>,
+    /// Last confirmed input per player (prediction source).
+    last_confirmed: [PlayerInput; MAX_PLAYERS],
+    /// Highest tick with a confirmed input, per player.
+    last_confirmed_tick: [Option<u32>; MAX_PLAYERS],
+    /// Remote checksums received, keyed by tick (compared lazily:
+    /// only once the local tick's inputs are all confirmed).
+    remote_checksums: HashMap<u32, u64>,
+    desyncs: Vec<DesyncInfo>,
+    rollback_count: u32,
+    resimulated_ticks: u64,
+    max_resimulated: u32,
+    missed_rollbacks: u32,
+}
+
+impl<S: RollbackSim> RollbackSession<S> {
+    /// New session driving `sim`. `local_player` is this side's slot
+    /// (0 = host, 1 = joiner in v0.1).
+    pub fn new(sim: S, local_player: usize) -> Self {
+        Self::with_options(sim, local_player, DEFAULT_INPUT_DELAY, DEFAULT_HISTORY)
+    }
+
+    pub fn with_options(
+        sim: S,
+        local_player: usize,
+        input_delay: u32,
+        max_history: usize,
+    ) -> Self {
+        assert!(local_player < MAX_PLAYERS, "local_player must be 0 or 1");
+        assert_eq!(
+            sim.player_count(),
+            MAX_PLAYERS,
+            "v0.1 rollback sessions are 2-player"
+        );
+        let mut session = Self {
+            sim,
+            local_player,
+            input_delay,
+            max_history: max_history.max(2),
+            current_tick: 0,
+            snapshots: VecDeque::new(),
+            inputs_used: HashMap::new(),
+            confirmed: HashMap::new(),
+            checksums: HashMap::new(),
+            future_inputs: HashMap::new(),
+            future_confirmed: HashMap::new(),
+            last_confirmed: [PlayerInput::NONE; MAX_PLAYERS],
+            last_confirmed_tick: [None; MAX_PLAYERS],
+            remote_checksums: HashMap::new(),
+            desyncs: Vec::new(),
+            rollback_count: 0,
+            resimulated_ticks: 0,
+            max_resimulated: 0,
+            missed_rollbacks: 0,
+        };
+        // Startup: the first `input_delay` ticks have no sampled local
+        // input (sampling starts at tick 0 for tick `input_delay`) —
+        // they use NONE, confirmed, as in GGPO. Without this the
+        // local player's ticks 0..delay-1 would stay unconfirmed
+        // forever and the confirmed prefix (hence every checksum
+        // comparison) would never advance past 0.
+        for tick in 0..input_delay {
+            session.queue_local_input(tick, PlayerInput::NONE);
+        }
+        session
+    }
+
+    /// The sim this session drives (read-only).
+    pub fn sim(&self) -> &S {
+        &self.sim
+    }
+
+    /// The sim this session drives (mutable, e.g. for inspection).
+    pub fn sim_mut(&mut self) -> &mut S {
+        &mut self.sim
+    }
+
+    pub fn local_player(&self) -> usize {
+        self.local_player
+    }
+
+    pub fn remote_player(&self) -> usize {
+        1 - self.local_player
+    }
+
+    pub fn input_delay(&self) -> u32 {
+        self.input_delay
+    }
+
+    /// Next tick to simulate.
+    pub fn current_tick(&self) -> u32 {
+        self.current_tick
+    }
+
+    pub fn rollback_count(&self) -> u32 {
+        self.rollback_count
+    }
+
+    pub fn resimulated_ticks(&self) -> u64 {
+        self.resimulated_ticks
+    }
+
+    pub fn max_resimulated(&self) -> u32 {
+        self.max_resimulated
+    }
+
+    pub fn missed_rollbacks(&self) -> u32 {
+        self.missed_rollbacks
+    }
+
+    /// Post-step checksum for a simulated tick, if it was simulated.
+    pub fn checksum(&self, tick: u32) -> Option<u64> {
+        self.checksums.get(&tick).copied()
+    }
+
+    /// The input this session used (confirmed or predicted) for
+    /// `player` on `tick`, for simulated ticks; `None` when the tick
+    /// has not been simulated yet. The transport uses it to build its
+    /// redundancy window (re-sending what was actually used).
+    pub fn input_used(&self, tick: u32, player: usize) -> Option<PlayerInput> {
+        if player >= MAX_PLAYERS {
+            return None;
+        }
+        if tick < self.current_tick {
+            self.inputs_used.get(&tick).map(|inputs| inputs[player])
+        } else {
+            let entry = self.future_inputs.get(&tick)?;
+            let flags = self.future_confirmed.get(&tick)?;
+            if flags[player] {
+                Some(entry[player])
+            } else {
+                None
+            }
+        }
+    }
+
+    /// All (tick, checksum) pairs, sorted by tick.
+    pub fn checksum_history(&self) -> Vec<(u32, u64)> {
+        let mut out: Vec<(u32, u64)> = self.checksums.iter().map(|(&t, &c)| (t, c)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// True when every input for `tick` is confirmed (nothing
+    /// predicted). Only meaningful for simulated ticks (`tick <
+    /// current_tick`); future ticks are never "confirmed".
+    pub fn inputs_confirmed(&self, tick: u32) -> bool {
+        if tick >= self.current_tick {
+            return false;
+        }
+        self.confirmed
+            .get(&tick)
+            .copied()
+            .unwrap_or([false; MAX_PLAYERS])
+            .iter()
+            .all(|&c| c)
+    }
+
+    /// The confirmed prefix: every tick below the returned value has
+    /// all inputs confirmed. A tick's checksum is only final once the
+    /// whole prefix covers it — the state at tick T depends on every
+    /// tick before T, so a later rollback to an earlier tick can still
+    /// change checksum(T) even when T's own inputs are confirmed.
+    /// Checksums are sent and compared only below this prefix.
+    pub fn confirmed_prefix(&self) -> u32 {
+        let mut tick = 0u32;
+        while self.inputs_confirmed(tick) {
+            tick += 1;
+        }
+        tick
+    }
+
+    /// Confirmed desyncs found so far.
+    pub fn desyncs(&self) -> &[DesyncInfo] {
+        &self.desyncs
+    }
+
+    pub fn desynced(&self) -> bool {
+        !self.desyncs.is_empty()
+    }
+
+    /// True when every tick below `current_tick` has the remote
+    /// player's input confirmed (nothing is still predicted).
+    pub fn all_remote_confirmed(&self) -> bool {
+        let remote = self.remote_player();
+        for tick in 0..self.current_tick {
+            match self.confirmed.get(&tick) {
+                Some(flags) if flags[remote] => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Queue the local player's input for `tick` (sampled now, applied
+    /// at `tick` — the caller adds the input delay). Same path as a
+    /// remote input: a late local input that contradicts a prediction
+    /// also rolls back, so the logic has one code path.
+    pub fn queue_local_input(&mut self, tick: u32, input: PlayerInput) -> InputArrival {
+        self.queue_input(tick, self.local_player, input)
+    }
+
+    /// Queue the remote player's input for `tick`. Returns what the
+    /// arrival did (see [`InputArrival`]).
+    pub fn queue_remote_input(&mut self, tick: u32, input: PlayerInput) -> InputArrival {
+        self.queue_input(tick, self.remote_player(), input)
+    }
+
+    /// Queue `player`'s input for `tick`.
+    pub fn queue_input(&mut self, tick: u32, player: usize, input: PlayerInput) -> InputArrival {
+        assert!(player < MAX_PLAYERS);
+        // Track the newest confirmed input per player (prediction source).
+        if self.last_confirmed_tick[player].map_or(true, |t| tick >= t) {
+            self.last_confirmed[player] = input;
+            self.last_confirmed_tick[player] = Some(tick);
+        }
+        if tick >= self.current_tick {
+            let entry = self.future_inputs.entry(tick).or_insert([PlayerInput::NONE; MAX_PLAYERS]);
+            entry[player] = input;
+            let flags = self
+                .future_confirmed
+                .entry(tick)
+                .or_insert([false; MAX_PLAYERS]);
+            flags[player] = true;
+            return InputArrival::Accepted;
+        }
+        // Tick already simulated: compare with what was used.
+        let used = self.inputs_used.get(&tick).copied();
+        match used {
+            Some(inputs) if inputs[player] != input => {
+                // Correct the record, then roll back to this tick.
+                let mut inputs = inputs;
+                inputs[player] = input;
+                self.inputs_used.insert(tick, inputs);
+                let mut flags = self.confirmed.get(&tick).copied().unwrap_or([false; MAX_PLAYERS]);
+                flags[player] = true;
+                self.confirmed.insert(tick, flags);
+                match self.rollback_to(tick) {
+                    Ok(resimulated) => InputArrival::RolledBack {
+                        from_tick: tick,
+                        resimulated,
+                    },
+                    Err(_) => {
+                        self.missed_rollbacks += 1;
+                        InputArrival::TooOld { tick }
+                    }
+                }
+            }
+            Some(_) => {
+                // Matches the prediction (or an earlier confirmation):
+                // just mark it confirmed.
+                let mut flags = self.confirmed.get(&tick).copied().unwrap_or([false; MAX_PLAYERS]);
+                flags[player] = true;
+                self.confirmed.insert(tick, flags);
+                self.verify_pending_checksums();
+                InputArrival::Accepted
+            }
+            None => {
+                // Tick was simulated but its inputs record is gone
+                // (trimmed with the snapshot ring): treat as too old.
+                self.missed_rollbacks += 1;
+                InputArrival::TooOld { tick }
+            }
+        }
+    }
+
+    /// Simulate the next tick and return its post-step checksum.
+    /// Inputs come from confirmed queues where available, else from
+    /// prediction (last confirmed input per player, else NONE).
+    pub fn advance(&mut self) -> u64 {
+        let tick = self.current_tick;
+        // Resolve inputs for this tick.
+        let mut used = [PlayerInput::NONE; MAX_PLAYERS];
+        let mut flags = [false; MAX_PLAYERS];
+        if let Some(queued) = self.future_inputs.remove(&tick) {
+            let qflags = self.future_confirmed.remove(&tick).unwrap_or([false; MAX_PLAYERS]);
+            for p in 0..MAX_PLAYERS {
+                if qflags[p] {
+                    used[p] = queued[p];
+                    flags[p] = true;
+                }
+            }
+        }
+        for p in 0..MAX_PLAYERS {
+            if !flags[p] {
+                used[p] = self.last_confirmed[p];
+            }
+        }
+        // Snapshot the pre-tick state, then step.
+        let state = self.sim.save_state();
+        self.snapshots.push_back((tick, state));
+        while self.snapshots.len() > self.max_history {
+            self.snapshots.pop_front();
+        }
+        self.sim.step(&used);
+        let sum = self.sim.checksum();
+        self.inputs_used.insert(tick, used);
+        self.confirmed.insert(tick, flags);
+        self.checksums.insert(tick, sum);
+        self.current_tick += 1;
+        self.verify_pending_checksums();
+        sum
+    }
+
+    /// Roll back to `tick` (restoring its pre-tick snapshot) and
+    /// resimulate up to the current tick. Returns the number of ticks
+    /// resimulated, or an error when the snapshot is gone.
+    fn rollback_to(&mut self, tick: u32) -> Result<u32, String> {
+        let state = match self.snapshots.iter().find(|(t, _)| *t == tick) {
+            Some((_, s)) => s.clone(),
+            None => return Err(format!("no snapshot for tick {tick}")),
+        };
+        self.sim.load_state(&state).map_err(|e| e)?;
+        let end = self.current_tick;
+        let mut resimulated = 0u32;
+        for t in tick..end {
+            // Inputs for the resimulated tick: confirmed where known,
+            // else re-predict from the newest confirmed input.
+            let mut used = self.inputs_used.get(&t).copied().unwrap_or([PlayerInput::NONE; MAX_PLAYERS]);
+            let mut flags = self.confirmed.get(&t).copied().unwrap_or([false; MAX_PLAYERS]);
+            // A future-queue entry may hold a confirmed input that
+            // arrived after the tick was first simulated.
+            if let Some(queued) = self.future_inputs.get(&t) {
+                if let Some(qflags) = self.future_confirmed.get(&t) {
+                    for p in 0..MAX_PLAYERS {
+                        if qflags[p] {
+                            used[p] = queued[p];
+                            flags[p] = true;
+                        }
+                    }
+                }
+            }
+            for p in 0..MAX_PLAYERS {
+                if !flags[p] {
+                    used[p] = self.last_confirmed[p];
+                }
+            }
+            self.sim.step(&used);
+            let sum = self.sim.checksum();
+            self.inputs_used.insert(t, used);
+            self.confirmed.insert(t, flags);
+            self.checksums.insert(t, sum);
+            // The pre-state snapshot for t+1 is now the current state.
+            if t + 1 < end {
+                let next_state = self.sim.save_state();
+                self.set_snapshot(t + 1, next_state);
+            }
+            resimulated += 1;
+        }
+        self.rollback_count += 1;
+        self.resimulated_ticks += resimulated as u64;
+        self.max_resimulated = self.max_resimulated.max(resimulated);
+        self.verify_pending_checksums();
+        Ok(resimulated)
+    }
+
+    fn set_snapshot(&mut self, tick: u32, state: Vec<u8>) {
+        if let Some(slot) = self.snapshots.iter_mut().find(|(t, _)| *t == tick) {
+            slot.1 = state;
+        } else {
+            self.snapshots.push_back((tick, state));
+        }
+    }
+
+    /// Record the peer's checksum for `tick`. Compared lazily, only
+    /// once the confirmed prefix covers `tick` (see
+    /// [`confirmed_prefix`](Self::confirmed_prefix)): a checksum sent
+    /// from a predicted state goes stale when its sender rolls back,
+    /// so comparing it early would report a false desync.
+    pub fn note_remote_checksum(&mut self, tick: u32, sum: u64) {
+        self.remote_checksums.insert(tick, sum);
+        self.verify_pending_checksums();
+    }
+
+    /// Compare every held remote checksum against the local one, for
+    /// ticks below the confirmed prefix (see
+    /// [`confirmed_prefix`](Self::confirmed_prefix)). Returns the
+    /// newly found desyncs (if any).
+    pub fn verify_pending_checksums(&mut self) -> Vec<DesyncInfo> {
+        let mut found = Vec::new();
+        let prefix = self.confirmed_prefix();
+        let ticks: Vec<u32> = self.remote_checksums.keys().copied().collect();
+        for tick in ticks {
+            if tick >= prefix {
+                continue;
+            }
+            let Some(&remote) = self.remote_checksums.get(&tick) else {
+                continue;
+            };
+            let Some(&local) = self.checksums.get(&tick) else {
+                continue;
+            };
+            if local != remote
+                && !self.desyncs.iter().any(|d| d.tick == tick)
+            {
+                let info = DesyncInfo {
+                    tick,
+                    local_checksum: local,
+                    remote_checksum: remote,
+                };
+                self.desyncs.push(info.clone());
+                found.push(info);
+            }
+        }
+        found
+    }
+}
+
+/// Convenience: hash a snapshot's bytes (used by sims whose checksum
+/// is the hash of their state bytes).
+pub fn state_checksum(state: &[u8]) -> u64 {
+    checksum_bytes(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::BUTTON_JUMP;
+    use crate::test_sim::DeterministicSim;
+
+    /// Scripted input: deterministic function of tick + player, so two
+    /// sessions fed it must agree exactly. The `* 2` on the player
+    /// slot matters: player 1 must be doing something non-trivial
+    /// from tick 0 (phase 2, full-left), or predictions of NONE would
+    /// accidentally match reality for the first 15 ticks and no test
+    /// would ever exercise a misprediction.
+    fn scripted(tick: u32, player: usize) -> PlayerInput {
+        let phase = (tick / 15 + player as u32 * 2) % 4;
+        let move_x = match phase {
+            0 => 127,
+            1 => 0,
+            2 => -127,
+            _ => 64,
+        };
+        let mut buttons = 0;
+        if tick % 37 == (player as u32 * 11) % 37 {
+            buttons |= BUTTON_JUMP;
+        }
+        PlayerInput {
+            buttons,
+            move_x,
+            move_y: 0,
+        }
+    }
+
+    /// Run a session for `ticks` ticks with all inputs confirmed ahead
+    /// of time (the no-mispredict reference run).
+    fn reference_run(ticks: u32) -> (DeterministicSim, Vec<(u32, u64)>) {
+        let mut session = RollbackSession::new(DeterministicSim::new(), 0);
+        for t in 0..ticks {
+            session.queue_local_input(t, scripted(t, 0));
+            session.queue_remote_input(t, scripted(t, 1));
+        }
+        for _ in 0..ticks {
+            session.advance();
+        }
+        let sim = session.sim().clone();
+        (sim, session.checksum_history())
+    }
+
+    #[test]
+    fn rollback_correctness_wrong_prediction_resimulates_to_reference() {
+        // Session A: perfect knowledge (reference). Session B: remote
+        // inputs arrive late — every remote input is predicted wrong
+        // (NONE) until the real one arrives 5 ticks later, forcing
+        // rollbacks. Both must end with identical states + checksums.
+        let ticks = 120;
+        let (ref_sim, ref_checksums) = reference_run(ticks);
+
+        let mut session = RollbackSession::new(DeterministicSim::new(), 0);
+        for t in 0..ticks {
+            // Local inputs are always on time.
+            session.queue_local_input(t, scripted(t, 0));
+            // Remote inputs for tick t-5 arrive now (5 ticks late);
+            // ticks t..t+4 are predicted from the last confirmed one.
+            if t >= 5 {
+                session.queue_remote_input(t - 5, scripted(t - 5, 1));
+            }
+            session.advance();
+        }
+        // Drain the last 5 late inputs.
+        for t in (ticks - 5)..ticks {
+            session.queue_remote_input(t, scripted(t, 1));
+        }
+        assert!(
+            session.rollback_count() > 0,
+            "late inputs must have triggered rollbacks"
+        );
+        assert_eq!(session.sim(), &ref_sim, "state must match the reference run");
+        assert_eq!(
+            session.checksum_history(),
+            ref_checksums,
+            "every per-tick checksum must match the reference run"
+        );
+        assert!(!session.desynced());
+    }
+
+    #[test]
+    fn checksum_desync_detection_corrupt_input_diverges_and_reports() {
+        // Two sessions, same inputs except session B's remote player
+        // does something different on tick 40 (a corrupted input).
+        // Their checksums must diverge from tick 40 on, and exchanging
+        // checksums must report the desync at tick 40.
+        let ticks = 80;
+        let mut a = RollbackSession::new(DeterministicSim::new(), 0);
+        let mut b = RollbackSession::new(DeterministicSim::new(), 0);
+        for t in 0..ticks {
+            let ia = scripted(t, 0);
+            let ib = scripted(t, 1);
+            a.queue_local_input(t, ia);
+            a.queue_remote_input(t, ib);
+            b.queue_local_input(t, ia);
+            // Corrupt tick 40 for B only: jump + full-left instead of
+            // the scripted input.
+            let ib_corrupt = if t == 40 {
+                PlayerInput {
+                    buttons: BUTTON_JUMP,
+                    move_x: -127,
+                    move_y: 0,
+                }
+            } else {
+                ib
+            };
+            b.queue_remote_input(t, ib_corrupt);
+        }
+        for _ in 0..ticks {
+            a.advance();
+            b.advance();
+        }
+        // Checksums agree before 40, diverge at 40.
+        for t in 0..40 {
+            assert_eq!(a.checksum(t), b.checksum(t), "tick {t} must agree");
+        }
+        assert_ne!(a.checksum(40), b.checksum(40), "tick 40 must diverge");
+        assert_ne!(a.sim(), b.sim());
+        // Exchange checksums: A learns B's, and must report desyncs.
+        for (tick, sum) in b.checksum_history() {
+            a.note_remote_checksum(tick, sum);
+        }
+        assert!(a.desynced(), "desync must be reported");
+        let first = a.desyncs().iter().min_by_key(|d| d.tick).unwrap();
+        assert_eq!(first.tick, 40, "first desync must be tick 40");
+        assert_eq!(first.local_checksum, a.checksum(40).unwrap());
+        assert_eq!(first.remote_checksum, b.checksum(40).unwrap());
+    }
+
+    #[test]
+    fn predicted_checksums_never_false_desync() {
+        // Remote checksums arrive while the local tick is still
+        // predicted: no desync is reported until inputs confirm.
+        // After the real inputs arrive and the rollback resimulates,
+        // the checksums agree and still no desync is reported.
+        let mut a = RollbackSession::new(DeterministicSim::new(), 0);
+        let mut b = RollbackSession::new(DeterministicSim::new(), 0);
+        for t in 0..30 {
+            a.queue_local_input(t, scripted(t, 0));
+            b.queue_local_input(t, scripted(t, 0));
+            // NOTE: A deliberately does NOT queue remote inputs here:
+            // it must simulate its first 10 ticks on predictions.
+            b.queue_remote_input(t, scripted(t, 1));
+        }
+        // A simulates 10 ticks with NO remote inputs (all predicted),
+        // while B simulates them with the real inputs.
+        for _ in 0..10 {
+            a.advance();
+            b.advance();
+        }
+        // B's checksums arrive at A while A's ticks are predicted.
+        for (tick, sum) in b.checksum_history() {
+            a.note_remote_checksum(tick, sum);
+        }
+        assert!(!a.desynced(), "predicted ticks must not false-desync");
+        // Now the real remote inputs arrive; A rolls back and agrees.
+        for t in 0..10 {
+            a.queue_remote_input(t, scripted(t, 1));
+        }
+        assert!(a.rollback_count() > 0);
+        assert!(!a.desynced(), "no desync after the rollback corrects");
+        for t in 0..10 {
+            assert_eq!(a.checksum(t), b.checksum(t), "tick {t} must agree after rollback");
+        }
+    }
+
+    #[test]
+    fn input_delay_and_snapshot_ring_behave() {
+        let mut session = RollbackSession::with_options(DeterministicSim::new(), 1, 2, 8);
+        assert_eq!(session.local_player(), 1);
+        assert_eq!(session.remote_player(), 0);
+        assert_eq!(session.input_delay(), 2);
+        for t in 0..20 {
+            session.queue_local_input(t, scripted(t, 1));
+            session.queue_remote_input(t, scripted(t, 0));
+            session.advance();
+        }
+        assert_eq!(session.current_tick(), 20);
+        // The ring keeps at most 8 snapshots.
+        assert!(session.checksum_history().len() == 20);
+        // A rollback to a trimmed tick fails honestly (TooOld), and is
+        // counted instead of panicking. (Tick 0's scripted remote input
+        // is jump + full-right, so full-left with no buttons is a real
+        // contradiction, not a repeat of the prediction.)
+        let arrival = session.queue_remote_input(
+            0,
+            PlayerInput {
+                buttons: 0,
+                move_x: -127,
+                move_y: 0,
+            },
+        );
+        assert_eq!(arrival, InputArrival::TooOld { tick: 0 });
+        assert_eq!(session.missed_rollbacks(), 1);
+    }
+}

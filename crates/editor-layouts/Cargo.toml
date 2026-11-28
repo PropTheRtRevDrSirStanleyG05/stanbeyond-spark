@@ -1,0 +1,11 @@
+[package]
+name = "editor-layouts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Editor layouts + live value tweaking for the STANBEYOND Spark: detachable panels, saved layouts, tweak-while-playing sessions"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

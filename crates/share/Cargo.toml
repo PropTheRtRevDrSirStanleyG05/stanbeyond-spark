@@ -1,0 +1,16 @@
+[package]
+name = "share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "One-click share for STANBEYOND Spark (Round 1, item 9): export the game to HTML/WASM, zip it, publish to itch.io via butler, or serve a shareable local play link"
+
+[dependencies]
+thiserror = "2"
+# zip 2.6.1 (MIT OR Apache-2.0) — already in the workspace lock
+# (editor dev-dependency). Deflate only; no bzip2/lzma/zstd.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[[bin]]
+name = "share"
+path = "src/bin/share.rs"

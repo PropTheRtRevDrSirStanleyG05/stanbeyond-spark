@@ -1,0 +1,11 @@
+[package]
+name = "enemy-ai"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Enemy AI as dropdown rows for the STANBEYOND Spark: patrol / chase / attack / flee state rows, no behaviour trees, no node graph"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

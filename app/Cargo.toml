@@ -1,0 +1,107 @@
+[package]
+name = "stanbeyond-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Default: the desktop editor shell (GPUI). Build with
+# --no-default-features for a headless binary (MCP modes + CLI
+# only; the editor launch then prints how to rebuild with GPUI).
+default = ["gpui"]
+gpui = ["editor/gpui"]
+# Android wgpu UI frame rendering (forwards to the editor's
+# `android-ui` feature): the Android entry point
+# (`src/android.rs`, `android_main`) renders frames through it.
+# Enabled by packaging/android-apk.sh; desktop builds never pay
+# for it. The Android build also gets the `android-activity`
+# NativeActivity glue below.
+android-ui = ["editor/android-ui"]
+
+[[bin]]
+name = "stanbeyond-engine"
+path = "src/main.rs"
+
+[lib]
+name = "stanbeyond_engine"
+path = "src/lib.rs"
+# cdylib is required by cargo-apk: the .so is what NativeActivity
+# loads on Android. rlib stays for the desktop binary/tests.
+crate-type = ["cdylib", "rlib"]
+
+# cargo-apk config for the Android .APK (see packaging/android-apk.sh).
+# cargo-apk generates AndroidManifest.xml from this table at build
+# time — there is no hand-written manifest file. Package name matches
+# packaging/phone-test.sh's default. targetSdkVersion 34 = the
+# highest installed platform in this VM (android-34 / android-36);
+# cargo-apk defaults to 30, which is not installed. minSdkVersion 21
+# matches the NDK clang target (aarch64-linux-android21).
+[package.metadata.android]
+package = "com.stanbeyond.engine"
+
+[package.metadata.android.sdk]
+min_sdk_version = 21
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "STANBEYOND Spark"
+has_code = true
+
+[package.metadata.android.application.activity]
+name = "android.app.NativeActivity"
+
+[dependencies]
+engine-core = { path = "../crates/engine-core" }
+physics = { path = "../crates/physics" }
+renderer = { path = "../crates/renderer" }
+scripting = { path = "../crates/scripting" }
+editor = { path = "../crates/editor" }
+byok = { path = "../crates/byok" }
+mcp-server = { path = "../crates/mcp-server" }
+glb-tab = { path = "../crates/glb-tab" }
+serde_json = "1"
+anyhow = "1"
+# Target-specific tokio (see root Cargo.toml note): "full" pulls
+# mio/net, which cannot build for wasm32-unknown-unknown; and
+# rt-multi-thread is refused by tokio itself on wasm.
+# NOTE: target tables must come last in this file — anything after
+# one belongs to that target table, not to [dependencies].
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+# wasm32-only: the HTML export's JS bridge (src/web.rs).
+# wasm-bindgen 0.2.130 (MIT OR Apache-2.0) + web-sys 0.3.107
+# (MIT OR Apache-2.0) — licences verified in the cached crates.io
+# metadata before adding. wgpu is the same 30 the renderer crate
+# uses; the web module needs it directly for the surface render
+# (the renderer itself is headless-only). Native builds never pay
+# for any of these.
+wasm-bindgen = "0.2"
+# Required by #[wasm_bindgen] on async fns (init_render returns a
+# Promise): wasm-bindgen-futures 0.4.80, MIT OR Apache-2.0.
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Document", "HtmlCanvasElement", "Element"] }
+wgpu = "30"
+
+# Android-only: NativeActivity glue. Provides
+# `ANativeActivity_onCreate` (what the manifest's
+# `android.app.NativeActivity` looks up in the .so) and spawns our
+# `android_main` thread (see src/android.rs). MIT OR Apache-2.0
+# (android-activity 0.6.1, verified 2026-11-27 in the cached
+# crates.io metadata; its transitive deps — jni, ndk, ndk-sys,
+# num_enum, android-properties, log — are all MIT/Apache-2.0 or
+# BSD-3-Clause/MIT/Apache-2.0). Target-gated: never built or linked
+# on desktop, so no desktop build pays for it.
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+# Surface presentation (app/src/android.rs): raw window/display
+# handles for the renderer's `create_presenter`. The window handle
+# is built from `NativeWindow::ptr()` (android-activity's ndk is
+# built without its `rwh_06` feature, so there is no
+# `HasWindowHandle` impl); the display handle is the empty Android
+# one — ndk's `NativeWindow` has no `HasDisplayHandle` impl. raw-window-handle
+# 0.6.2 — MIT OR Apache-2.0 OR Zlib (verified 2026-11-28 in the
+# cached crates.io metadata). Target-gated: never built or linked
+# on desktop.
+raw-window-handle = "0.6"

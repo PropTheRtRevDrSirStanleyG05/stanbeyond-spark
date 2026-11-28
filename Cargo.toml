@@ -1,0 +1,123 @@
+[workspace]
+members = [
+    "crates/engine-core",
+    "crates/input",
+    "crates/physics",
+    "crates/renderer",
+    "crates/scripting",
+    "crates/editor",
+    "crates/byok",
+    "crates/mcp-server",
+    "crates/glb-tab",
+    "crates/importers",
+    "app",
+    # --- Round 2, items 13-17 ---
+    "crates/dialogue",
+    "crates/versioning",
+    "crates/save-system",
+    "crates/phone-test",
+    "crates/localization",
+    # --- Competitiveness round 2, items 11-12 (AI playtester /
+    # difficulty balancing — doubly optional, OFF by default) ---
+    "crates/ai-playtest",
+    "crates/ai-balance",
+    # --- Phase 2, items 5-7 ---
+    "crates/particles",
+    "crates/level-edit",
+    "crates/sfx",
+    # --- Round 3B, items 23-26 ---
+    "crates/timeline",
+    "crates/camera",
+    "crates/enemy-ai",
+    "crates/viewport-tools",
+    # --- Round 5B, items 42-45 ---
+    "crates/touch-controls",
+    "crates/live-reimport",
+    "crates/editor-layouts",
+    "crates/platform-services",
+    # --- Open-world A, items 46-48 + 51 ---
+    "crates/world-streaming",
+    "crates/origin",
+    "crates/terrain-stream",
+    "crates/regions",
+    # --- Open-world B, items 49-50 + 55 ---
+    "crates/hlod",
+    "crates/foliage",
+    "crates/asset-streaming",
+    # --- Open-world C, items 52-54 + 57 ---
+    "crates/population",
+    "crates/world-state",
+    "crates/portals",
+    "crates/traversal",
+    # --- Round 3A, items 19-22 ---
+    "crates/sprite-editor",
+    "crates/prefabs",
+    "crates/controllers",
+    "crates/hud",
+    # --- Round 4A, items 27-31 ---
+    "crates/navmesh",
+    "crates/postfx",
+    "crates/lod",
+    "crates/environment",
+    "crates/spatial-audio",
+    # --- Round 4B, items 32-35 ---
+    "crates/spine",
+    "crates/rich-text",
+    "crates/build-presets",
+    "crates/video",
+    # --- Round 5A, items 37-41 ---
+    "crates/anim-state",
+    "crates/lightmap",
+    "crates/destructible",
+    "crates/softbody",
+    "crates/adaptive-music",
+    # --- Built-in docs system ---
+    "crates/docs",
+    # --- Phase 1, items 1-4 ---
+    "crates/asset-library",
+    "crates/quest-runner",
+    "crates/profiler",
+    # --- Phase 2, item 8: in-editor mod browser ---
+    "crates/mod-browser",
+    # --- Round 1, item 9: one-click share / itch.io publish ---
+    "crates/share",
+    # --- Launch competitiveness, item 10 (rollback multiplayer netcode) ---
+    "crates/netcode",
+    # --- Launch competitiveness round 2, item 18 (live collaboration) ---
+    "crates/collab",
+    # --- Launch competitiveness round 4, item 36 (VR/XR via OpenXR) ---
+    "crates/vr-xr",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+# NOTE: tokio is intentionally NOT a workspace dependency: its
+# feature set must differ by target (see below), and a single
+# workspace entry cannot express that. Each tokio consumer declares
+# its own target-specific tokio (native: rt-multi-thread; wasm32:
+# current-thread rt only — tokio refuses rt-multi-thread on wasm).
+
+# xattr 0.2.3 assumes libc::ENOATTR exists on Linux; it does not
+# (ENOATTR is macOS/BSD — the Linux errno is ENODATA). The vendored
+# copy in vendor/xattr is stock 0.2.3 with that one-line fix
+# (src/sys/mod.rs: ENOATTR = libc::ENODATA on Linux/Android).
+# Needed by GPUI (via zed-async-tar -> gpui_http_client); without
+# it the editor --features gpui build fails in xattr. See
+# crates/editor/GPUI_STATUS.md. Drop this patch when upstream ships
+# xattr 0.2.4 or zed-async-tar moves to xattr 1.x.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
+# STANBEYOND Spark patch (2026-11-28): vendored gpui 0.2.2 with a
+# cross-compilation fix in build.rs — upstream gates the whole `windows`
+# module on the HOST OS, so a release cross-build from Linux never runs
+# compile_shaders() and the lib fails on the missing
+# OUT_DIR/shaders_bytes.rs include. The patch moves the HLSL
+# precompilation into an always-compiled `windows_shaders` module that
+# runs whenever the TARGET is Windows (via GPUI_FXC_PATH, real fxc.exe).
+# Nothing else in gpui is changed; drop this patch when upstream fixes
+# the host-cfg gating. See vendor/gpui/build.rs + GPUI_STATUS.md.
+gpui = { path = "vendor/gpui" }

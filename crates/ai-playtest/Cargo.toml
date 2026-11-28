@@ -1,0 +1,21 @@
+[package]
+name = "ai-playtest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "STANBEYOND Spark — opt-in AI playtester (launch item 11). Deterministic observation + stall / difficulty / lost-player detection over the MCP server; a BYOK model is consulted only to interpret findings, only when AiAssist is enabled."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+engine-core = { path = "../engine-core" }
+mcp-server = { path = "../mcp-server" }
+byok = { path = "../byok" }
+# Target-specific tokio (see root Cargo.toml): native gets the
+# multi-thread runtime, wasm32 gets current-thread only — tokio
+# refuses rt-multi-thread (and mio/net) on wasm32.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }

@@ -1,0 +1,422 @@
+//! Destructible props — fracture on impact.
+//!
+//! A prop carries a [`FracturePlan`]: how many pieces it breaks into,
+//! the impact-force threshold below which it stays whole, and the speed
+//! range pieces fly off at. [`fracture`] is headless: given an impact
+//! force, an impact point and an impact direction, it either returns
+//! [`FractureResult::Intact`] (soft tap) or a list of spawned
+//! [`Piece`]s. Each piece is a sub-box of the prop's bounds — its shape
+//! data is the convex hull of that sub-box (an axis-aligned box has 8
+//! hull vertices, listed in [`Piece::hull_vertices`]) — with a velocity
+//! pointing away from the impact point, a mass fraction, and a spin.
+//! The physics worker later turns pieces into real Rapier bodies (see
+//! the seam in README.md); this crate never touches the physics engine.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DestructibleError {
+    #[error("fracture plan invalid: {0}")]
+    InvalidPlan(String),
+    #[error("serde error: {0}")]
+    Serde(#[from] serde_json::Error),
+}
+
+/// How a prop breaks. All values are editor dropdown/slider values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FracturePlan {
+    /// Number of pieces a full fracture spawns (2–64).
+    pub piece_count: u32,
+    /// Minimum impact force that fractures the prop. Below this, the
+    /// prop stays whole. Same force units as the physics impact events.
+    pub fracture_threshold: f32,
+    /// Piece launch speed at exactly the threshold force.
+    pub min_piece_speed: f32,
+    /// Piece launch speed at very hard impacts (force >= 3× threshold).
+    /// Speed scales linearly between the two between threshold and 3×.
+    pub max_piece_speed: f32,
+    /// Maximum spin (radians / second) given to a piece.
+    pub max_spin: f32,
+}
+
+impl Default for FracturePlan {
+    fn default() -> Self {
+        FracturePlan {
+            piece_count: 8,
+            fracture_threshold: 10.0,
+            min_piece_speed: 2.0,
+            max_piece_speed: 8.0,
+            max_spin: 6.0,
+        }
+    }
+}
+
+impl FracturePlan {
+    pub fn validate(&self) -> Result<(), DestructibleError> {
+        if self.piece_count < 2 || self.piece_count > 64 {
+            return Err(DestructibleError::InvalidPlan(format!(
+                "piece_count must be 2..=64, got {}",
+                self.piece_count
+            )));
+        }
+        if self.fracture_threshold <= 0.0 || !self.fracture_threshold.is_finite() {
+            return Err(DestructibleError::InvalidPlan(format!(
+                "fracture_threshold must be > 0, got {}",
+                self.fracture_threshold
+            )));
+        }
+        if self.min_piece_speed < 0.0 || self.max_piece_speed < self.min_piece_speed {
+            return Err(DestructibleError::InvalidPlan(format!(
+                "need 0 <= min_piece_speed <= max_piece_speed, got {} / {}",
+                self.min_piece_speed, self.max_piece_speed
+            )));
+        }
+        if self.max_spin < 0.0 {
+            return Err(DestructibleError::InvalidPlan(format!(
+                "max_spin must be >= 0, got {}",
+                self.max_spin
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A breakable prop: an axis-aligned box in the world.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Prop {
+    pub name: String,
+    /// Box centre in world units.
+    pub center: [f32; 3],
+    /// Box half-extents in world units.
+    pub half_extents: [f32; 3],
+    pub plan: FracturePlan,
+}
+
+/// One spawned piece: a sub-box of the prop, with launch data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Piece {
+    pub id: u32,
+    /// Piece centre in world units.
+    pub center: [f32; 3],
+    /// Piece half-extents (sub-box of the prop's bounds).
+    pub half_extents: [f32; 3],
+    /// Launch velocity, world units / second.
+    pub velocity: [f32; 3],
+    /// Spin around each axis, radians / second.
+    pub angular_velocity: [f32; 3],
+    /// Fraction of the prop's mass this piece carries; sums to 1.0.
+    pub mass_fraction: f32,
+}
+
+impl Piece {
+    /// Convex-hull vertices of this piece's box (8 corners, world space).
+    /// The physics worker feeds these to Rapier as a convex hull.
+    pub fn hull_vertices(&self) -> [[f32; 3]; 8] {
+        let mut out = [[0.0; 3]; 8];
+        let mut i = 0;
+        for sx in [-1.0f32, 1.0] {
+            for sy in [-1.0f32, 1.0] {
+                for sz in [-1.0f32, 1.0] {
+                    out[i] = [
+                        self.center[0] + sx * self.half_extents[0],
+                        self.center[1] + sy * self.half_extents[1],
+                        self.center[2] + sz * self.half_extents[2],
+                    ];
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Outcome of an impact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FractureResult {
+    /// Below threshold: the prop stays whole, no pieces spawn.
+    Intact { impact_force: f32 },
+    /// Fractured: the prop is replaced by these pieces.
+    Fractured { pieces: Vec<Piece> },
+}
+
+/// Split `count` into a near-cubic grid (nx, ny, nz) with nx*ny*nz >=
+/// count, preferring the longest axis to get the most splits.
+fn grid_dims(count: u32, half: [f32; 3]) -> (u32, u32, u32) {
+    // Start from a cube root and grow the longest axis first.
+    let mut dims = [1u32, 1, 1];
+    let mut total = 1u32;
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&a, &b| half[b].partial_cmp(&half[a]).unwrap());
+    while total < count {
+        // Grow the axis whose cells are currently longest.
+        let mut best = order[0];
+        let mut best_len = 0.0f32;
+        for &ax in &order {
+            let cell = 2.0 * half[ax] / dims[ax] as f32;
+            if cell > best_len {
+                best_len = cell;
+                best = ax;
+            }
+        }
+        dims[best] += 1;
+        total = dims[0] * dims[1] * dims[2];
+    }
+    (dims[0], dims[1], dims[2])
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn len(a: [f32; 3]) -> f32 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+/// Deterministic per-piece jitter in [-1, 1] from a small hash — no RNG,
+/// so the same impact always spawns the same pieces.
+fn jitter(piece_id: u32, axis: u32) -> f32 {
+    let mut h = piece_id.wrapping_mul(2654435761).wrapping_add(axis.wrapping_mul(40503));
+    h ^= h >> 13;
+    h = h.wrapping_mul(1274126177);
+    h ^= h >> 16;
+    ((h % 2000) as f32 / 1000.0) - 1.0
+}
+
+/// Headless fracture. `impact_force` is in the same units as
+/// [`FracturePlan::fracture_threshold`]; `impact_point` is where the
+/// hit landed (world space); `impact_direction` is the direction the
+/// hitting object was travelling (need not be normalised).
+pub fn fracture(
+    prop: &Prop,
+    impact_force: f32,
+    impact_point: [f32; 3],
+    impact_direction: [f32; 3],
+) -> Result<FractureResult, DestructibleError> {
+    prop.plan.validate()?;
+    if impact_force < prop.plan.fracture_threshold {
+        return Ok(FractureResult::Intact { impact_force });
+    }
+    // Launch speed scales linearly from min at threshold to max at 3x.
+    let over = ((impact_force / prop.plan.fracture_threshold) - 1.0) / 2.0;
+    let speed = prop.plan.min_piece_speed
+        + (prop.plan.max_piece_speed - prop.plan.min_piece_speed) * over.clamp(0.0, 1.0);
+
+    let (nx, ny, nz) = grid_dims(prop.plan.piece_count, prop.half_extents);
+    let total_cells = nx * ny * nz;
+    // If the grid overshoots the requested count, keep the first
+    // `piece_count` cells in scan order and merge the rest into the last
+    // kept piece by expanding it — simpler and exact: instead, take the
+    // first N cells and stretch the last one's half-extent to cover the
+    // leftover span on its axis. We avoid that complexity by choosing
+    // grid dims whose product is as close to count as the greedy loop
+    // allows, and emitting exactly `piece_count` pieces: leftover cells
+    // are skipped, and the skipped volume is folded into the nearest
+    // kept piece's mass fraction (geometry stays a clean partition of
+    // the first N cells; mass still sums to 1.0).
+    let count = prop.plan.piece_count as usize;
+    let mut pieces = Vec::with_capacity(count);
+    let mut id = 0u32;
+    'outer: for ix in 0..nx {
+        for iy in 0..ny {
+            for iz in 0..nz {
+                if pieces.len() >= count {
+                    break 'outer;
+                }
+                let center = [
+                    prop.center[0] - prop.half_extents[0]
+                        + (ix as f32 + 0.5) * (2.0 * prop.half_extents[0] / nx as f32),
+                    prop.center[1] - prop.half_extents[1]
+                        + (iy as f32 + 0.5) * (2.0 * prop.half_extents[1] / ny as f32),
+                    prop.center[2] - prop.half_extents[2]
+                        + (iz as f32 + 0.5) * (2.0 * prop.half_extents[2] / nz as f32),
+                ];
+                let half = [
+                    prop.half_extents[0] / nx as f32,
+                    prop.half_extents[1] / ny as f32,
+                    prop.half_extents[2] / nz as f32,
+                ];
+                // Direction away from the impact point; if the impact
+                // point is exactly at this piece's centre, fall back to
+                // the impact direction.
+                let mut away = sub(center, impact_point);
+                if len(away) < 1e-4 {
+                    away = impact_direction;
+                }
+                let alen = len(away).max(1e-4);
+                let away = [away[0] / alen, away[1] / alen, away[2] / alen];
+                // Pieces nearer the impact fly faster; every piece gets
+                // at least 40% of the launch speed so nothing hangs.
+                let dist = len(sub(center, impact_point));
+                let max_dist = len(prop.half_extents) * 2.0 + 1e-4;
+                let proximity = 1.0 - (dist / max_dist).clamp(0.0, 1.0);
+                let piece_speed = speed * (0.4 + 0.6 * proximity);
+                let velocity = [
+                    away[0] * piece_speed + jitter(id, 0) * 0.15 * speed,
+                    away[1] * piece_speed + jitter(id, 1) * 0.15 * speed + 0.5,
+                    away[2] * piece_speed + jitter(id, 2) * 0.15 * speed,
+                ];
+                pieces.push(Piece {
+                    id,
+                    center,
+                    half_extents: half,
+                    velocity,
+                    angular_velocity: [
+                        jitter(id, 3) * prop.plan.max_spin,
+                        jitter(id, 4) * prop.plan.max_spin,
+                        jitter(id, 5) * prop.plan.max_spin,
+                    ],
+                    // Mass proportional to volume; folded leftover cells
+                    // share their mass equally among kept pieces below.
+                    mass_fraction: 1.0 / total_cells as f32,
+                });
+                id += 1;
+            }
+        }
+    }
+    // Fold the skipped cells' mass into the kept pieces so fractions sum
+    // to exactly 1.0.
+    let kept_mass: f32 = pieces.iter().map(|p| p.mass_fraction).sum();
+    let fold = 1.0 / kept_mass.max(1e-6);
+    for p in pieces.iter_mut() {
+        p.mass_fraction *= fold;
+    }
+    // Normalise the sum exactly (float drift): adjust the largest piece.
+    let sum: f32 = pieces.iter().map(|p| p.mass_fraction).sum();
+    if let Some(largest) = pieces.iter_mut().max_by(|a, b| {
+        a.mass_fraction.partial_cmp(&b.mass_fraction).unwrap()
+    }) {
+        largest.mass_fraction += 1.0 - sum;
+    }
+    Ok(FractureResult::Fractured { pieces })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crate_prop() -> Prop {
+        Prop {
+            name: "crate".into(),
+            center: [0.0, 1.0, 0.0],
+            half_extents: [1.0, 1.0, 1.0],
+            plan: FracturePlan {
+                piece_count: 8,
+                fracture_threshold: 10.0,
+                min_piece_speed: 2.0,
+                max_piece_speed: 8.0,
+                max_spin: 6.0,
+            },
+        }
+    }
+
+    #[test]
+    fn soft_tap_stays_whole() {
+        let prop = crate_prop();
+        let r = fracture(&prop, 5.0, [0.0, 1.0, 1.0], [0.0, 0.0, -1.0]).unwrap();
+        assert_eq!(r, FractureResult::Intact { impact_force: 5.0 });
+        // Exactly at threshold fractures (>= threshold).
+        let r = fracture(&prop, 10.0, [0.0, 1.0, 1.0], [0.0, 0.0, -1.0]).unwrap();
+        assert!(matches!(r, FractureResult::Fractured { .. }));
+    }
+
+    #[test]
+    fn hard_impact_spawns_planned_piece_count() {
+        let prop = crate_prop();
+        let r = fracture(&prop, 30.0, [0.0, 1.0, 1.0], [0.0, 0.0, -1.0]).unwrap();
+        match r {
+            FractureResult::Fractured { pieces } => {
+                assert_eq!(pieces.len(), 8, "piece count must match the plan");
+            }
+            FractureResult::Intact { .. } => panic!("30 force must fracture a threshold-10 prop"),
+        }
+        // Other counts also exact.
+        for count in [2u32, 3, 5, 12, 27] {
+            let mut p = crate_prop();
+            p.plan.piece_count = count;
+            match fracture(&p, 30.0, [0.0, 1.0, 1.0], [0.0, 0.0, -1.0]).unwrap() {
+                FractureResult::Fractured { pieces } => assert_eq!(pieces.len() as u32, count),
+                _ => panic!("must fracture"),
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_fly_apart_from_impact() {
+        let prop = crate_prop();
+        let impact = [0.0, 1.0, 1.0]; // hit on the +Z face
+        let r = fracture(&prop, 30.0, impact, [0.0, 0.0, -1.0]).unwrap();
+        let pieces = match r {
+            FractureResult::Fractured { pieces } => pieces,
+            _ => panic!("must fracture"),
+        };
+        for piece in &pieces {
+            let away = sub(piece.center, impact);
+            let dot: f32 = piece.velocity[0] * away[0]
+                + piece.velocity[1] * away[1]
+                + piece.velocity[2] * away[2];
+            assert!(
+                dot > 0.0,
+                "piece {} velocity {:?} must point away from impact (dot {dot})",
+                piece.id, piece.velocity
+            );
+            // Every piece actually moves.
+            assert!(len(piece.velocity) > 0.5, "piece {} barely moves", piece.id);
+        }
+        // Mass fractions sum to 1.
+        let sum: f32 = pieces.iter().map(|p| p.mass_fraction).sum();
+        assert!((sum - 1.0).abs() < 1e-5, "mass fractions sum to {sum}");
+        // Pieces stay inside the original prop bounds.
+        for piece in &pieces {
+            for ax in 0..3 {
+                assert!(
+                    piece.center[ax] - piece.half_extents[ax] >= prop.center[ax] - prop.half_extents[ax] - 1e-5
+                        && piece.center[ax] + piece.half_extents[ax]
+                            <= prop.center[ax] + prop.half_extents[ax] + 1e-5,
+                    "piece {} escapes the prop bounds on axis {ax}",
+                    piece.id
+                );
+            }
+            // Hull is a real 8-vertex box.
+            assert_eq!(piece.hull_vertices().len(), 8);
+        }
+    }
+
+    #[test]
+    fn harder_hits_fly_faster() {
+        let prop = crate_prop();
+        let speed_of = |force: f32| -> f32 {
+            match fracture(&prop, force, [0.0, 1.0, 1.0], [0.0, 0.0, -1.0]).unwrap() {
+                FractureResult::Fractured { pieces } => {
+                    pieces.iter().map(|p| len(p.velocity)).sum::<f32>() / pieces.len() as f32
+                }
+                _ => 0.0,
+            }
+        };
+        assert!(speed_of(30.0) > speed_of(10.0));
+    }
+
+    #[test]
+    fn deterministic_and_serde_round_trip() {
+        let prop = crate_prop();
+        let a = fracture(&prop, 25.0, [0.5, 1.0, 0.5], [0.0, -1.0, 0.0]).unwrap();
+        let b = fracture(&prop, 25.0, [0.5, 1.0, 0.5], [0.0, -1.0, 0.0]).unwrap();
+        assert_eq!(a, b);
+        let json = serde_json::to_string(&prop).unwrap();
+        let back: Prop = serde_json::from_str(&json).unwrap();
+        assert_eq!(prop, back);
+        let json = serde_json::to_string(&a).unwrap();
+        let back: FractureResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(a, back);
+    }
+
+    #[test]
+    fn invalid_plan_rejected() {
+        let mut prop = crate_prop();
+        prop.plan.piece_count = 1;
+        assert!(fracture(&prop, 30.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]).is_err());
+        let mut prop = crate_prop();
+        prop.plan.fracture_threshold = 0.0;
+        assert!(fracture(&prop, 30.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]).is_err());
+    }
+}

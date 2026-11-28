@@ -1,0 +1,1 @@
+{"description":"Demo sandboxed WASI plugin: creates a sprite and logs a greeting. Built from WAT (see the wasm.rs tests); no WASM toolchain needed to rebuild it.","engine_version":"0.1.0","kind":"script","library":"demo.wasm","name":"Demo Wasm","source":"wasm","version":"1.0.0"}

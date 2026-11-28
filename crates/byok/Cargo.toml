@@ -1,0 +1,20 @@
+[package]
+name = "byok"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+# Target-specific tokio (see root Cargo.toml): native gets the
+# multi-thread runtime, wasm32 gets current-thread only — tokio
+# refuses rt-multi-thread (and mio/net) on wasm32.
+# NOTE: target tables must come last in this file — anything after
+# one belongs to that target table, not to [dependencies].
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }

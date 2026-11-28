@@ -1,0 +1,26 @@
+[package]
+name = "mcp-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+base64 = "0.22"
+engine-core = { path = "../engine-core" }
+input = { path = "../input" }
+# Lua/Basic execution (run_lua / run_basic / create_script validation):
+# the scripting crate owns the one Lua runtime (mlua) + the Basic
+# transpiler, so the MCP server uses it instead of a second runtime.
+# Weight trade-off (see README): this pulls mlua (vendored Lua 5.4)
+# AND wasmtime 51 + wasmtime-wasi (the scripting crate's WASM
+# plugins) into the MCP server build. In this workspace those are
+# already compiled, so the incremental cost here is ~zero; a clean
+# build pays the wasmtime compile.
+scripting = { path = "../scripting" }
+
+[dev-dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }

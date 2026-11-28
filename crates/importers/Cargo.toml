@@ -1,0 +1,23 @@
+[package]
+name = "importers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+# glTF 2.0 loader, MIT OR Apache-2.0 (crates.io, v1.4.1 checked 2026-11-27).
+gltf = "1.4.1"
+engine-core = { path = "../engine-core" }
+# Rust bindings for ufbx (FBX loader), MIT OR Unlicense (crates.io, v0.11.5
+# checked 2026-11-27). The underlying ufbx C library is MIT.
+# NATIVE ONLY: the C library needs libc headers, which do not exist
+# for wasm32-unknown-unknown — FBX import is a clean error there
+# (see import_fbx / import_fbx_bytes stubs in src/lib.rs).
+# NOTE: target tables must come last in this file — anything after
+# one belongs to that target table, not to [dependencies].
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ufbx = "0.11.5"

@@ -1,0 +1,189 @@
+{
+  "description": "Build a real, playable 2D platformer step by step: a ground to stand on, a hero, a coin, a score event, then a play test. The AI chat guides you; every step is checked against the live scene through the MCP server, so the quest only advances when the game is actually built.",
+  "id": "first-game",
+  "steps": [
+    {
+      "actions": [
+        {
+          "arguments": {
+            "asset": "sprites/ground.png",
+            "id": "obj-ground",
+            "kind": "sprite_2d",
+            "name": "Ground",
+            "position": [
+              0.0,
+              -2.5,
+              0.0
+            ]
+          },
+          "tool": "create_object"
+        },
+        {
+          "arguments": {
+            "id": "obj-ground",
+            "property": "scale",
+            "value": [
+              20.0,
+              1.0,
+              1.0
+            ]
+          },
+          "tool": "set_property"
+        },
+        {
+          "arguments": {
+            "enabled": true,
+            "friction": 0.8,
+            "id": "obj-ground",
+            "is_static": true,
+            "shape": "box"
+          },
+          "tool": "set_physics"
+        }
+      ],
+      "chat_prompt": "Let's start your first game! Every platformer needs ground. I'll add a wide, static ground platform at the bottom of the level \u2014 it can't move, so the hero can stand on it.",
+      "check": {
+        "kind": "object_exists",
+        "name": "Ground"
+      },
+      "goal": "Create the ground the hero will stand on.",
+      "hint": "If this step fails, check the chat: the ground is a static 2D sprite called Ground.",
+      "id": "ground"
+    },
+    {
+      "actions": [
+        {
+          "arguments": {
+            "asset": "sprites/hero.png",
+            "id": "obj-hero",
+            "kind": "sprite_2d",
+            "name": "Hero",
+            "position": [
+              -4.0,
+              0.0,
+              0.0
+            ]
+          },
+          "tool": "create_object"
+        },
+        {
+          "arguments": {
+            "ccd": true,
+            "enabled": true,
+            "friction": 0.5,
+            "id": "obj-hero",
+            "is_static": false,
+            "mass_kg": 1.5,
+            "restitution": 0.1,
+            "shape": "box"
+          },
+          "tool": "set_physics"
+        }
+      ],
+      "chat_prompt": "Ground's in. Now the star of the show: your hero. I'll create the hero sprite above the ground and turn physics on, so gravity pulls it down onto the ground when we play-test.",
+      "check": {
+        "kind": "property_equals",
+        "name": "Hero",
+        "property": "physics.enabled",
+        "value": true
+      },
+      "goal": "Create the hero and give it physics so it can fall and land.",
+      "hint": "The hero is a dynamic 2D sprite called Hero with physics enabled and mass 1.5 kg.",
+      "id": "hero"
+    },
+    {
+      "actions": [
+        {
+          "arguments": {
+            "asset": "sprites/coin.png",
+            "id": "obj-coin-1",
+            "kind": "sprite_2d",
+            "name": "Coin 1",
+            "position": [
+              -1.0,
+              2.0,
+              0.0
+            ]
+          },
+          "tool": "create_object"
+        },
+        {
+          "arguments": {
+            "id": "obj-coin-1",
+            "property": "scale",
+            "value": [
+              0.6,
+              0.6,
+              1.0
+            ]
+          },
+          "tool": "set_property"
+        },
+        {
+          "arguments": {
+            "enabled": true,
+            "friction": 0.5,
+            "id": "obj-coin-1",
+            "is_static": false,
+            "mass_kg": 0.2,
+            "restitution": 0.1,
+            "shape": "sphere"
+          },
+          "tool": "set_physics"
+        }
+      ],
+      "chat_prompt": "A platformer needs something to collect. I'll drop a coin in the air above the ground \u2014 it's a light, bouncy sphere, so it will settle on the ground and wait for the hero.",
+      "check": {
+        "kind": "object_exists",
+        "name": "Coin 1"
+      },
+      "goal": "Add a coin for the hero to collect.",
+      "hint": "The coin is a dynamic 2D sprite called Coin 1 with physics enabled.",
+      "id": "coin"
+    },
+    {
+      "actions": [
+        {
+          "arguments": {
+            "action": "add_score",
+            "action_arg": "10",
+            "action_target": "Coin",
+            "condition": "is_visible",
+            "enabled": true,
+            "when": "on_collision",
+            "when_arg": "Hero,Coin"
+          },
+          "tool": "add_event_row"
+        }
+      ],
+      "chat_prompt": "The coin is there, but nothing happens when the hero touches it \u2014 yet. I'll add your first event row, the dropdown way: WHEN the hero collides with a coin, IF the coin is visible, DO add 10 points. No code, no node graph \u2014 just one row.",
+      "check": {
+        "action": "add_score",
+        "kind": "event_exists",
+        "when": "on_collision"
+      },
+      "goal": "Add the score event: touching a coin scores 10 points.",
+      "hint": "The event row is on_collision / is_visible / add_score, worth 10 points.",
+      "id": "score-event"
+    },
+    {
+      "actions": [
+        {
+          "arguments": {
+            "steps": 60
+          },
+          "tool": "run_play_test"
+        }
+      ],
+      "chat_prompt": "Your game is built \u2014 time to play it! I'll run a 1-second play test. Watch the hero: gravity should pull it down toward the ground. If the host app attached the real physics stepper this is live physics; otherwise the quest honestly reports the test as simulated and the physics step still proves out in the editor's Play button.",
+      "check": {
+        "kind": "play_test_ran",
+        "min_tick": 60
+      },
+      "goal": "Play-test: step the physics 60 ticks (1 second) and confirm the hero falls toward the ground.",
+      "hint": "The play test advances the scene tick counter by 60. With live physics attached, the hero's y position also drops.",
+      "id": "play-test"
+    }
+  ],
+  "title": "Your First Game: Coin Rush"
+}

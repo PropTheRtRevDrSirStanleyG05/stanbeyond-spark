@@ -1,0 +1,12 @@
+[package]
+name = "spine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Spine 2D skeletal animation import (Spine JSON export format) into the engine's skeletal-animation model"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+particles = { path = "../particles" }

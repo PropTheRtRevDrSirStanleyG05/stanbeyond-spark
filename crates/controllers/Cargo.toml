@@ -1,0 +1,15 @@
+[package]
+name = "controllers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ready-made character controllers for the STANBEYOND Spark: platformer, top-down, twin-stick shooter, car (launch-competitiveness item 21)"
+
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+input = { path = "../input" }
+physics = { path = "../physics" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

@@ -1,0 +1,1 @@
+{"description":"Skeleton native plugin. Rename the library per platform: .dll on Windows, .so on Linux. No macOS target.","engine_version":"0.1.0","entry_point":"stanbeyond_register","kind":"mod","library":"example_dll_plugin.dll","name":"Example DLL Plugin","permissions":[],"source":"native","version":"0.1.0"}

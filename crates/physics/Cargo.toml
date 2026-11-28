@@ -1,0 +1,24 @@
+[package]
+name = "physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+# Rapier 0.36.1 (2026-10-10, Apache-2.0) — pinned exactly.
+# default-features off: no `parallel` (rayon) — keeps the 7.7 GB VM build light.
+# `serde-serialize` is on for the netcode crate: the engine's
+# PhysicsWorld snapshots serialize the whole Rapier world (bodies,
+# colliders, islands/sleep state, broad-phase, narrow-phase contact
+# manifolds INCLUDING warm-start impulses) so a rollback restore is
+# bit-exact. Without it a restore rebuilds the world and loses the
+# solver's warm-start state, and resimulation after ground contact
+# diverges in the last float bits (proven by the netcode two-instance
+# proof: first divergence at tick 45, first ground contact).
+rapier2d = { version = "=0.36.1", default-features = false, features = ["dim2", "f32", "std", "serde-serialize"] }
+rapier3d = { version = "=0.36.1", default-features = false, features = ["dim3", "f32", "std", "serde-serialize"] }

@@ -1,0 +1,28 @@
+[package]
+name = "mod-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# SHA-256 verification of downloaded packs (MIT OR Apache-2.0).
+sha2 = "0.10"
+
+# Remote catalogs / pack downloads: reqwest blocking client with a
+# rustls TLS stack (no OpenSSL / native-tls anywhere — same choice as
+# the `byok` crate). Native targets only: wasm32 has no blocking
+# client, so the remote-fetch functions return a clear error there
+# instead of pulling in a second HTTP stack.
+# NOTE: target tables must come last in this file — anything after
+# one belongs to that target table, not to [dependencies].
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[dev-dependencies]
+# Tests build real .sbmod fixture packs with the same zip version
+# engine-core uses.
+zip = { version = "2", default-features = false, features = ["deflate"] }

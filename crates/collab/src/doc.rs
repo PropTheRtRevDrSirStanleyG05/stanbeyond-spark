@@ -1,0 +1,1029 @@
+//! The collaborative document: one `Project` plus the state that
+//! makes two copies of it converge.
+//!
+//! [`CollabDoc`] owns the project both editors share, a Lamport
+//! clock, one last-writer-wins stamp per `(object id, field)`, an
+//! ordering key per object and per event row, and the full op log.
+//!
+//! ## Convergence rules (all deterministic — same inputs, same
+//! result on both sides, whatever the arrival order)
+//!
+//! * **Different fields:** concurrent edits to different fields of
+//!   the same object (or different objects) never conflict — both
+//!   survive. The field stamps are independent.
+//! * **Same field:** the op with the larger `(lamport, origin)`
+//!   stamp wins; the loser is recorded in the op log as
+//!   [`OpOutcome::Superseded`] with its value, so nothing is
+//!   silently lost.
+//! * **Creates:** objects are kept sorted by the stamp of the
+//!   `CreateObject` op that made them (pre-existing objects sort
+//!   first, stamp `(0, "")`, in their original order). Two peers
+//!   creating different objects concurrently therefore end up with
+//!   the same object order. A create whose id already exists is
+//!   rejected (first create wins) and logged.
+//! * **Deletes:** delete of a missing object is rejected and
+//!   logged. Deleting an object clears its field stamps, so a later
+//!   re-create starts clean.
+//! * **Event rows:** rows are kept sorted by the stamp of the
+//!   `AddEventRow` op that added them, so concurrent adds converge
+//!   to one row order on both sides.
+//!
+//! Collaboration edits the project's **first scene** (the main
+//! scene — the one the editor shows). Other scenes in a multi-scene
+//! project are carried along untouched in the project JSON.
+
+use crate::op::{validate_game_object, validate_op, Op, OpKind};
+use engine_core::{GameObject, Light, LightType, MaterialKind, ObjectKind, Project, Shape, Vec3};
+use std::collections::{HashMap, HashSet};
+
+/// What happened to one op. Every outcome is recorded in the op
+/// log — including the losing side of a conflict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpOutcome {
+    /// Applied to the document.
+    Applied,
+    /// Valid op, but a newer stamp already holds this field — the
+    /// existing value stands. The op (and its value) stays in the
+    /// log.
+    Superseded,
+    /// Invalid op, or an op that cannot apply (duplicate create,
+    /// delete/set on a missing object, light field on an object
+    /// with no light). The reason is in the log entry's `detail`.
+    Rejected,
+    /// An exact `(origin, seq)` duplicate — the transport re-sends
+    /// each op, so this is normal, not an error.
+    Duplicate,
+}
+
+/// One entry in the op log: the op, what happened to it, and why.
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub op: Op,
+    pub outcome: OpOutcome,
+    pub detail: String,
+}
+
+/// The shared document: a `Project` plus convergence state.
+pub struct CollabDoc {
+    project: Project,
+    /// This peer's id (display name + session suffix).
+    peer_id: String,
+    /// Lamport clock. Incremented on every local op; raised to
+    /// `max(local, received)` on every received op.
+    lamport: u64,
+    /// Next local `seq` (starts at 1).
+    next_seq: u64,
+    /// Last-writer-wins stamp per `(object id, field)`.
+    stamps: HashMap<(String, String), (u64, String)>,
+    /// Creation stamp per object id (drives object order).
+    object_order: HashMap<String, (u64, String)>,
+    /// Creation stamp per event row, parallel to
+    /// `project.scenes[0].events`.
+    event_stamps: Vec<(u64, String)>,
+    /// Every op ever seen, in arrival order, with its outcome.
+    log: Vec<LogEntry>,
+    /// `(origin, seq)` pairs already applied/seen (dedupe).
+    seen: HashSet<(String, u64)>,
+}
+
+impl CollabDoc {
+    /// New document around `project`, owned by `peer_id`. A project
+    /// with no scenes gains one empty main scene (collaboration
+    /// always edits `scenes[0]`).
+    pub fn new(mut project: Project, peer_id: impl Into<String>) -> Self {
+        if project.scenes.is_empty() {
+            project.scenes.push(engine_core::Scene {
+                name: "Main".to_string(),
+                objects: vec![],
+                events: vec![],
+                background: [0.1, 0.12, 0.18],
+                lighting_quality: engine_core::QualityMode::Auto,
+                frame_gen: engine_core::FrameGenMode::Auto,
+            });
+        }
+        // Pre-existing rows sort as pre-existing (stamp (0, "")),
+        // in their original order — without this the insert
+        // position for the first remote add would be computed
+        // against an empty stamp list and land at 0.
+        let event_stamps = vec![(0, String::new()); project.scenes[0].events.len()];
+        Self {
+            project,
+            peer_id: peer_id.into(),
+            lamport: 0,
+            next_seq: 1,
+            stamps: HashMap::new(),
+            object_order: HashMap::new(),
+            event_stamps,
+            log: Vec::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    /// A document seeded from the example scene (handy for tests
+    /// and for the two-instance proof).
+    pub fn example(peer_id: impl Into<String>) -> Self {
+        let mut project = Project::new("Collab Game");
+        project.scenes[0] = engine_core::example_scene();
+        Self::new(project, peer_id)
+    }
+
+    pub fn peer_id(&self) -> &str {
+        &self.peer_id
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    pub fn lamport(&self) -> u64 {
+        self.lamport
+    }
+
+    /// The main (first) scene — the one collaboration edits.
+    pub fn scene(&self) -> &engine_core::Scene {
+        &self.project.scenes[0]
+    }
+
+    /// The op log: every op seen, in arrival order, with its
+    /// outcome. Losers and rejects are here, not dropped.
+    pub fn op_log(&self) -> &[LogEntry] {
+        &self.log
+    }
+
+    /// Deterministic checksum of the whole project (FNV-1a over the
+    /// canonical project JSON, via netcode's checksum — the same
+    /// function the rollback proof uses, so two docs with equal
+    /// checksums hold equal projects). The two-instance proof
+    /// compares this across peers.
+    pub fn project_checksum(&self) -> u64 {
+        let json = serde_json::to_string(&self.project)
+            .expect("project always serializes");
+        netcode::checksum::checksum_bytes(json.as_bytes())
+    }
+
+    /// Full-project snapshot JSON (the join handshake payload).
+    pub fn snapshot_json(&self) -> Result<String, String> {
+        self.project
+            .to_json()
+            .map_err(|e| format!("snapshot serialize failed: {e}"))
+    }
+
+    /// Replace the whole project with a snapshot (the join-accept
+    /// step — see `CollabSession::accept_join`). Convergence state
+    /// resets: every object/row in the snapshot sorts as
+    /// pre-existing (stamp `(0, "")`), the op log is kept (it is
+    /// history, not state) and the Lamport clock is kept (it only
+    /// ever grows).
+    pub fn replace_project(&mut self, project: Project) -> Result<(), String> {
+        if project.scenes.is_empty() {
+            return Err("snapshot has no scenes".to_string());
+        }
+        if project.name.trim().is_empty() {
+            return Err("snapshot project name must not be empty".to_string());
+        }
+        self.project = project;
+        self.stamps.clear();
+        self.object_order.clear();
+        self.event_stamps = vec![(0, String::new()); self.project.scenes[0].events.len()];
+        Ok(())
+    }
+
+    /// Create a local op: stamp it (`lamport + 1`, next `seq`),
+    /// validate it, apply it, log it. Returns the stamped op (the
+    /// caller sends it to the peer) or an error — on error nothing
+    /// was applied and no sequence number was consumed.
+    pub fn local_op(&mut self, kind: OpKind) -> Result<Op, String> {
+        // Existence pre-checks, before stamping, so a rejected
+        // local edit consumes no sequence number.
+        match &kind {
+            OpKind::CreateObject { object } => {
+                validate_game_object(object)?;
+                if self.scene().objects.iter().any(|o| o.id == object.id) {
+                    return Err(format!(
+                        "an object with id '{}' already exists",
+                        object.id
+                    ));
+                }
+            }
+            OpKind::DeleteObject { id }
+            | OpKind::MoveObject { id, .. }
+            | OpKind::SetProperty { id, .. } => {
+                if !self.scene().objects.iter().any(|o| o.id == *id) {
+                    return Err(format!("no object with id '{id}'"));
+                }
+                if let OpKind::SetProperty { field, value, .. } = &kind {
+                    crate::op::validate_set_property(field, value)?;
+                    if field.starts_with("light.") && field != "light.type" {
+                        let obj = self
+                            .scene()
+                            .objects
+                            .iter()
+                            .find(|o| o.id == *id)
+                            .unwrap();
+                        if obj.light.is_none() {
+                            return Err(
+                                "selected object has no light (set a light type first)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+            OpKind::AddEventRow { row } => crate::op::validate_event_row(row)?,
+        }
+        self.lamport += 1;
+        let op = Op {
+            seq: self.next_seq,
+            lamport: self.lamport,
+            origin: self.peer_id.clone(),
+            kind,
+        };
+        self.next_seq += 1;
+        validate_op(&op)?;
+        self.seen.insert((op.origin.clone(), op.seq));
+        // Record the stamp: a later remote op on the same field
+        // must compare against this local edit, not against an
+        // empty stamp table (otherwise a stale remote op would
+        // overwrite a newer local one).
+        if let Some((id, field)) = op.field_key() {
+            let stamp = op.stamp();
+            self.stamps
+                .insert((id, field), (stamp.0, stamp.1.to_string()));
+        }
+        // A local op's stamp is always newer than anything this doc
+        // has seen for that field (the clock only grows), so it
+        // always applies.
+        let outcome = self.apply_unchecked(&op);
+        debug_assert_eq!(outcome, OpOutcome::Applied);
+        self.log.push(LogEntry {
+            op: op.clone(),
+            outcome,
+            detail: "local edit".to_string(),
+        });
+        Ok(op)
+    }
+
+    /// Receive a remote op: validate, dedupe, raise the Lamport
+    /// clock, then apply-or-supersede-or-reject. Never panics on
+    /// any input; every result is logged and returned.
+    pub fn receive_op(&mut self, op: Op) -> OpOutcome {
+        if let Err(e) = validate_op(&op) {
+            let outcome = OpOutcome::Rejected;
+            self.log.push(LogEntry {
+                op,
+                outcome: outcome.clone(),
+                detail: e,
+            });
+            return outcome;
+        }
+        if !self.seen.insert((op.origin.clone(), op.seq)) {
+            let outcome = OpOutcome::Duplicate;
+            self.log.push(LogEntry {
+                op,
+                outcome: outcome.clone(),
+                detail: "already seen (transport re-send)".to_string(),
+            });
+            return outcome;
+        }
+        self.lamport = self.lamport.max(op.lamport);
+        // Existence checks for remote ops (a remote peer may be
+        // working from a stale view of the project). Computed into
+        // an owned error string first, so the `op` can still be
+        // moved into the log afterwards.
+        let existence_error: Option<String> = match &op.kind {
+            OpKind::CreateObject { object } => {
+                if self.scene().objects.iter().any(|o| o.id == object.id) {
+                    Some(format!(
+                        "an object with id '{}' already exists (first create wins)",
+                        object.id
+                    ))
+                } else {
+                    None
+                }
+            }
+            OpKind::DeleteObject { id }
+            | OpKind::MoveObject { id, .. }
+            | OpKind::SetProperty { id, .. } => {
+                if !self.scene().objects.iter().any(|o| o.id == *id) {
+                    Some(format!("no object with id '{id}'"))
+                } else if let OpKind::SetProperty { field, .. } = &op.kind {
+                    if field.starts_with("light.") && field != "light.type" {
+                        let has_light = self
+                            .scene()
+                            .objects
+                            .iter()
+                            .find(|o| o.id == *id)
+                            .map(|o| o.light.is_some())
+                            .unwrap_or(false);
+                        if !has_light {
+                            Some(
+                                "object has no light (set a light type first)"
+                                    .to_string(),
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            OpKind::AddEventRow { .. } => None,
+        };
+        if let Some(detail) = existence_error {
+            return self.log_rejected(op, detail);
+        }
+        // Per-field last-writer-wins for set-property / move.
+        if let Some((id, field)) = op.field_key() {
+            let stamp = op.stamp();
+            let key = (id, field);
+            if let Some(prev) = self.stamps.get(&key) {
+                if (stamp.0, stamp.1) <= (prev.0, prev.1.as_str()) {
+                    let outcome = OpOutcome::Superseded;
+                    self.log.push(LogEntry {
+                        op,
+                        outcome: outcome.clone(),
+                        detail: format!(
+                            "superseded by stamp ({}, {:?}) — existing value stands",
+                            prev.0, prev.1
+                        ),
+                    });
+                    return outcome;
+                }
+            }
+            self.stamps.insert(key, (stamp.0, stamp.1.to_string()));
+        }
+        let outcome = self.apply_unchecked(&op);
+        self.log.push(LogEntry {
+            op,
+            outcome: outcome.clone(),
+            detail: match outcome {
+                OpOutcome::Applied => "applied".to_string(),
+                OpOutcome::Rejected => "apply failed (see log)".to_string(),
+                _ => "applied".to_string(),
+            },
+        });
+        outcome
+    }
+
+    fn log_rejected(&mut self, op: Op, detail: String) -> OpOutcome {
+        self.log.push(LogEntry {
+            op,
+            outcome: OpOutcome::Rejected,
+            detail,
+        });
+        OpOutcome::Rejected
+    }
+
+    /// Apply an op that has already passed validation + existence +
+    /// stamp checks. Returns `Applied` (or `Rejected` if a set
+    /// fails at apply time — defensive; validation should have
+    /// caught it).
+    fn apply_unchecked(&mut self, op: &Op) -> OpOutcome {
+        match &op.kind {
+            OpKind::CreateObject { object } => {
+                let stamp = op.stamp();
+                self.object_order
+                    .insert(object.id.clone(), (stamp.0, stamp.1.to_string()));
+                self.project.scenes[0].objects.push(object.clone());
+                self.sort_objects();
+                OpOutcome::Applied
+            }
+            OpKind::DeleteObject { id } => {
+                let scene = &mut self.project.scenes[0];
+                if let Some(idx) = scene.objects.iter().position(|o| &o.id == id) {
+                    scene.objects.remove(idx);
+                }
+                self.object_order.remove(id);
+                self.stamps.retain(|(oid, _), _| oid != id);
+                OpOutcome::Applied
+            }
+            OpKind::MoveObject { id, position } => {
+                let scene = &mut self.project.scenes[0];
+                match scene.objects.iter_mut().find(|o| &o.id == id) {
+                    Some(obj) => {
+                        obj.position = *position;
+                        OpOutcome::Applied
+                    }
+                    None => OpOutcome::Rejected,
+                }
+            }
+            OpKind::SetProperty { id, field, value } => {
+                let scene = &mut self.project.scenes[0];
+                match scene.objects.iter_mut().find(|o| &o.id == id) {
+                    Some(obj) => match apply_field(obj, field, value) {
+                        Ok(()) => OpOutcome::Applied,
+                        // Validation already passed; this is
+                        // defensive — the caller logs the outcome
+                        // once, so apply must not log as well.
+                        Err(_) => OpOutcome::Rejected,
+                    },
+                    None => OpOutcome::Rejected,
+                }
+            }
+            OpKind::AddEventRow { row } => {
+                let stamp = op.stamp();
+                let pos = self
+                    .event_stamps
+                    .iter()
+                    .position(|s| (s.0, s.1.as_str()) > (stamp.0, stamp.1))
+                    .unwrap_or(self.event_stamps.len());
+                self.project.scenes[0].events.insert(pos, row.clone());
+                self.event_stamps
+                    .insert(pos, (stamp.0, stamp.1.to_string()));
+                OpOutcome::Applied
+            }
+        }
+    }
+
+    /// Stable-sort objects by creation stamp (pre-existing objects
+    /// sort first, stamp `(0, "")`, in original order).
+    fn sort_objects(&mut self) {
+        let order = &self.object_order;
+        self.project.scenes[0].objects.sort_by(|a, b| {
+            let ka = order.get(&a.id).cloned().unwrap_or((0, String::new()));
+            let kb = order.get(&b.id).cloned().unwrap_or((0, String::new()));
+            ka.cmp(&kb)
+        });
+    }
+}
+
+/// Apply one validated set-property value to an object. The field
+/// whitelist + ranges were already checked by `validate_set_property`;
+/// this only does the assignment (and the light attach for
+/// `light.type`).
+fn apply_field(obj: &mut GameObject, field: &str, value: &serde_json::Value) -> Result<(), String> {
+    let num = |v: &serde_json::Value| -> Result<f32, String> {
+        v.as_f64()
+            .map(|n| n as f32)
+            .ok_or_else(|| format!("{field} must be a number"))
+    };
+    let vec3 = |v: &serde_json::Value| -> Result<[f32; 3], String> {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| format!("{field} must be a [x, y, z] array"))?;
+        Ok([
+            arr[0].as_f64().unwrap_or(0.0) as f32,
+            arr[1].as_f64().unwrap_or(0.0) as f32,
+            arr[2].as_f64().unwrap_or(0.0) as f32,
+        ])
+    };
+    let flag = |v: &serde_json::Value| -> Result<bool, String> {
+        v.as_bool()
+            .ok_or_else(|| format!("{field} must be a boolean"))
+    };
+    let text = |v: &serde_json::Value| -> Result<String, String> {
+        v.as_str()
+            .map(|s| s.to_string())
+            .ok_or_else(|| format!("{field} must be a string"))
+    };
+    match field {
+        "name" => obj.name = text(value)?,
+        "position" => {
+            let v = vec3(value)?;
+            obj.position = Vec3::new(v[0], v[1], v[2]);
+        }
+        "rotation" => {
+            let v = vec3(value)?;
+            obj.rotation = Vec3::new(v[0], v[1], v[2]);
+        }
+        "scale" => {
+            let v = vec3(value)?;
+            obj.scale = Vec3::new(v[0], v[1], v[2]);
+        }
+        "visible" => obj.visible = flag(value)?,
+        "asset" => {
+            obj.asset = if value.is_null() {
+                None
+            } else {
+                Some(text(value)?)
+            };
+        }
+        "kind" => {
+            obj.kind = match text(value)?.as_str() {
+                "sprite_2d" => ObjectKind::Sprite2d,
+                "model_3d" => ObjectKind::Model3d,
+                "box_3d" => ObjectKind::Box3d,
+                "light" => ObjectKind::Light,
+                "camera" => ObjectKind::Camera,
+                "text" => ObjectKind::Text,
+                other => return Err(format!("unknown object kind '{other}'")),
+            };
+        }
+        "physics.enabled" => obj.physics.enabled = flag(value)?,
+        "physics.is_static" => obj.physics.is_static = flag(value)?,
+        "physics.ccd" => obj.physics.ccd = flag(value)?,
+        "physics.mass_kg" => obj.physics.mass_kg = num(value)?,
+        "physics.friction" => obj.physics.friction = num(value)?,
+        "physics.restitution" => obj.physics.restitution = num(value)?,
+        "physics.gravity_scale" => obj.physics.gravity_scale = num(value)?,
+        "physics.shape" => {
+            obj.physics.shape = match text(value)?.as_str() {
+                "sphere" => Shape::Sphere,
+                "box" => Shape::Box,
+                "capsule" => Shape::Capsule,
+                "mesh" => Shape::Mesh,
+                "plane" => Shape::Plane,
+                other => return Err(format!("unknown physics shape '{other}'")),
+            };
+        }
+        "behaviours.platformer" => obj.behaviours.platformer = flag(value)?,
+        "behaviours.top_down_movement" => obj.behaviours.top_down_movement = flag(value)?,
+        "behaviours.draggable" => obj.behaviours.draggable = flag(value)?,
+        "behaviours.physics" => obj.behaviours.physics = flag(value)?,
+        "behaviours.tween" => obj.behaviours.tween = flag(value)?,
+        "behaviours.pathfinding" => obj.behaviours.pathfinding = flag(value)?,
+        "material.kind" => {
+            obj.material.kind = match text(value)?.as_str() {
+                "pbr" => MaterialKind::Pbr,
+                "unlit" => MaterialKind::Unlit,
+                "emissive" => MaterialKind::Emissive,
+                other => return Err(format!("unknown material kind '{other}'")),
+            };
+        }
+        "material.base_colour" => {
+            let v = vec3(value)?;
+            obj.material.base_colour = v;
+        }
+        "material.metallic" => obj.material.metallic = num(value)?,
+        "material.roughness" => obj.material.roughness = num(value)?,
+        "material.emissive_strength" => obj.material.emissive_strength = num(value)?,
+        "light.type" => {
+            let ty = match text(value)?.as_str() {
+                "directional" => LightType::Directional,
+                "point" => LightType::Point,
+                "spot" => LightType::Spot,
+                "ambient" => LightType::Ambient,
+                "hemisphere" => LightType::Hemisphere,
+                other => return Err(format!("unknown light type '{other}'")),
+            };
+            match &mut obj.light {
+                Some(light) => {
+                    light.light_type = ty;
+                    if ty == LightType::Point && light.range <= 0.0 {
+                        light.range = 5.0;
+                    }
+                    if ty == LightType::Spot {
+                        if light.range <= 0.0 {
+                            light.range = 10.0;
+                        }
+                        if light.angle_deg <= 0.0 {
+                            light.angle_deg = 45.0;
+                        }
+                    }
+                }
+                None => {
+                    obj.light = Some(match ty {
+                        LightType::Directional => Light::directional(1.0),
+                        LightType::Point => Light::point(1.0, 5.0),
+                        LightType::Spot => Light {
+                            light_type: ty,
+                            intensity: 1.0,
+                            colour: [1.0, 1.0, 1.0],
+                            shadows: false,
+                            range: 10.0,
+                            angle_deg: 45.0,
+                        },
+                        LightType::Ambient => Light {
+                            light_type: ty,
+                            intensity: 0.3,
+                            colour: [1.0, 1.0, 1.0],
+                            shadows: false,
+                            range: 0.0,
+                            angle_deg: 0.0,
+                        },
+                        LightType::Hemisphere => Light {
+                            light_type: ty,
+                            intensity: 0.6,
+                            colour: [0.6, 0.8, 1.0],
+                            shadows: false,
+                            range: 0.0,
+                            angle_deg: 0.0,
+                        },
+                    });
+                }
+            }
+        }
+        "light.intensity" => {
+            obj.light.as_mut().ok_or("object has no light")?.intensity = num(value)?;
+        }
+        "light.colour" => {
+            let v = vec3(value)?;
+            obj.light.as_mut().ok_or("object has no light")?.colour = v;
+        }
+        "light.shadows" => {
+            obj.light.as_mut().ok_or("object has no light")?.shadows = flag(value)?;
+        }
+        "light.range" => {
+            obj.light.as_mut().ok_or("object has no light")?.range = num(value)?;
+        }
+        "light.angle_deg" => {
+            obj.light.as_mut().ok_or("object has no light")?.angle_deg = num(value)?;
+        }
+        "auto_collider.enabled" => obj.auto_collider.enabled = flag(value)?,
+        other => return Err(format!("unknown property field '{other}'")),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::op::OpKind;
+    use engine_core::{EventRow, GameObject, Vec3};
+    use serde_json::json;
+
+    fn set_prop(id: &str, field: &str, value: serde_json::Value) -> OpKind {
+        OpKind::SetProperty {
+            id: id.to_string(),
+            field: field.to_string(),
+            value,
+        }
+    }
+
+    #[test]
+    fn local_ops_apply_and_serialize() {
+        let mut doc = CollabDoc::example("alice");
+        let op = doc
+            .local_op(OpKind::MoveObject {
+                id: "obj-coin".to_string(),
+                position: Vec3::new(5.0, 1.0, 0.0),
+            })
+            .unwrap();
+        assert_eq!(op.seq, 1);
+        assert_eq!(op.lamport, 1);
+        let coin = doc
+            .scene()
+            .objects
+            .iter()
+            .find(|o| o.id == "obj-coin")
+            .unwrap();
+        assert_eq!(coin.position.x, 5.0);
+        // A second local op stamps higher.
+        let op2 = doc.local_op(set_prop("obj-coin", "name", json!("Gold"))).unwrap();
+        assert_eq!(op2.seq, 2);
+        assert_eq!(op2.lamport, 2);
+        assert_eq!(doc.op_log().len(), 2);
+        assert!(doc.op_log().iter().all(|e| e.outcome == OpOutcome::Applied));
+    }
+
+    #[test]
+    fn local_op_rejection_consumes_no_sequence_number() {
+        let mut doc = CollabDoc::example("alice");
+        // Duplicate create.
+        let dup = GameObject::sprite_2d("obj-coin", "Copy", "c.png");
+        assert!(doc
+            .local_op(OpKind::CreateObject { object: dup })
+            .is_err());
+        // Set on a missing object.
+        assert!(doc
+            .local_op(set_prop("obj-nope", "name", json!("X")))
+            .is_err());
+        // Next good op is still seq 1.
+        let op = doc
+            .local_op(set_prop("obj-coin", "name", json!("Gold")))
+            .unwrap();
+        assert_eq!(op.seq, 1);
+        assert_eq!(op.lamport, 1);
+    }
+
+    #[test]
+    fn op_apply_order_is_arrival_order_for_different_fields() {
+        // Two docs, same start. A sets name, B sets position; each
+        // receives the other's op. Both fields end up set on both
+        // sides — order of arrival does not matter.
+        let mut a = CollabDoc::example("alice");
+        let mut b = CollabDoc::example("bob");
+        let op_a = a
+            .local_op(set_prop("obj-coin", "name", json!("Gold Coin")))
+            .unwrap();
+        let op_b = b
+            .local_op(set_prop("obj-coin", "position", json!([9.0, 9.0, 0.0])))
+            .unwrap();
+        assert_eq!(a.receive_op(op_b), OpOutcome::Applied);
+        assert_eq!(b.receive_op(op_a), OpOutcome::Applied);
+        for doc in [&a, &b] {
+            let coin = doc
+                .scene()
+                .objects
+                .iter()
+                .find(|o| o.id == "obj-coin")
+                .unwrap();
+            assert_eq!(coin.name, "Gold Coin");
+            assert_eq!(coin.position.x, 9.0);
+        }
+        assert_eq!(a.project_checksum(), b.project_checksum());
+    }
+
+    #[test]
+    fn same_field_conflict_converges_deterministically() {
+        // Both peers edit the SAME field at the SAME lamport (both
+        // made exactly one local op first). The (lamport, origin)
+        // tie-break picks "bob" over "alice" on both sides,
+        // whichever order the ops arrive in.
+        let mut a = CollabDoc::example("alice");
+        let mut b = CollabDoc::example("bob");
+        let op_a = a
+            .local_op(set_prop("obj-coin", "name", json!("Alice Name")))
+            .unwrap();
+        let op_b = b
+            .local_op(set_prop("obj-coin", "name", json!("Bob Name")))
+            .unwrap();
+        assert_eq!(op_a.lamport, op_b.lamport);
+        // A receives B's (winning) op: applies.
+        assert_eq!(a.receive_op(op_b.clone()), OpOutcome::Applied);
+        // B receives A's (losing) op: superseded, logged, value kept.
+        assert_eq!(b.receive_op(op_a.clone()), OpOutcome::Superseded);
+        for doc in [&a, &b] {
+            let coin = doc
+                .scene()
+                .objects
+                .iter()
+                .find(|o| o.id == "obj-coin")
+                .unwrap();
+            assert_eq!(coin.name, "Bob Name");
+        }
+        assert_eq!(a.project_checksum(), b.project_checksum());
+        // The losing op is in B's log with its value, not dropped.
+        let loser = b
+            .op_log()
+            .iter()
+            .find(|e| e.outcome == OpOutcome::Superseded)
+            .unwrap();
+        assert_eq!(loser.op.origin, "alice");
+        // Arrival order reversed gives the same result: replay on
+        // fresh docs with the ops swapped.
+        let mut a2 = CollabDoc::example("alice");
+        let mut b2 = CollabDoc::example("bob");
+        let op_a2 = a2
+            .local_op(set_prop("obj-coin", "name", json!("Alice Name")))
+            .unwrap();
+        let op_b2 = b2
+            .local_op(set_prop("obj-coin", "name", json!("Bob Name")))
+            .unwrap();
+        // B applies A first (loses), then its own op was already
+        // local — same end state; A applies B and wins.
+        assert_eq!(b2.receive_op(op_a2), OpOutcome::Superseded);
+        assert_eq!(a2.receive_op(op_b2), OpOutcome::Applied);
+        assert_eq!(a2.project_checksum(), b2.project_checksum());
+        assert_eq!(a.project_checksum(), a2.project_checksum());
+    }
+
+    #[test]
+    fn newer_lamport_beats_older_regardless_of_origin() {
+        // Alice edits twice (lamport 2); Bob edits once (lamport
+        // 1). Alice's newer op wins even though "bob" > "alice".
+        let mut a = CollabDoc::example("alice");
+        let mut b = CollabDoc::example("bob");
+        let op_a1 = a
+            .local_op(set_prop("obj-coin", "position", json!([1.0, 0.0, 0.0])))
+            .unwrap();
+        let op_a = a
+            .local_op(set_prop("obj-coin", "name", json!("Alice v2")))
+            .unwrap();
+        let op_b = b
+            .local_op(set_prop("obj-coin", "name", json!("Bob v1")))
+            .unwrap();
+        assert!(op_a.lamport > op_b.lamport);
+        // Both of Alice's ops reach Bob (the test must deliver
+        // every op — an undelivered op is a missing edit, not a
+        // convergence failure).
+        assert_eq!(b.receive_op(op_a1), OpOutcome::Applied);
+        assert_eq!(b.receive_op(op_a), OpOutcome::Applied);
+        assert_eq!(a.receive_op(op_b), OpOutcome::Superseded);
+        for doc in [&a, &b] {
+            let coin = doc
+                .scene()
+                .objects
+                .iter()
+                .find(|o| o.id == "obj-coin")
+                .unwrap();
+            assert_eq!(coin.name, "Alice v2");
+        }
+        assert_eq!(a.project_checksum(), b.project_checksum());
+    }
+
+    #[test]
+    fn move_and_set_property_conflict_on_position() {
+        // A MoveObject and a SetProperty on "position" are the same
+        // field — they conflict by stamp, not by kind.
+        let mut a = CollabDoc::example("alice");
+        let mut b = CollabDoc::example("bob");
+        let op_a = a
+            .local_op(OpKind::MoveObject {
+                id: "obj-coin".to_string(),
+                position: Vec3::new(1.0, 1.0, 0.0),
+            })
+            .unwrap();
+        let op_b = b
+            .local_op(set_prop("obj-coin", "position", json!([7.0, 7.0, 0.0])))
+            .unwrap();
+        assert_eq!(a.receive_op(op_b), OpOutcome::Applied);
+        assert_eq!(b.receive_op(op_a), OpOutcome::Superseded);
+        for doc in [&a, &b] {
+            let coin = doc
+                .scene()
+                .objects
+                .iter()
+                .find(|o| o.id == "obj-coin")
+                .unwrap();
+            assert_eq!(coin.position.x, 7.0);
+        }
+        assert_eq!(a.project_checksum(), b.project_checksum());
+    }
+
+    #[test]
+    fn invalid_ops_are_rejected_and_logged_never_panicking() {
+        let mut doc = CollabDoc::example("alice");
+        let before = doc.project_checksum();
+        // Unknown field.
+        let bad = Op {
+            seq: 9,
+            lamport: 9,
+            origin: "mallory".to_string(),
+            kind: OpKind::SetProperty {
+                id: "obj-coin".to_string(),
+                field: "teleport".to_string(),
+                value: json!(true),
+            },
+        };
+        assert_eq!(doc.receive_op(bad), OpOutcome::Rejected);
+        // Set on a missing object.
+        let bad = Op {
+            seq: 10,
+            lamport: 10,
+            origin: "mallory".to_string(),
+            kind: OpKind::SetProperty {
+                id: "obj-ghost".to_string(),
+                field: "name".to_string(),
+                value: json!("Boo"),
+            },
+        };
+        assert_eq!(doc.receive_op(bad), OpOutcome::Rejected);
+        // Duplicate create.
+        let bad = Op {
+            seq: 11,
+            lamport: 11,
+            origin: "mallory".to_string(),
+            kind: OpKind::CreateObject {
+                object: GameObject::sprite_2d("obj-coin", "Copy", "c.png"),
+            },
+        };
+        assert_eq!(doc.receive_op(bad), OpOutcome::Rejected);
+        // Delete of a missing object.
+        let bad = Op {
+            seq: 12,
+            lamport: 12,
+            origin: "mallory".to_string(),
+            kind: OpKind::DeleteObject {
+                id: "obj-ghost".to_string(),
+            },
+        };
+        assert_eq!(doc.receive_op(bad), OpOutcome::Rejected);
+        // Garbage JSON never reaches here (wire layer), but a
+        // structurally valid op with seq 0 is rejected.
+        let bad = Op {
+            seq: 0,
+            lamport: 1,
+            origin: "mallory".to_string(),
+            kind: OpKind::DeleteObject {
+                id: "obj-coin".to_string(),
+            },
+        };
+        assert_eq!(doc.receive_op(bad), OpOutcome::Rejected);
+        assert_eq!(doc.project_checksum(), before, "rejects change nothing");
+        assert_eq!(
+            doc.op_log()
+                .iter()
+                .filter(|e| e.outcome == OpOutcome::Rejected)
+                .count(),
+            5
+        );
+    }
+
+    #[test]
+    fn duplicate_delivery_applies_once() {
+        let mut a = CollabDoc::example("alice");
+        let mut b = CollabDoc::example("bob");
+        let op = a
+            .local_op(set_prop("obj-coin", "name", json!("Gold")))
+            .unwrap();
+        assert_eq!(b.receive_op(op.clone()), OpOutcome::Applied);
+        assert_eq!(b.receive_op(op.clone()), OpOutcome::Duplicate);
+        assert_eq!(b.receive_op(op), OpOutcome::Duplicate);
+        assert_eq!(
+            b.op_log()
+                .iter()
+                .filter(|e| e.outcome == OpOutcome::Applied)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn concurrent_creates_and_event_rows_converge_in_order() {
+        let mut a = CollabDoc::example("alice");
+        let mut b = CollabDoc::example("bob");
+        let op_a = a
+            .local_op(OpKind::CreateObject {
+                object: GameObject::sprite_2d("obj-a", "A", "a.png"),
+            })
+            .unwrap();
+        let op_b = b
+            .local_op(OpKind::CreateObject {
+                object: GameObject::sprite_2d("obj-b", "B", "b.png"),
+            })
+            .unwrap();
+        let ev_a = a
+            .local_op(OpKind::AddEventRow {
+                row: EventRow::new("on_start", "always", "play_sound"),
+            })
+            .unwrap();
+        let ev_b = b
+            .local_op(OpKind::AddEventRow {
+                row: EventRow::new("every_frame", "always", "add_score"),
+            })
+            .unwrap();
+        assert_eq!(a.receive_op(op_b), OpOutcome::Applied);
+        assert_eq!(a.receive_op(ev_b), OpOutcome::Applied);
+        assert_eq!(b.receive_op(op_a), OpOutcome::Applied);
+        assert_eq!(b.receive_op(ev_a), OpOutcome::Applied);
+        // Same objects, same order, same events, same order.
+        assert_eq!(a.project_checksum(), b.project_checksum());
+        let ids_a: Vec<&str> = a
+            .scene()
+            .objects
+            .iter()
+            .map(|o| o.id.as_str())
+            .collect();
+        let ids_b: Vec<&str> = b
+            .scene()
+            .objects
+            .iter()
+            .map(|o| o.id.as_str())
+            .collect();
+        assert_eq!(ids_a, ids_b);
+        // Pre-existing objects still first, in original order.
+        assert_eq!(&ids_a[..2], ["obj-coin", "obj-tree"]);
+        assert_eq!(a.scene().events.len(), 3);
+        assert_eq!(a.scene().events[1].when, "on_start");
+        assert_eq!(a.scene().events[2].when, "every_frame");
+    }
+
+    #[test]
+    fn delete_then_recreate_starts_clean() {
+        let mut a = CollabDoc::example("alice");
+        let mut b = CollabDoc::example("bob");
+        // Alice renames the coin (stamp 1), then deletes it (stamp 2).
+        let rename = a
+            .local_op(set_prop("obj-coin", "name", json!("Gold")))
+            .unwrap();
+        let del = a
+            .local_op(OpKind::DeleteObject {
+                id: "obj-coin".to_string(),
+            })
+            .unwrap();
+        assert_eq!(b.receive_op(rename), OpOutcome::Applied);
+        assert_eq!(b.receive_op(del), OpOutcome::Applied);
+        assert!(!b.scene().objects.iter().any(|o| o.id == "obj-coin"));
+        // Bob re-creates a coin with the same id; a late duplicate of
+        // the old rename (re-sent by the transport) must not resurrect
+        // the old name onto the new object: the delete cleared the
+        // stamp, but the re-sent op is a dedupe hit anyway.
+        let recreate = b
+            .local_op(OpKind::CreateObject {
+                object: GameObject::sprite_2d("obj-coin", "New Coin", "c.png"),
+            })
+            .unwrap();
+        assert_eq!(a.receive_op(recreate), OpOutcome::Applied);
+        let coin = a
+            .scene()
+            .objects
+            .iter()
+            .find(|o| o.id == "obj-coin")
+            .unwrap();
+        assert_eq!(coin.name, "New Coin");
+        assert_eq!(a.project_checksum(), b.project_checksum());
+    }
+
+    #[test]
+    fn snapshot_round_trips_and_resets_convergence_state() {
+        let mut a = CollabDoc::example("alice");
+        a.local_op(set_prop("obj-coin", "name", json!("Gold")))
+            .unwrap();
+        let snap = a.snapshot_json().unwrap();
+        let project = Project::from_json(&snap).unwrap();
+        let mut b = CollabDoc::new(Project::new("Other"), "bob");
+        b.replace_project(project).unwrap();
+        assert_eq!(a.project_checksum(), b.project_checksum());
+        // A set-property op stamped before the snapshot does not
+        // supersede a fresh edit after the snapshot: stamps reset.
+        let mut c = CollabDoc::example("carol");
+        let op = c
+            .local_op(set_prop("obj-coin", "name", json!("Carol Name")))
+            .unwrap();
+        assert_eq!(b.receive_op(op), OpOutcome::Applied);
+    }
+}

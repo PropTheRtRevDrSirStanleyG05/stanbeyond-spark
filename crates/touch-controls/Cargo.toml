@@ -1,0 +1,12 @@
+[package]
+name = "touch-controls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Auto touch controls for mobile exports: on-screen joystick + buttons generated from input BindingProfile, plus a headless touch-state machine"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+input = { path = "../input" }

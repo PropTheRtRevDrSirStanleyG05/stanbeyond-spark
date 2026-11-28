@@ -1,0 +1,11 @@
+[package]
+name = "platform-services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform services + monetization as optional plugins for the STANBEYOND Spark: Steam/itch achievements, leaderboards, cloud saves, ads/IAP hooks — all OFF by default"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

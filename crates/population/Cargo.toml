@@ -1,0 +1,13 @@
+[package]
+name = "population"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NPC population for the STANBEYOND Spark: crowds, daily schedules, ambient AI, distance-based tick scaling (open-world item 52)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"

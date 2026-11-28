@@ -1,0 +1,36 @@
+[package]
+name = "scripting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+# Control bindings (BIND / UNBIND / RESET CONTROLS / LIST CONTROLS).
+input = { path = "../input" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+
+# NATIVE-ONLY dependencies (see the notes below each group).
+# wasm32-unknown-unknown has no OS and no C library, so neither
+# wasmtime nor the vendored Lua C sources can build there — and on
+# wasm32 the engine itself IS the wasm module, so there is no
+# wasmtime host runtime for plugins and no libc for Lua. On wasm32
+# the scripting crate keeps its API but Lua execution and Wasm
+# plugins are clean runtime errors (ScriptError::LuaUnavailable /
+# ScriptError::WasmUnavailable); the pure-Rust parts (Basic
+# transpiler, loader, scene access) still work.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Lua 5.4 (mlua 0.11, vendored C sources). Needs a C compiler with
+# a libc — wasm32-unknown-unknown has none (clang: no stdlib.h).
+mlua = { version = "0.11", features = ["lua54", "vendored"] }
+# WASM plugins: wasmtime 51 (Apache-2.0) + WASI preview 2 (wasmtime-wasi,
+# Apache-2.0). No C# assemblies, no Python mods, no macOS target.
+wasmtime = "51"
+wasmtime-wasi = "51"
+
+[dev-dependencies]
+# Builds .wasm test modules from WAT text — no WASM toolchain needed.
+wat = "1"

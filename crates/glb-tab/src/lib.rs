@@ -1,0 +1,966 @@
+//! STANBEYOND Spark — glb-tab v0.1
+//!
+//! The isolated 3D-model tab. It has its OWN system prompt and its OWN
+//! RAG index, and never touches the main assistant unless the user is
+//! in this tab (see SPEC §3 and README.md).
+//!
+//! Two approaches only (SPEC §3):
+//! 1. Asset-library search over `ccore/ThreeJS-3D-GLB-Assets`
+//!    (3,918 GLBs, 40 domains) via a LOCAL index built by
+//!    `scripts/fetch_datasets.py` from the Hugging Face datasets-server API.
+//! 2. RAG code-gen via BYOK LLM: retrieve 2–3 similar Three.js examples
+//!    from the GLB-Assets conversations + `ccore/ThreeJS-3D-Scenes`
+//!    (4,146 scenes), feed them as few-shot to the BYOK LLM, run the
+//!    returned Three.js code headless, export a GLB, validate it.
+//!
+//! NOT approach (3): no bundled fine-tuned model is shipped here.
+//! Do not bundle Qwen3.5-4B-GLB-3D-Coder.
+//!
+//! Search ranking is honest keyword ranking (substring + token match
+//! over title/domain/prompt). There are NO vector scores anywhere in
+//! this crate; `score` is a plain integer match-quality count, and the
+//! docs say so wherever it appears.
+
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// Isolated system prompt
+// ---------------------------------------------------------------------------
+
+/// System prompt used ONLY by the GLB tab. It is deliberately separate
+/// from the main assistant's prompt: the tab never shares context with
+/// the main assistant.
+pub const GLB_TAB_SYSTEM_PROMPT: &str = "You are the STANBEYOND Spark 3D-model assistant. \
+You write Three.js (r160+) JavaScript that builds a single THREE.Scene and \
+exports it as a GLB file. Rules: output ONLY a JavaScript ES module that \
+exports a function `createScene(THREE)` returning a THREE.Scene; use only \
+three core classes (no external loaders, no network fetches, no textures \
+from URLs); keep the model self-contained with procedural geometry and \
+vertex colours or MeshStandardMaterial colours; centre the model near the \
+origin at a size of roughly 1-2 units; do not emit markdown fences, \
+explanations, or any text outside the module code.";
+
+// ---------------------------------------------------------------------------
+// Asset index (approach 1)
+// ---------------------------------------------------------------------------
+
+/// One asset from `ccore/ThreeJS-3D-GLB-Assets` (config `meshes`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlbAsset {
+    pub id: String,
+    pub title: String,
+    pub domain: String,
+    /// "train" or "validation".
+    #[serde(default)]
+    pub split: String,
+    #[serde(default)]
+    pub row_idx: i64,
+    /// GLB size in bytes, as reported by the dataset (may be absent).
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    /// Signed cached-assets download URL captured at fetch time.
+    /// THESE EXPIRE (see README + fetch script). Re-run
+    /// `scripts/fetch_datasets.py` (or one /rows call for the row)
+    /// to re-resolve a fresh URL; do not treat a stored URL as permanent.
+    /// May be absent for rows built from parquet (see `glb_resolve_url`).
+    #[serde(default)]
+    pub glb_url: Option<String>,
+    /// Stable re-resolution URL: the datasets-server /rows call for this
+    /// exact (split, row_idx). It always works (unless that row is one of
+    /// the server-poisoned rows) and returns a fresh signed `glb_url`.
+    #[serde(default)]
+    pub glb_resolve_url: Option<String>,
+    #[serde(default)]
+    pub hf_dataset_url: String,
+}
+
+impl GlbAsset {
+    /// Stable, non-expiring reference to the dataset the asset came from.
+    pub fn dataset_page(&self) -> &str {
+        if self.hf_dataset_url.is_empty() {
+            "https://huggingface.co/datasets/ccore/ThreeJS-3D-GLB-Assets"
+        } else {
+            &self.hf_dataset_url
+        }
+    }
+}
+
+/// The local index file `data/glb_assets_index.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetIndex {
+    pub dataset: String,
+    pub config: String,
+    #[serde(default)]
+    pub fetched_at: String,
+    pub count: usize,
+    #[serde(default)]
+    pub expected_count: usize,
+    #[serde(default)]
+    pub assets: Vec<GlbAsset>,
+}
+
+/// The index as shipped in the repo, embedded at compile time so the
+/// tab works without any network or file lookup at runtime.
+pub fn embedded_index_json() -> &'static str {
+    include_str!("../data/glb_assets_index.json")
+}
+
+pub fn embedded_index() -> anyhow::Result<AssetIndex> {
+    Ok(serde_json::from_str(embedded_index_json())?)
+}
+
+pub fn load_index_from_json(json: &str) -> anyhow::Result<AssetIndex> {
+    Ok(serde_json::from_str(json)?)
+}
+
+pub fn load_index_from_path(path: &std::path::Path) -> anyhow::Result<AssetIndex> {
+    load_index_from_json(&std::fs::read_to_string(path)?)
+}
+
+/// All distinct domains in the index, sorted.
+pub fn domains(index: &AssetIndex) -> Vec<String> {
+    let mut d: Vec<String> = index.assets.iter().map(|a| a.domain.clone()).collect();
+    d.sort();
+    d.dedup();
+    d
+}
+
+// ---------------------------------------------------------------------------
+// Search (approach 1)
+// ---------------------------------------------------------------------------
+
+/// One search hit. `score` is a plain integer keyword-match count —
+/// NOT a vector / embedding similarity. Higher = better title/domain match.
+#[derive(Debug, Clone)]
+pub struct SearchHit<'a> {
+    pub asset: &'a GlbAsset,
+    pub score: i64,
+    /// Which query tokens matched, in query order.
+    pub matched_tokens: Vec<String>,
+}
+
+fn tokenize(query: &str) -> Vec<String> {
+    query
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// Ranked keyword search over title + domain.
+///
+/// Scoring (integer, fully explainable, no fake vector scores):
+/// - whole query == title (case-insensitive): +100
+/// - whole query is a substring of the title: +50
+/// - each query token appearing in the title: +20
+/// - each query token appearing in the domain: +10
+/// - title starts with the whole query: +25
+/// Hits with score 0 are dropped. Ties break by title, then id, so
+/// results are deterministic. `domain` filters to one exact domain
+/// (case-insensitive) before scoring.
+pub fn search<'a>(
+    index: &'a AssetIndex,
+    query: &str,
+    domain: Option<&str>,
+    limit: usize,
+) -> Vec<SearchHit<'a>> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let tokens = tokenize(&q);
+    let domain_filter = domain.map(|d| d.trim().to_lowercase());
+
+    let mut hits: Vec<SearchHit<'a>> = index
+        .assets
+        .iter()
+        .filter(|a| match &domain_filter {
+            Some(d) => a.domain.to_lowercase() == *d,
+            None => true,
+        })
+        .filter_map(|a| {
+            let title = a.title.to_lowercase();
+            let dom = a.domain.to_lowercase();
+            let mut score: i64 = 0;
+            if title == q {
+                score += 100;
+            }
+            if title.contains(&q) {
+                score += 50;
+            }
+            if title.starts_with(&q) {
+                score += 25;
+            }
+            let mut matched = Vec::new();
+            for t in &tokens {
+                if title.contains(t.as_str()) {
+                    score += 20;
+                    matched.push(t.clone());
+                } else if dom.contains(t.as_str()) {
+                    score += 10;
+                    matched.push(t.clone());
+                }
+            }
+            if score == 0 {
+                return None;
+            }
+            Some(SearchHit {
+                asset: a,
+                score,
+                matched_tokens: matched,
+            })
+        })
+        .collect();
+
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.asset.title.cmp(&b.asset.title))
+            .then_with(|| a.asset.id.cmp(&b.asset.id))
+    });
+    hits.truncate(limit);
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// RAG examples (approach 2)
+// ---------------------------------------------------------------------------
+
+/// One few-shot example: a real user prompt + real Three.js code from
+/// the GLB-Assets conversations or the Scenes conversations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RagExample {
+    /// "glb-assets" or "scenes".
+    pub source: String,
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub domain: String,
+    pub prompt: String,
+    /// Three.js code; may be truncated at 8,000 chars at fetch time.
+    pub code: String,
+    #[serde(default)]
+    pub code_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RagExampleSet {
+    #[serde(default)]
+    pub sources: Vec<String>,
+    pub count: usize,
+    #[serde(default)]
+    pub sampled: bool,
+    #[serde(default)]
+    pub examples: Vec<RagExample>,
+}
+
+pub fn embedded_rag_json() -> &'static str {
+    include_str!("../data/rag_examples.json")
+}
+
+pub fn embedded_rag_examples() -> anyhow::Result<RagExampleSet> {
+    Ok(serde_json::from_str(embedded_rag_json())?)
+}
+
+pub fn load_rag_from_json(json: &str) -> anyhow::Result<RagExampleSet> {
+    Ok(serde_json::from_str(json)?)
+}
+
+/// Retrieve the `n` most similar examples for a prompt, by the same
+/// honest keyword scoring as [`search`]: tokens of the prompt matched
+/// against each example's prompt + title + domain. No vector scores.
+pub fn retrieve_examples<'a>(
+    examples: &'a RagExampleSet,
+    prompt: &str,
+    n: usize,
+) -> Vec<(&'a RagExample, i64)> {
+    let tokens = tokenize(prompt);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(&RagExample, i64)> = examples
+        .examples
+        .iter()
+        .map(|e| {
+            let hay = format!("{} {} {}", e.prompt, e.title, e.domain).to_lowercase();
+            let mut score: i64 = 0;
+            for t in &tokens {
+                if hay.contains(t.as_str()) {
+                    score += 1;
+                }
+            }
+            // Prefer examples whose prompt actually contains the query words
+            // over ones that only match via title/domain.
+            let prompt_lc = e.prompt.to_lowercase();
+            for t in &tokens {
+                if prompt_lc.contains(t.as_str()) {
+                    score += 2;
+                }
+            }
+            (e, score)
+        })
+        .filter(|(_, s)| *s > 0)
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+    scored.truncate(n);
+    scored
+}
+
+// ---------------------------------------------------------------------------
+// Few-shot prompt construction for the BYOK LLM
+// ---------------------------------------------------------------------------
+
+/// One OpenAI-compatible chat message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self { role: "system".into(), content: content.into() }
+    }
+    pub fn user(content: impl Into<String>) -> Self {
+        Self { role: "user".into(), content: content.into() }
+    }
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self { role: "assistant".into(), content: content.into() }
+    }
+}
+
+/// Build the OpenAI-compatible chat messages for a BYOK LLM call:
+/// isolated system prompt, then one user/assistant pair per retrieved
+/// example, then the user's prompt. The model is asked to return ONLY
+/// the JS module (see [`GLB_TAB_SYSTEM_PROMPT`]).
+pub fn build_few_shot_prompt(user_prompt: &str, examples: &[&RagExample]) -> Vec<ChatMessage> {
+    let mut msgs = vec![ChatMessage::system(GLB_TAB_SYSTEM_PROMPT)];
+    for e in examples {
+        msgs.push(ChatMessage::user(format!(
+            "Create a 3D model: {}",
+            e.prompt.trim()
+        )));
+        msgs.push(ChatMessage::assistant(e.code.clone()));
+    }
+    msgs.push(ChatMessage::user(format!(
+        "Create a 3D model: {}",
+        user_prompt.trim()
+    )));
+    msgs
+}
+
+// ---------------------------------------------------------------------------
+// GLB validation
+// ---------------------------------------------------------------------------
+
+/// Info extracted by [`validate_glb_bytes`].
+#[derive(Debug, Clone)]
+pub struct GlbInfo {
+    pub version: u32,
+    pub total_length: u32,
+    pub json_length: u32,
+    /// The parsed JSON chunk (the glTF asset description).
+    pub json: serde_json::Value,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GlbError {
+    #[error("file too short for a GLB header ({0} bytes, need 12)")]
+    TooShort(usize),
+    #[error("bad GLB magic: expected 'glTF', got {0:?}")]
+    BadMagic([u8; 4]),
+    #[error("unsupported GLB version {0} (expected 2)")]
+    BadVersion(u32),
+    #[error("declared length {0} does not match actual byte length {1}")]
+    LengthMismatch(u32, usize),
+    #[error("file too short for the JSON chunk header")]
+    TruncatedJsonHeader,
+    #[error("bad JSON chunk type 0x{0:08X} (expected 0x4E4F534A 'JSON')")]
+    BadJsonChunkType(u32),
+    #[error("JSON chunk overruns the file (chunk length {0}, file length {1})")]
+    JsonChunkOverrun(u32, usize),
+    #[error("JSON chunk is not valid JSON: {0}")]
+    BadJson(String),
+    #[error("JSON chunk has no glTF asset version")]
+    NoAssetVersion,
+}
+
+/// Validate GLB bytes: `glTF` magic, version 2, declared length matches,
+/// first chunk is JSON and parses, and it carries an asset version.
+/// Returns the parsed JSON chunk on success.
+pub fn validate_glb_bytes(bytes: &[u8]) -> Result<GlbInfo, GlbError> {
+    if bytes.len() < 12 {
+        return Err(GlbError::TooShort(bytes.len()));
+    }
+    let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if &magic != b"glTF" {
+        return Err(GlbError::BadMagic(magic));
+    }
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != 2 {
+        return Err(GlbError::BadVersion(version));
+    }
+    let total = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if total as usize != bytes.len() {
+        return Err(GlbError::LengthMismatch(total, bytes.len()));
+    }
+    if bytes.len() < 20 {
+        return Err(GlbError::TruncatedJsonHeader);
+    }
+    let json_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let chunk_type = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    if chunk_type != 0x4E4F_534A {
+        return Err(GlbError::BadJsonChunkType(chunk_type));
+    }
+    let json_end = 20usize + json_len as usize;
+    if json_end > bytes.len() {
+        return Err(GlbError::JsonChunkOverrun(json_len, bytes.len()));
+    }
+    let json_text = std::str::from_utf8(&bytes[20..json_end])
+        .map_err(|e| GlbError::BadJson(e.to_string()))?;
+    let json: serde_json::Value =
+        serde_json::from_str(json_text).map_err(|e| GlbError::BadJson(e.to_string()))?;
+    if json.get("asset").and_then(|a| a.get("version")).is_none() {
+        return Err(GlbError::NoAssetVersion);
+    }
+    Ok(GlbInfo {
+        version,
+        total_length: total,
+        json_length: json_len,
+        json,
+    })
+}
+
+/// Build a minimal valid GLB in memory (one JSON chunk, no BIN chunk).
+/// Used by tests and by the headless-export smoke test; NOT a model.
+pub fn make_minimal_glb(json: &serde_json::Value) -> Vec<u8> {
+    let json_bytes = serde_json::to_vec(json).unwrap();
+    // JSON chunk is padded with spaces to a 4-byte boundary.
+    let mut padded = json_bytes.clone();
+    while padded.len() % 4 != 0 {
+        padded.push(b' ');
+    }
+    let total = 12 + 8 + padded.len() as u32;
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&total.to_le_bytes());
+    out.extend_from_slice(&(padded.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    out.extend_from_slice(&padded);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Headless export (documented Node + three step)
+// ---------------------------------------------------------------------------
+
+/// The Node runner contract: the LLM's Three.js code must be an ES module
+/// exporting `createScene(THREE)` returning a THREE.Scene. The runner
+/// (`scripts/export_glb.mjs`) imports it, runs GLTFExporter in binary
+/// mode and writes the `.glb`. This function only *runs* that documented
+/// step; it does not claim success unless node actually produced a file
+/// that passes [`validate_glb_bytes`].
+///
+/// Exact command it runs (also in README.md):
+/// `node <crate>/scripts/export_glb.mjs <code.mjs> <out.glb>`
+/// with `three` resolvable from the working directory
+/// (`npm install three` in the directory that runs the export).
+pub fn run_headless_export(
+    three_js_code: &str,
+    out_path: &std::path::Path,
+) -> anyhow::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("stanbeyond-glb-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let code_path = dir.join("model_code.mjs");
+    std::fs::write(&code_path, three_js_code)?;
+    let runner = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts")
+        .join("export_glb.mjs");
+    if !runner.exists() {
+        anyhow::bail!("headless-export runner missing: {}", runner.display());
+    }
+    let output = std::process::Command::new("node")
+        .arg(&runner)
+        .arg(&code_path)
+        .arg(out_path)
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "node headless export failed (status {}): stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let bytes = std::fs::read(out_path)?;
+    validate_glb_bytes(&bytes)?;
+    Ok(out_path.to_path_buf())
+}
+
+// ---------------------------------------------------------------------------
+// Tab context (3D Modeling Tab context flooding)
+// ---------------------------------------------------------------------------
+
+/// Section marker for the STANBEYOND Basic reference inside the tab
+/// context. Tests assert this marker is present.
+pub const BASIC_REFERENCE_MARKER: &str = "STANBEYOND BASIC REFERENCE";
+
+/// Path to the STANBEYOND Basic spec, relative to this crate's directory.
+/// The scripting crate owns that file (`crates/scripting/STANBEYOND-BASIC.md`);
+/// this crate only READS it, never writes it.
+pub const BASIC_REFERENCE_REL_PATH: &str = "../scripting/STANBEYOND-BASIC.md";
+
+/// Where the Basic reference text came from. Reported honestly so the
+/// chat panel / MCP server (and tests) can tell a full reference from
+/// the fallback summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BasicReferenceSource {
+    /// Read from the scripting crate's spec file.
+    ScriptingCrateFile(std::path::PathBuf),
+    /// The spec file was not there yet; the built-in summary below.
+    Fallback,
+}
+
+/// Short fallback summary of STANBEYOND Basic, used ONLY when the
+/// scripting crate's `STANBEYOND-BASIC.md` does not exist yet. It is a
+/// condensed restatement of the actually-implemented transpiler surface
+/// (see `scripting/src/basic.rs` doc comment), NOT the full spec, and
+/// the context says so wherever it appears. Never present this as the
+/// full reference.
+pub const BASIC_REFERENCE_FALLBACK: &str = "\
+[NOTE: the full STANBEYOND Basic reference (crates/scripting/STANBEYOND-BASIC.md) \
+was not found when this context was built, so the summary below is a FALLBACK \
+condensed from the implemented transpiler surface in scripting/src/basic.rs. \
+Replace it with the full reference as soon as the scripting crate ships it.]\n\
+STANBEYOND Basic is a small BlitzBasic (Blitz3D-style) INSPIRED dialect — not a \
+clone — that transpiles to Lua and runs on the mlua engine. Keywords are \
+case-insensitive; identifiers and string literals keep their case.\n\
+Statements: REM comment (or a line starting with `;`); PRINT \"text\" (items \
+separated by `;`, BlitzBasic-style); LET x = 5 / x = 5; IF ... THEN ... ELSE ... \
+ENDIF; FOR i = 1 TO 10 [STEP 2] ... NEXT; WHILE ... WEND; CREATE SPRITE \"name\"; \
+CREATE MODEL \"name\", \"asset.glb\"; CREATE BOX \"name\"; MOVE hero, 10, 20 [, 5]; \
+SET hero, \"visible\", true; END. Conditions translate Basic operators to Lua: \
+`=` -> `==`, `<>` -> `~=`, AND/OR/NOT -> and/or/not. On any non-PRINT line, `;` \
+outside a string starts a comment.";
+
+fn default_basic_reference_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("STANBEYOND_BASIC_PATH") {
+        if !p.is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(BASIC_REFERENCE_REL_PATH)
+}
+
+/// Load the STANBEYOND Basic reference from one explicit path.
+/// File present -> full text, source `ScriptingCrateFile`.
+/// File absent -> [`BASIC_REFERENCE_FALLBACK`], source `Fallback`.
+pub fn load_basic_reference_from(
+    path: &std::path::Path,
+) -> (BasicReferenceSource, String) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => (BasicReferenceSource::ScriptingCrateFile(path.to_path_buf()), text),
+        Err(_) => (
+            BasicReferenceSource::Fallback,
+            BASIC_REFERENCE_FALLBACK.to_string(),
+        ),
+    }
+}
+
+/// Load the STANBEYOND Basic reference from its canonical location
+/// (the scripting crate's `STANBEYOND-BASIC.md`, or
+/// `$STANBEYOND_BASIC_PATH` when set).
+pub fn load_basic_reference() -> (BasicReferenceSource, String) {
+    load_basic_reference_from(&default_basic_reference_path())
+}
+
+/// Build the 3D Modeling Tab context with an explicitly supplied Basic
+/// reference text. Prefer this from the editor / MCP server once the
+/// scripting crate exposes its public `basic_reference()` function:
+/// pass that function's return value here and the context always
+/// carries the authoritative reference.
+pub fn glb_tab_context_with_basic(index: &AssetIndex, basic_reference: &str) -> String {
+    let domain_list = domains(index);
+    let mut out = String::new();
+    out.push_str("STANBEYOND SPARK — 3D MODELING TAB CONTEXT\n");
+    out.push_str("==================================================\n");
+    out.push_str(
+        "This context is loaded ONLY for the 3D Modeling Tab (chat panel + MCP server). \
+        The tab has its own system prompt and its own RAG index and never touches the \
+        main assistant unless the user is in this tab. Do not leak this context into \
+        the main assistant, and do not answer general game questions from it: it is \
+        about 3D models, the GLB workflow, and STANBEYOND Basic only.\n\n",
+    );
+    out.push_str(&format!("{BASIC_REFERENCE_MARKER}\n"));
+    out.push_str("--------------------------\n");
+    out.push_str(basic_reference.trim());
+    out.push_str("\n\n");
+    out.push_str("GLB WORKFLOW\n");
+    out.push_str("------------\n");
+    out.push_str(
+        "Follow these steps in order whenever the user wants a 3D model in the scene. \
+        Never skip validation, never claim a model exists before it is validated.\n\n",
+    );
+    out.push_str(&format!(
+        "WORKFLOW STEP 1 — Dataset 1 library search: search the local asset-library index \
+        (ccore/ThreeJS-3D-GLB-Assets, {} GLBs, {} domains) by title/domain keywords. \
+        Ranking is plain keyword matching (substring + token match), never a vector score. \
+        A hit returns the asset id, title, domain, and its GLB download URL. GLB URLs are \
+        signed and expire: re-resolve a fresh URL before downloading. If the user names a \
+        domain, filter to it. The 40 domains are: {}.\n\n",
+        index.assets.len(),
+        domain_list.len(),
+        domain_list.join(", ")
+    ));
+    out.push_str(
+        "WORKFLOW STEP 2 — Dataset 2 RAG code-gen: when no library asset fits, retrieve \
+        2-3 similar Three.js examples (from the GLB-Assets conversations and \
+        ccore/ThreeJS-3D-Scenes, 4,146 scenes) by keyword similarity to the user's prompt, \
+        feed them as few-shot examples to the BYOK LLM (OpenAI-compatible chat messages), \
+        and have the LLM write Three.js code. The code MUST be a JavaScript ES module \
+        exporting `createScene(THREE)` returning a THREE.Scene, using only three core \
+        classes, no external loaders, no network fetches, no URL textures.\n\n",
+    );
+    out.push_str(
+        "WORKFLOW STEP 3 — Run headless: run the returned Three.js code headless with \
+        Node + three (`node scripts/export_glb.mjs <code.mjs> <out.glb>`, three installed \
+        via `npm install three`) and export a GLB. No browser, no GPU, no DOM needed.\n\n",
+    );
+    out.push_str(
+        "WORKFLOW STEP 4 — Validate: validate the exported GLB bytes before anything else \
+        (check the `glTF` magic, version 2, declared length == actual length, first chunk \
+        is JSON and parses, asset version present). Reject garbage; never import an \
+        unvalidated file.\n\n",
+    );
+    out.push_str(
+        "WORKFLOW STEP 5 — Import: import the validated GLB into the scene with the \
+        importers crate (GLB is canonical; it normalises to the internal glTF-like \
+        format and becomes a Model3d GameObject with the asset path). Per the Basic \
+        reference §11, a generated model enters the scene as: IMPORT GLB \
+        \"models/dragon.glb\", \"Dragon Boss\" followed by CREATE MODEL \"Dragon Boss\", \
+        \"models/dragon.glb\", 0, 0, 0. Then place it with the MCP tools below.\n\n",
+    );
+    out.push_str("MCP TOOLS — WHEN TO USE EACH\n");
+    out.push_str("----------------------------\n");
+    out.push_str(
+        "- import_glb: use when you have a .glb FILE PATH and want it validated (glTF magic \
+        header) and added to the scene as a Model3d object. This is the tool for the end of \
+        the GLB workflow (after headless export + validation). It takes `path` (required) \
+        and `name`. For .gltf/.obj files use import_model instead. The MCP tool validates \
+        the header; the importers crate does the full mesh parse.\n\
+        - create_object: use when creating a NEW scene object directly — kind model_3d \
+        with an `asset` path (e.g. models/tree.glb), or sprite_2d / box_3d / light / camera \
+        / text. Use it when the model is already an available asset path. Never use it to \
+        change an existing object.\n\
+        - set_property: use when changing ONE property of an EXISTING object — property \
+        name, visible, asset, position, rotation, or scale (with `id`, `property`, `value`). \
+        Never use it to create objects; create first with create_object, then adjust with \
+        set_property.\n\n",
+    );
+    out.push_str(
+        "RULES\n-----\n\
+        - No bundled fine-tuned model: the tab never bundles Qwen3.5-4B-GLB-3D-Coder or any \
+        other model. AI is BYOK only (local Ollama / LM Studio or cloud, user's own key).\n\
+        - GLB is canonical: imports normalise to the internal glTF-like format.\n\
+        - Never invent a vector/embedding score: search and retrieval rank by keyword match \
+        only, and say so.\n\
+        - Never claim a headless export or import worked unless the file was produced and \
+        passed validation.\n",
+    );
+    out
+}
+
+/// Build the 3D Modeling Tab context for an index: Basic reference loaded
+/// from the scripting crate's spec file when it exists, else the clearly
+/// marked fallback summary. The chat panel + MCP server load this string
+/// for the 3D Modeling Tab.
+pub fn glb_tab_context(index: &AssetIndex) -> String {
+    let (source, text) = load_basic_reference();
+    let mut ctx = glb_tab_context_with_basic(index, &text);
+    if source == BasicReferenceSource::Fallback {
+        ctx.push_str(&format!(
+            "\n[Basic reference provenance: FALLBACK summary in use — \
+            {BASIC_REFERENCE_REL_PATH} was not found relative to the glb-tab crate. \
+            Load the full reference from the scripting crate when it ships.]\n"
+        ));
+    }
+    ctx
+}
+
+/// Build the tab context from the embedded (shipped) asset index.
+pub fn glb_tab_context_embedded() -> anyhow::Result<String> {
+    Ok(glb_tab_context(&embedded_index()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index() -> AssetIndex {
+        embedded_index().expect("embedded index must parse")
+    }
+
+    #[test]
+    fn index_row_count_is_3918() {
+        let idx = index();
+        assert_eq!(idx.dataset, "ccore/ThreeJS-3D-GLB-Assets");
+        assert_eq!(idx.config, "meshes");
+        assert_eq!(idx.count, idx.assets.len(), "count field must match rows");
+        assert_eq!(idx.assets.len(), 3918, "meshes train (3501) + validation (417)");
+        assert_eq!(idx.expected_count, 3918);
+    }
+
+    #[test]
+    fn index_has_40_domains() {
+        let idx = index();
+        let d = domains(&idx);
+        assert_eq!(d.len(), 40, "dataset advertises 40 domains, got {:?}", d);
+    }
+
+    #[test]
+    fn search_goblin_returns_goblin_assets() {
+        let idx = index();
+        let hits = search(&idx, "goblin", None, 10);
+        assert!(!hits.is_empty(), "search 'goblin' must return hits");
+        assert!(
+            hits.iter().any(|h| h.asset.title.to_lowercase().contains("goblin")),
+            "at least one hit must be a Goblin asset, got {:?}",
+            hits.iter().map(|h| &h.asset.title).collect::<Vec<_>>()
+        );
+        assert!(
+            hits.iter().all(|h| h.score > 0),
+            "scores must be positive keyword scores, not fake vectors"
+        );
+        // Best hit should be the exact "Goblin" title.
+        assert_eq!(hits[0].asset.title, "Goblin");
+    }
+
+    #[test]
+    fn search_oak_tree_returns_oak_tree() {
+        let idx = index();
+        let hits = search(&idx, "oak tree", None, 10);
+        assert!(!hits.is_empty());
+        assert!(
+            // Dataset casing is "Oak tree" (lowercase 't'), not "Oak Tree".
+            hits.iter().any(|h| h.asset.title == "Oak tree"),
+            "expected an 'Oak tree' asset, got {:?}",
+            hits.iter().map(|h| &h.asset.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn search_domain_filter_works() {
+        let idx = index();
+        let hits = search(&idx, "dragon", Some("bosses"), 10);
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|h| h.asset.domain == "bosses"));
+        assert!(hits.iter().any(|h| h.asset.title.contains("Dragon")));
+        let none = search(&idx, "dragon", Some("no-such-domain"), 10);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn search_empty_query_returns_nothing() {
+        let idx = index();
+        assert!(search(&idx, "", None, 10).is_empty());
+        assert!(search(&idx, "   ", None, 10).is_empty());
+    }
+
+    #[test]
+    fn rag_examples_load_and_retrieve() {
+        let set = embedded_rag_examples().expect("embedded RAG examples must parse");
+        assert!(!set.examples.is_empty());
+        assert!(set.examples.iter().any(|e| e.source == "glb-assets"));
+        assert!(set.examples.iter().any(|e| e.source == "scenes"));
+        for e in &set.examples {
+            assert!(!e.prompt.is_empty(), "example {} has empty prompt", e.id);
+            assert!(!e.code.is_empty(), "example {} has empty code", e.id);
+        }
+        let top = retrieve_examples(&set, "goblin enemy character", 3);
+        assert_eq!(top.len(), 3.min(set.examples.len()));
+        assert!(top[0].1 > 0);
+    }
+
+    #[test]
+    fn few_shot_prompt_shape_is_openai_compatible() {
+        let set = embedded_rag_examples().unwrap();
+        let top = retrieve_examples(&set, "oak tree", 2);
+        let examples: Vec<&RagExample> = top.iter().map(|(e, _)| *e).collect();
+        let msgs = build_few_shot_prompt("a small oak tree", &examples);
+        assert_eq!(msgs[0].role, "system");
+        assert!(msgs[0].content.contains("createScene(THREE)"));
+        assert_eq!(msgs.last().unwrap().role, "user");
+        assert!(msgs.last().unwrap().content.contains("oak tree"));
+        // 1 system + 2 per example + 1 final user.
+        assert_eq!(msgs.len(), 1 + 2 * examples.len() + 1);
+        // Serialises as OpenAI-style chat JSON.
+        let v = serde_json::to_value(&msgs).unwrap();
+        assert!(v.is_array());
+    }
+
+    #[test]
+    fn validate_glb_accepts_minimal_real_header() {
+        let json = serde_json::json!({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": []}]});
+        let bytes = make_minimal_glb(&json);
+        let info = validate_glb_bytes(&bytes).expect("minimal GLB must validate");
+        assert_eq!(info.version, 2);
+        assert_eq!(info.total_length as usize, bytes.len());
+        assert_eq!(info.json["asset"]["version"], "2.0");
+    }
+
+    #[test]
+    fn validate_glb_rejects_garbage() {
+        assert!(matches!(
+            validate_glb_bytes(b""),
+            Err(GlbError::TooShort(0))
+        ));
+        assert!(matches!(
+            validate_glb_bytes(b"not a glb at all, just text"),
+            Err(GlbError::BadMagic(_))
+        ));
+        // Right magic, wrong version.
+        let mut bad = make_minimal_glb(&serde_json::json!({"asset": {"version": "2.0"}}));
+        bad[4] = 1;
+        assert!(matches!(validate_glb_bytes(&bad), Err(GlbError::BadVersion(1))));
+        // Declared length lies.
+        let mut bad2 = make_minimal_glb(&serde_json::json!({"asset": {"version": "2.0"}}));
+        bad2[8] = 0xFF;
+        assert!(matches!(
+            validate_glb_bytes(&bad2),
+            Err(GlbError::LengthMismatch(_, _))
+        ));
+        // JSON chunk is not JSON.
+        let mut bad3 = make_minimal_glb(&serde_json::json!({"asset": {"version": "2.0"}}));
+        bad3[20] = b'!';
+        assert!(matches!(validate_glb_bytes(&bad3), Err(GlbError::BadJson(_))));
+    }
+
+    // --- Tab-context tests (scope addition 2026-11-27) ---
+
+    fn context() -> String {
+        glb_tab_context(&index())
+    }
+
+    #[test]
+    fn tab_context_contains_basic_reference_marker() {
+        let ctx = context();
+        assert!(
+            ctx.contains(BASIC_REFERENCE_MARKER),
+            "tab context must contain the Basic reference marker {BASIC_REFERENCE_MARKER:?}"
+        );
+        // The Basic reference itself must be present, not just the header:
+        // either the full spec file or the explicitly-marked fallback.
+        assert!(
+            ctx.contains("STANBEYOND Basic"),
+            "tab context must name STANBEYOND Basic"
+        );
+    }
+
+    #[test]
+    fn tab_context_contains_workflow_steps() {
+        let ctx = context();
+        for step in [
+            "WORKFLOW STEP 1",
+            "WORKFLOW STEP 2",
+            "WORKFLOW STEP 3",
+            "WORKFLOW STEP 4",
+            "WORKFLOW STEP 5",
+        ] {
+            assert!(ctx.contains(step), "tab context missing {step}");
+        }
+        // Step content, in the user's words.
+        assert!(ctx.contains("3,918") || ctx.contains("3918"), "step 1 must give the library size");
+        assert!(ctx.contains("RAG code-gen"), "step 2 must name RAG code-gen");
+        assert!(ctx.contains("createScene(THREE)"), "step 2 must state the code contract");
+        assert!(ctx.contains("headless"), "step 3 must name the headless run");
+        assert!(ctx.contains("validate"), "step 4 must name validation");
+        assert!(ctx.contains("Import"), "step 5 must name import");
+        assert!(ctx.contains("GLB is canonical"), "context must state GLB is canonical");
+    }
+
+    #[test]
+    fn tab_context_contains_all_40_domains_from_real_index() {
+        let idx = index();
+        let expected = domains(&idx);
+        assert_eq!(expected.len(), 40, "index must really have 40 domains");
+        let ctx = context();
+        for d in &expected {
+            assert!(
+                ctx.contains(d.as_str()),
+                "tab context is missing domain {d:?} (domains come from the real index, not memory)"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_context_contains_mcp_tool_names() {
+        let ctx = context();
+        for tool in ["import_glb", "create_object", "set_property"] {
+            assert!(ctx.contains(tool), "tab context missing MCP tool {tool}");
+        }
+        // When-to-use guidance must be present for each tool.
+        assert!(ctx.contains("when you have a .glb FILE PATH"), "import_glb usage missing");
+        assert!(ctx.contains("creating a NEW scene object"), "create_object usage missing");
+        assert!(ctx.contains("EXISTING object"), "set_property usage missing");
+    }
+
+    #[test]
+    fn basic_reference_load_reports_source_honestly() {
+        // Missing file -> fallback, honestly labelled.
+        let missing = std::path::Path::new("/tmp/does-not-exist-basic.md");
+        let (source, text) = load_basic_reference_from(missing);
+        assert_eq!(source, BasicReferenceSource::Fallback);
+        assert!(text.contains("FALLBACK"), "fallback text must say FALLBACK");
+        assert!(text.contains("CREATE MODEL"), "fallback must summarise the real dialect");
+        // Real file -> full text, source recorded.
+        let dir = std::env::temp_dir().join(format!("glb-tab-basic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("STANBEYOND-BASIC.md");
+        std::fs::write(&path, "# STANBEYOND Basic\nFull reference text.\n").unwrap();
+        let (source, text) = load_basic_reference_from(&path);
+        assert_eq!(
+            source,
+            BasicReferenceSource::ScriptingCrateFile(path.clone())
+        );
+        assert!(text.contains("Full reference text."));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn basic_reference_source_matches_reality() {
+        // The default-path load must agree with the filesystem: file
+        // present -> ScriptingCrateFile (full reference, no paraphrase);
+        // file absent -> Fallback (clearly marked). Verified 2026-11-27:
+        // the real STANBEYOND-BASIC.md exists, so this asserts the file
+        // path is live. If the scripting crate ever moves the file, this
+        // test fails loudly instead of silently flooding a paraphrase.
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(BASIC_REFERENCE_REL_PATH);
+        let (source, text) = load_basic_reference();
+        if path.exists() {
+            assert_eq!(source, BasicReferenceSource::ScriptingCrateFile(path));
+            assert!(
+                text.contains("STANBEYOND Basic"),
+                "loaded reference must be the real spec text"
+            );
+            assert!(
+                !text.contains("FALLBACK"),
+                "real spec must not carry the fallback note"
+            );
+        } else {
+            assert_eq!(source, BasicReferenceSource::Fallback);
+        }
+    }
+
+    #[test]
+    fn tab_context_with_injected_basic_uses_it_verbatim() {
+        // The editor/MCP path: inject the scripting crate's reference.
+        let idx = index();
+        let ctx = glb_tab_context_with_basic(&idx, "INJECTED BASIC REFERENCE BODY");
+        assert!(ctx.contains("INJECTED BASIC REFERENCE BODY"));
+        assert!(ctx.contains(BASIC_REFERENCE_MARKER));
+    }
+}

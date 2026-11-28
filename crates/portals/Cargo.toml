@@ -1,0 +1,13 @@
+[package]
+name = "portals"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Seamless interiors via portals for the STANBEYOND Spark: walk through a doorway into a building with no loading screen (open-world item 54)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"

@@ -1,0 +1,11 @@
+[package]
+name = "camera"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Camera system for the STANBEYOND Spark: follow / shake / zoom and split-screen, dropdown-driven, headless-testable"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

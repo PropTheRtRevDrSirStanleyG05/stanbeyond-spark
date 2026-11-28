@@ -1,0 +1,26 @@
+[package]
+name = "renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+wgpu = "30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+anyhow = "1"
+# Surface presentation (Presenter): raw window/display handles,
+# platform-generic so desktop can reuse the same path later.
+# raw-window-handle 0.6.2 — MIT OR Apache-2.0 OR Zlib (verified
+# 2026-11-28 in the cached crates.io metadata); already a
+# transitive dep of wgpu 30, so no new crate enters the lock.
+raw-window-handle = "0.6"
+
+# Linux-only test helper: a real X11 window (under Xvfb) so the
+# surface tests present for real instead of faking it. x11 2.21.0 —
+# MIT (verified in the cached crates.io metadata); already in the
+# workspace lock. Test-only: never shipped. The `xlib` feature is
+# what makes its build script link libX11 (pkg-config).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11 = { version = "2.21", features = ["xlib"] }
