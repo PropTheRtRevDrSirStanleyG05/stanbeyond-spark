@@ -6,8 +6,6 @@ lighting via multiple dispatch, Lua AND STANBEYOND Basic scripting
 (both first-class), BYOK AI only, built-in MCP server. Competing with
 Unreal, Unity, Godot and GDevelop. Licence target: MIT.
 
-Full spec: `~/workspace/goals/stanbeyond-game-engine/files/STANBEYOND-Spark-v0.1-SPEC.md`
-
 ## Build
 
 ```sh
