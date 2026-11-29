@@ -4,7 +4,7 @@ Rust + Lua + GPUI videogame engine. 2D+3D from day 1, no-code first
 (dropdowns + checkboxes, no node graph), automatic physics + automatic
 lighting via multiple dispatch, Lua AND STANBEYOND Basic scripting
 (both first-class), BYOK AI only, built-in MCP server. Competing with
-Unreal, Unity, Godot and GDevelop. Licence target: MIT.
+Unreal, Unity, Godot and GDevelop. License target: MIT.
 
 ## Build
 
@@ -322,97 +322,3 @@ Basic; `scripts/` auto-detects `.lua` and `.basic` scripts
 `crates/scripting/LUA-API.md` and the Basic dialect in
 `crates/scripting/STANBEYOND-BASIC.md`. Lua (mlua) is the runtime
 scripting language underneath both.
-
-**Step-through debugger (Stanley 2026-11-27, binding — overrides the
-earlier v0.1 plan of no breakpoints).** The script panel has a real
-debugger: breakpoints (per file, persisted in the project), step over /
-step into / step out / continue / stop, watches, locals, call stack —
-for both Lua and Basic (Basic breakpoints map to Basic lines). Status:
-being built in the v0.1 finish phase; a breakpoint counts as working
-only when a test proves it actually stops execution.
-
-## Launch competitiveness — 10 items, all adopted (Stanley 2026-11-27)
-Phased: 1–4 first (ship-day essentials), 5–7 next (parity), 8–9 next
-(network effects), 10 last. Status is tracked per item in GOAL.md and
-in the v0.1 status report (listed separately from the v0.1 core) —
-nothing is marked done without a test or a run proving it.
-1. Three complete sample games (2D platformer, 3D adventure, top-down shooter) — BUILT — samples/coin-rush, grove-explorer, asteroid-alley (3 complete sample games, each project.json + README; quest-runner samples integration 4/4, coordinator in-tree re-run 2026-11-28).
-2. Built-in free asset library (Kenney / Quaternius / Poly Pizza, CC0 only) — BUILT — asset-library 8/8 (coordinator in-tree re-run 2026-11-28); CC0-only Kenney/Quaternius/Poly Pizza entries, licences recorded (LICENSES.md), real Poly Pizza desk.glb fixture; Kenney/Quaternius entries page-only by design.
-3. Guided first-game quest in the editor (AI chat guiding) — BUILT — quest-runner 6/6 lib (items 1–4: 24 tests, 0 failures, coordinator in-tree re-run 2026-11-28); quests/first-game.json + README; chat seam ChatSession::quest_state is shell-worker work.
-4. In-editor profiler (frame time, draw calls, physics cost, VRAM, plain-language hints) — BUILT — profiler 6/6 (part of the 24); FrameReport model + plain-language hints; renderer seam (real draw-call counter + device-limits accessor) is shell-worker work.
-5. Particle + animation editors, dropdown/checkbox style — BUILT — particles 31/31 (items 5–7: 63/63, 0 failures, coordinator in-tree re-run 2026-11-28).
-6. Tilemap editor (2D) + terrain editor (3D heightmap sculpting) — BUILT — level-edit 15/15 (part of the 63/63).
-7. Built-in SFX synth + mixer — BUILT — sfx 17/17 (part of the 63/63).
-8. In-editor mod browser (.sbmod packs) — BUILT — mod-browser 24/24 (216 total with editor 128, engine-core 18, mcp-server 46, coordinator in-tree re-run 2026-11-28, 0 failures); local community catalog offline-first + optional remote catalog (explicit user call only), SHA-256 verification, native trust gate. Caveat: remote fetch/download has no live-network test in VM; GPUI/Android panel rendering is shell work.
-9. One-click share (HTML export + publish to itch.io / shareable play link) — BUILT — share 31/31 + editor 128/128 (coordinator in-tree re-run 2026-11-28, 0 failures); export via packaging/html-wasm.sh, zip packaging, butler publish up to the key slot, local static server for the shareable link. NEEDS FROM STANLEY (by design): itch.io API key at ~/.config/stanbeyond-spark/itch.key + butler installed + itch project slug — no real itch.io publish has ever run; transport proven only against stub butler + local mock server.
-10. Built-in multiplayer with rollback netcode — BUILT — netcode 26/26 lib + 3/3 two-instance, physics 30/30 + 1 doc (coordinator in-tree re-run 2026-11-28, 0 failures); GGPO-style rollback, std-only UDP, real Rapier scene adapter. TWO-PROCESS PROOF REPRODUCED BY COORDINATOR: host + join, 180 ticks each, real Rapier scene — final checksum 2ded4dc7af3cc210 on BOTH sides, 180/180 tick checksums identical, desync-free. NOT proven: LAN beyond loopback, NAT traversal, internet play, two-machine determinism.
-
-## Launch competitiveness round 2 — items 11–18, all adopted (Stanley 2026-11-27)
-Phasing: 13–17 with the main build (after round-1 items), 11–12 with the AI/chat work, 18 last (after item 10).
-11. AI playtester (BYOK plays via MCP, reports stuck / too hard / easy / lost spots) — BUILT — ai-playtest 37/37 (items 11–12: 63/63, 0 failures, coordinator in-tree re-run 2026-11-28); two-gate rule implemented and test-proven (defaults fully off, master-off overrides, both-on means on). run_ai_playtest is host-routed in editor chat (not in the standalone MCP server's tools/list). OPTIONAL, opt-in, OFF by default; never runs on its own, never calls BYOK without the user asking.
-12. AI difficulty balancing (repeated auto-play, tweak suggestions accepted via checkbox) — BUILT — ai-balance 26/26 (part of the 63/63); two-gate rule implemented and test-proven, both gates default OFF. run_ai_balance wired 2026-11-28 (editor chat, same two-gate rule). Caveat: apply_balance_suggestion still unwired — suggestions generate, the checkbox-accept apply path is not connected; only health is MCP-addressable (mass_kg proxy), speed/spawn return NotAddressable. OPTIONAL, opt-in, OFF by default, same gating as 11.
-13. Dialogue + quest system, dropdown-style — BUILT (dialogue 7/7; items 13–17 total 31/31, 0 failures, coordinator re-run in-tree).
-14. Invisible versioning (every save a restore point, one-click roll back, git-backed) — BUILT (versioning 6/6).
-15. Built-in save system (slots, autosave, settings as one dropdown) — BUILT (save-system 6/6).
-16. One-click phone test (push the game to the Android phone over local Wi-Fi) — BUILT (code + CLI, phone-test 6/6) but BLOCKED end-to-end: no real phone push has run anywhere (needs Stanley's phone; adb exists at ~/Android/Sdk/platform-tools/adb, packaging/android-apk.sh exists — earlier "not installed / does not exist" notes were wrong).
-17. Localization (one strings table, add a language from a dropdown) — BUILT (localization 6/6).
-18. Live collaboration (two people editing the same project at once) — BUILT — collab 25/25 lib + 4/4 two-instance (real UDP, loopback), editor 132/132, netcode 42/42 lib (coordinator in-tree re-run 2026-11-28, 0 failures); op-based sync (Lamport stamps, per-field last-writer-wins), chunked snapshots, presence, pending join offer (accept replaces local project, decline keeps it). NOT proven: LAN beyond loopback, NAT, internet play, two-machine determinism; no encryption/auth; no ack/retry; first scene only.
-
-## Launch competitiveness round 3 — items 19–26, all adopted (Stanley 2026-11-27)
-Phasing: with the main build, after round-1/2 items.
-19. Built-in sprite editor (pixel art + animation frames) — BUILT — sprite-editor 26/26 (items 19–22: 64/64, 0 failures, coordinator in-tree re-run 2026-11-28).
-20. Prefabs (edit once, every copy updates) — BUILT — prefabs 10/10 (part of the 64/64).
-21. Ready-made character controllers (platformer, top-down, twin-stick shooter, car) — BUILT — controllers 17/17 (part of the 64/64). Physics-setter blocker CLOSED 2026-11-28: PhysicsWorld gained set_linear_velocity / apply_force / apply_impulse / reset_forces / mass / is_grounded; PhysicsWorldSink drives live Rapier bodies (hero test: top-down controller moves a live body >3 m in 1 s, reaches 6 m/s). Caveats: is_grounded uses +Y, not gravity direction; mass() on a fixed body reports collider-derived mass; PhysicsWorldSink.apply_force clears other forces on the same body each frame (controllers own their body — intended).
-22. UI/HUD editor with live preview — BUILT — hud 11/11 (part of the 64/64).
-23. Cutscene/timeline editor — BUILT — timeline 9/9 (items 23–26: 40/40, 0 failures, coordinator in-tree re-run 2026-11-28).
-24. Camera system (follow, shake, zoom, split-screen) — BUILT — camera 12/12 (part of the 40/40).
-25. Enemy AI as dropdown rows (patrol, chase, attack, flee — no behavior trees, no node graph) — BUILT — enemy-ai 10/10 (part of the 40/40).
-26. Viewport productivity (command palette Ctrl+K, grid snap, align/distribute, layers) — BUILT — viewport-tools 9/9 (part of the 40/40).
-
-## Launch competitiveness round 4 — items 27–36, all adopted (Stanley 2026-11-27)
-Phasing: 27–35 with the main build, 36 last (biggest lift of this round).
-27. NavMesh + pathfinding (A* over a generated navmesh) — BUILT — navmesh 16/16 (items 27–31: 43/43, 0 failures, coordinator in-tree re-run 2026-11-28).
-28. Post-processing stack (bloom, DOF, motion blur, vignette, color grading) — BUILT — postfx 8/8 (part of the 43/43).
-29. Auto-LOD + occlusion culling — BUILT — lod 8/8 (part of the 43/43).
-30. Water, sky and weather (procedural sky, ocean, rain/snow/fog) — BUILT — environment 6/6 (part of the 43/43).
-31. Spatial audio + reverb zones — BUILT — spatial-audio 5/5 (part of the 43/43).
-32. Spine 2D skeletal animation import — BUILT — spine 8/8 (items 32–35: 29/29, 0 failures, coordinator in-tree re-run 2026-11-28).
-33. Rich text + font system — BUILT — rich-text 8/8 (part of the 29/29).
-34. Per-platform build presets (mobile low / desktop ultra / web balanced) — BUILT — build-presets 5/5 (part of the 29/29).
-35. In-game video playback — BUILT — video 8/8 (part of the 29/29); v0.1 = model + decoder trait + mock, no bundled decoder yet — never claim end-to-end playback until a real decoder lands.
-36. VR/XR via OpenXR — BUILT — vr-xr 28/28 (same 28/28 with --no-default-features), editor 139/139, full workspace 1143 passed / 0 failed / 145 suites (coordinator in-tree re-runs 2026-11-28). EMULATOR PROOF REPRODUCED BY COORDINATOR: Monado 21.0.0 headless (Simulated HMD, llvmpipe Vulkan) — probe finds the runtime (128x128 views), vulkan_session -- 5 runs a real session (5 stereo frames, tracking=Valid, per-eye FOV 85.0° x 89.2°, clean end), runtime head pose drives a real scene camera. NOT proven: nothing displayed in a headset (no StereoSubmitter — frames end with no composition layers), no runtime controller input, no real headset/user — Monado Simulated HMD only. Real-hardware run still required before claiming VR/XR works.
-
-## Launch competitiveness round 5 — items 37–45, all adopted (Stanley 2026-11-27)
-37. Animation state machine as dropdown rows — BUILT — anim-state 10/10 (items 37–41: 35/35, 0 failures, coordinator in-tree re-run 2026-11-28).
-38. Baked lightmaps for static scenes — BUILT — lightmap 6/6 (part of the 35/35).
-39. Destructible props — BUILT — destructible 6/6 (part of the 35/35).
-40. Cloth, rope and soft-body physics (Rapier does not do this natively; real work) — BUILT — softbody 7/7 (part of the 35/35).
-41. Adaptive music — BUILT — adaptive-music 6/6 (part of the 35/35).
-42. Auto touch controls for mobile exports — BUILT — touch-controls 11/11 (items 42–45: 41/41, 0 failures, coordinator in-tree re-run 2026-11-28).
-43. Live asset reimport — BUILT — live-reimport 10/10 (part of the 41/41).
-44. Editor layouts + live value tweaking — BUILT — editor-layouts 10/10 (part of the 41/41).
-45. Platform services + monetization as optional plugins (off by default) — BUILT — platform-services 10/10 (part of the 41/41).
-
-## Phasing rule (Stanley 2026-11-27, binding)
-Do NOT hold v0.1 hostage to all 45 items. Ship the v0.1 core first (editor launches, 2D sprite + 3D GLB, physics, one event row, save/load, Play, MCP, GLB tab, chat proof), then land the rounds in order (1–2, then 3–4, then 5), with VR (36) / rollback multiplayer (10) / live collaboration (18) last. The v0.1 status report shows the core as shippable separately from the rounds, with honest per-item state.
-
-## Open-world round — items 46–57, all adopted (Stanley 2026-11-27)
-Design principle: LARGE OPEN-WORLD GAMES, WITH AS LITTLE LOADING AS POSSIBLE — ONE loading screen at boot, never again; everything after that streams in the background. Phasing: 46–48 + 51 first (foundation), 49–50 + 55 next (rendering at scale), 52–54 + 57 next (living world), 56 with the multiplayer work.
-46. World streaming / chunked loading (per-frame time budget, no hitches, no loading menu) — BUILT — world-streaming 10/10 (items 46–48 + 51: 32/32, 0 failures, coordinator in-tree re-run 2026-11-28; includes streaming_walk_across_chunk_boundary — walk across a chunk boundary, no hitch, no loading screen).
-47. Floating origin / origin rebasing + double-precision coordinates — BUILT — origin 7/7 (part of the 32/32).
-48. Tiled terrain streaming + procedural terrain — BUILT — terrain-stream 8/8 (part of the 32/32).
-49. HLOD + impostors — BUILT — hlod 11/11 (items 49–50 + 55: 31/31, 0 failures, coordinator in-tree re-run 2026-11-28).
-50. Instanced foliage/grass/vegetation with wind — BUILT — foliage 10/10 (part of the 31/31).
-51. World Partition-style region management + world composition editor view — BUILT — regions 7/7 (part of the 32/32).
-52. NPC population (crowds, schedules, tick-rate scaling by distance) — BUILT — population 10/10 (items 52–54 + 57: 34/34, 0 failures, coordinator in-tree re-run 2026-11-28).
-53. Persistent world state — BUILT — world-state 8/8 (part of the 34/34).
-54. Seamless interiors via portals — BUILT — portals 8/8 (part of the 34/34).
-55. Texture/mesh streaming + async shader compilation — BUILT — asset-streaming 10/10 (part of the 31/31).
-56. Multiplayer interest management — BUILT — netcode lib 42/42, interest_live 4/4, interest_rollback 2/2, two_instance 3/3 (coordinator in-tree re-run 2026-11-28, 0 failures). Per-player InterestSet (radius presets 25/50/100/200 m + custom), entry → full snapshot, exit → one despawn, far entity = zero bytes; rollback convergence proven with filtering ON (far NPC suppressed 120/120 ticks). Live wiring: protocol v2 + SPK1 Entity message, RemoteEntityView, per-player filter in NetSession::tick. Same loopback-only limits as item 10.
-57. Vehicles, mounts and flying traversal — BUILT — traversal 8/8 (part of the 34/34).
-
-## Built-in docs to teach devs (Stanley 2026-11-27, binding)
-Three languages in the stack (Rust + Lua + custom STANBEYOND Basic), so docs inside the engine are a necessity. In-editor docs panel/tab (GPUI desktop, WGPU Android), searchable, OFFLINE — bundled with the engine, no internet needed. Content: getting started (first game in an hour, tied to the guided quest), Lua guide + engine Lua API (built on `LUA-API.md`, single source of truth), STANBEYOND Basic guide (built on `STANBEYOND-BASIC.md`, single source of truth), Rust API docs for native plugin authors (C ABI entry point, manifest, engine API surface), modding guides (.JSON/.wasm/.Lua/.sbmod), worked examples that actually run, and a cookbook (platformer movement, top-down combat, dialogue, save system). Docs must match the code — every code example is proven by a test that executes it; no documented-but-broken APIs. Reachable from the in-app chat ("how do I..." → chat quotes the doc section) and from the script panel (context help). Status: BUILT — docs 11/11 (coordinator in-tree re-run 2026-11-28); bundled offline content + search + context help + doc-example test harness proving the documented Lua/Basic examples run.
-
-## AI optionality rule (Stanley 2026-11-27, binding)
-ALL AI is optional — BYOK only, no bundled model, nothing AI runs unless enabled. Items 11 (AI playtester) and 12 (AI difficulty balancing) are DOUBLY optional: TWO gates — (1) AI enabled in general AND (2) that specific feature explicitly toggled on. Both gates default OFF. They never call the BYOK API unless both are on and the user asked. Applies in the editor UI, the chat, and MCP tool gating.
