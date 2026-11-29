@@ -8,9 +8,6 @@ Unreal, Unity, Godot and GDevelop. Licence target: MIT.
 
 Full spec: `~/workspace/goals/stanbeyond-game-engine/files/STANBEYOND-Spark-v0.1-SPEC.md`
 
-## Shipping (authorized — NOT YET SHIPPED, pending completion)
-Ship to GitHub when the build is complete AND the native applications are made and verified — never a half-built tree. Owner: PropTheRtRevDrSirStanleyG05. Repo: stanbeyond-spark. Licence: MIT. Ship BOTH the complete source tree (open source MIT, full source in the repo, not binaries-only) AND the v0.1.0 release with the four native applications (.EXE, .deb, AppImage, .APK) as release assets. Clean of build artifacts (target/), no secrets, no keys, no keystore files. Tag v0.1.0.
-
 ## Build
 
 ```sh
