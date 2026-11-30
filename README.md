@@ -1,10 +1,50 @@
-# STANBEYOND Spark — v0.1
+# STANBEYOND Spark — v0.1.1
 
-Rust + Lua + GPUI videogame engine. 2D+3D from day 1, no-code first
-(dropdowns + checkboxes, no node graph), automatic physics + automatic
-lighting via multiple dispatch, Lua AND STANBEYOND Basic scripting
-(both first-class), BYOK AI only, built-in MCP server. Competing with
-Unreal, Unity, Godot and GDevelop. License target: MIT.
+Rust game engine and editor for 2D and 3D projects. It combines a
+dropdown-and-checkbox-first, no-node-graph workflow, Lua and STANBEYOND
+Basic scripting (both first-class), BYOK AI integrations, and a built-in
+MCP server. The repository includes an MIT license; Cargo workspace
+metadata declares MIT OR Apache-2.0.
+
+## v0.1.1 feature overview
+
+This release brings together the editor foundation and a broad set of
+engine, content, and gameplay systems. Many additions are reusable
+crate-level models or APIs; each crate README describes what is wired
+end-to-end and what remains an integration seam.
+
+- **Editor and projects:** Desktop GPUI editor shell for object lists,
+  inspection, event sheets, project save/load, and Play; a separate
+  Android wgpu interface shares the editor state and project format.
+  Projects and scenes use JSON with a GDevelop-compatible shape.
+- **Rendering and simulation:** Headless wgpu scene rendering with raster
+  lighting and directional shadows, plus Rapier 2D/3D fixed-step
+  physics, common colliders, collision events, and deformable FEM bodies.
+- **Scripting and AI tools:** Lua and the STANBEYOND Basic dialect share
+  engine access; sandboxed WASM scripts, BYOK model access, offline
+  references, and an MCP server with scene tools and Lua/Basic execution
+  are included. AI playtesting and balancing are optional and gated.
+- **Assets and creation:** GLB/glTF, OBJ, and FBX import; a searchable
+  GLB/Three.js example workflow; a CC0 asset catalogue; guarded mod
+  management; and live asset reimport. Additional crates cover sprites,
+  animation, and other content workflows.
+- **Gameplay and project data:** Dialogue and quests, enemy decision
+  rules, controller outputs, animation-state and timeline models,
+  particles, destructible and soft-body systems, input profiles, HUD and
+  touch-control models, localization, saves, restore points, and
+  persistent world-state data.
+- **Networking and large worlds:** Two-peer UDP rollback networking and
+  live project collaboration, plus chunk streaming, terrain, regions,
+  HLOD/foliage, population, portals, and traversal systems.
+- **Audio, video, and XR:** SFX synthesis, spatial-audio calculations,
+  adaptive-music logic, a video playback model with an optional native
+  FFmpeg decoder, and OpenXR session/stereo support.
+
+Rendering enhancements such as ray tracing and frame generation remain
+scaffolded or detection-only; several editor/gameplay systems are
+headless models awaiting integration; and package builds are not proof
+of real-device runtime validation. See the relevant crate documentation
+for exact scope and current limitations.
 
 ## Build
 
@@ -155,13 +195,19 @@ Release targets: `.EXE` (Windows), `.deb` + AppImage (Linux), `.APK`
 (Android), HTML (WASM game export). **There is no macOS target:**
 no Mac builds, no `.dylib`, no Mac testing.
 
-### Packaging status — 2026-11-28, ship build from the full 57-item tree, verified in this VM (see `packaging/PACKAGING-STATUS.md`)
+### v0.1.1 packages and platform status
 
-- **Linux .deb — BUILT + VERIFIED RUNNABLE.** `packaging/dist/debian/stanbeyond-spark_0.1.0_amd64.deb` (13,288,612 B, sha256 `bc5c1149…6972803`); extracted binary runs `--help` under xvfb, exit 0.
-- **Linux AppImage — BUILT + VERIFIED RUNNABLE.** `packaging/dist/appimage/STANBEYOND-Spark-0.1.0-x86_64.AppImage` (19,884,536 B, sha256 `6424b3de…54023f`); runs `--help` under xvfb (`APPIMAGE_EXTRACT_AND_RUN=1`), exit 0.
-- **Windows .EXE — RELEASE BUILT, NOT RUN.** `packaging/dist/windows/stanbeyond-engine.exe` (46,489,088 B, sha256 `17ea5094…f9f5c11`, PE32+ x86-64). The release block is closed in this VM: real `fxc.exe` (June 2010 DirectX SDK, run under Wine) + a vendored-gpui cross-compile fix (`vendor/gpui/`, `[patch.crates-io]`); the binary embeds 16 real DXBC shader blobs (8 modules × vs/ps). Never run on real Windows — that is still the open check.
-- **Android .APK — BUILT + SIGNED, LAUNCH UNTESTED.** `packaging/dist/android/stanbeyond-spark-debug.apk` (548,434,289 B, sha256 `46dd0984…de4bc15d`); apksigner v1+v2+v3 true; `ANativeActivity_onCreate` + `android_main` exported; renderer surface-present path implemented (proven on a real X11 window under Xvfb) and wired into `android_main`. No device/emulator in this VM — install + launch on a real phone is still untested.
-- **HTML/WASM — BUILDS, BROWSER LOAD UNTESTED.** `packaging/dist/html/` (`stanbeyond_game_bg.wasm`, 3,466,120 B, sha256 `bff9eae3…ce7a8abb`); `WebGame` entry point (`from_project_json`, `init_render`, `render_frame`, `step_ticks`/`step_seconds`, `scene_json`). No browser load run in this VM. `render_frame` currently only clears to the background — no objects drawn until the renderer's surface path is wired into `web.rs`. No Lua/Basic/Wasm-plugin execution or FBX import in the web export (wasmtime/mlua/ufbx are native-only there). The OpenXR dependency is also native-only (vr-xr gates it out on wasm32).
+The [v0.1.1 release page](https://github.com/PropTheRtRevDrSirStanleyG05/stanbeyond-spark/releases/tag/v0.1.1)
+lists the Windows x64 EXE, Debian amd64 package, Linux x86_64 AppImage,
+and Android APK. The Debian package requires glibc 2.39 or newer; the
+AppImage's `--help` path was smoke-tested under a virtual display. The
+Windows executable has not been run on Windows, and the Android APK has
+not been launched on a real device or emulator.
+
+HTML/WASM build scripts are also present, but browser loading has not
+been verified and the current web render path only clears the background
+instead of drawing scene objects. Web export does not run Lua/Basic or
+WASM plugins. There is no macOS target or macOS testing.
 
 ## UI split by platform
 
