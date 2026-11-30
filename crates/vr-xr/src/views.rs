@@ -47,12 +47,22 @@ impl Fov {
     /// Symmetric FOV: `half_angle_rad` on every side (e.g.
     /// 45° gives a 90° field of view).
     pub fn symmetric(half_angle_rad: f32) -> Self {
-        Self { left: -half_angle_rad, right: half_angle_rad, up: half_angle_rad, down: -half_angle_rad }
+        Self {
+            left: -half_angle_rad,
+            right: half_angle_rad,
+            up: half_angle_rad,
+            down: -half_angle_rad,
+        }
     }
 
     /// The tangent extents the projection matrix is built from.
     pub fn tangents(&self) -> (f32, f32, f32, f32) {
-        (self.left.tan(), self.right.tan(), self.up.tan(), self.down.tan())
+        (
+            self.left.tan(),
+            self.right.tan(),
+            self.up.tan(),
+            self.down.tan(),
+        )
     }
 
     /// Horizontal FOV in degrees, for display in the panel.
@@ -132,8 +142,20 @@ pub fn stereo_views(head: &Pose, ipd_m: f32, fov: Fov, render_size: (u32, u32)) 
         orientation: head.orientation,
     };
     StereoViews {
-        left: EyeView { eye: Eye::Left, pose: left_pose, fov, recommended_width: render_size.0, recommended_height: render_size.1 },
-        right: EyeView { eye: Eye::Right, pose: right_pose, fov, recommended_width: render_size.0, recommended_height: render_size.1 },
+        left: EyeView {
+            eye: Eye::Left,
+            pose: left_pose,
+            fov,
+            recommended_width: render_size.0,
+            recommended_height: render_size.1,
+        },
+        right: EyeView {
+            eye: Eye::Right,
+            pose: right_pose,
+            fov,
+            recommended_width: render_size.0,
+            recommended_height: render_size.1,
+        },
     }
 }
 
@@ -216,7 +238,12 @@ mod tests {
     #[test]
     fn asymmetric_fov_shifts_the_optical_axis() {
         // Wider on the right than the left: m[8] > 0.
-        let fov = Fov { left: -0.5, right: 0.9, up: 0.7, down: -0.7 };
+        let fov = Fov {
+            left: -0.5,
+            right: 0.9,
+            up: 0.7,
+            down: -0.7,
+        };
         let m = projection_matrix_vulkan(fov, 0.1, 100.0);
         assert!(m[8] > 0.0);
         assert!(approx(m[0], 2.0 / (0.9f32.tan() - (-0.5f32).tan())));
@@ -242,7 +269,8 @@ mod tests {
         // Head yawed 90° about Y: right axis is -Z (Ry(+90°) maps
         // +X to -Z), so the eyes separate along Z: left at +0.032,
         // right at -0.032.
-        let head = Pose::from_position_euler([0.0, 1.6, 0.0], 0.0, std::f32::consts::FRAC_PI_2, 0.0);
+        let head =
+            Pose::from_position_euler([0.0, 1.6, 0.0], 0.0, std::f32::consts::FRAC_PI_2, 0.0);
         let views = stereo_views(&head, 0.064, Fov::symmetric(0.8), (1024, 1024));
         assert!(approx(views.left.pose.position[0], 0.0));
         assert!(approx(views.left.pose.position[2], 0.032));

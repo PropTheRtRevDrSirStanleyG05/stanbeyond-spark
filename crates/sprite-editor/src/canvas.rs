@@ -1,6 +1,6 @@
 //! Pixel canvas: the grid of pixels, the tools, and the undo stack.
 
-use crate::{MAX_SPRITE_SIZE, Palette};
+use crate::{Palette, MAX_SPRITE_SIZE};
 use serde::{Deserialize, Serialize};
 
 /// One pixel: 8-bit RGBA. `a == 0` is fully transparent.
@@ -69,10 +69,24 @@ pub struct PixelCanvas {
 }
 
 impl PixelCanvas {
+    /// Whether dimensions and backing storage satisfy the canvas invariant.
+    /// Deserialized canvases do not pass through the constructor checks.
+    pub(crate) fn has_valid_storage(&self) -> bool {
+        let expected_pixels = (self.width as usize).checked_mul(self.height as usize);
+        self.width > 0
+            && self.height > 0
+            && self.width <= MAX_SPRITE_SIZE
+            && self.height <= MAX_SPRITE_SIZE
+            && expected_pixels == Some(self.pixels.len())
+    }
+
     /// New canvas filled with `fill`. Dimensions 1..=MAX_SPRITE_SIZE.
     pub fn new(width: u32, height: u32, fill: Rgba) -> Self {
         assert!((1..=MAX_SPRITE_SIZE).contains(&width), "width out of range");
-        assert!((1..=MAX_SPRITE_SIZE).contains(&height), "height out of range");
+        assert!(
+            (1..=MAX_SPRITE_SIZE).contains(&height),
+            "height out of range"
+        );
         Self {
             width,
             height,
@@ -85,12 +99,22 @@ impl PixelCanvas {
     }
 
     pub fn in_bounds(&self, x: i32, y: i32) -> bool {
-        x >= 0 && y >= 0 && (x as u32) < self.width && (y as u32) < self.height
+        x >= 0
+            && y >= 0
+            && self.width > 0
+            && self.height > 0
+            && self.width <= MAX_SPRITE_SIZE
+            && self.height <= MAX_SPRITE_SIZE
+            && (x as u32) < self.width
+            && (y as u32) < self.height
     }
 
     fn index(&self, x: i32, y: i32) -> Option<usize> {
         if self.in_bounds(x, y) {
-            Some((y as u32 * self.width + x as u32) as usize)
+            let index = (y as usize)
+                .checked_mul(self.width as usize)?
+                .checked_add(x as usize)?;
+            (index < self.pixels.len()).then_some(index)
         } else {
             None
         }
@@ -142,8 +166,20 @@ impl PixelCanvas {
     /// erase, N for fill, 0 out of bounds).
     pub fn apply_tool(&mut self, tool: Tool, x: i32, y: i32, colour: Rgba) -> usize {
         match tool {
-            Tool::Pen => usize::from(self.set(x, y, colour)),
-            Tool::Eraser => usize::from(self.set(x, y, Rgba::TRANSPARENT)),
+            Tool::Pen => usize::from(self.get(x, y).is_some_and(|pixel| {
+                if pixel == colour {
+                    false
+                } else {
+                    self.set(x, y, colour)
+                }
+            })),
+            Tool::Eraser => usize::from(self.get(x, y).is_some_and(|pixel| {
+                if pixel == Rgba::TRANSPARENT {
+                    false
+                } else {
+                    self.set(x, y, Rgba::TRANSPARENT)
+                }
+            })),
             Tool::Fill => self.fill(x, y, colour),
         }
     }
@@ -248,7 +284,11 @@ impl SpriteEditor {
     }
 
     pub fn selected_rgba(&self) -> Rgba {
-        self.palette.colours[self.selected_colour % self.palette.colours.len()]
+        self.palette
+            .colours
+            .get(self.selected_colour)
+            .copied()
+            .unwrap_or(Rgba::TRANSPARENT)
     }
 
     /// Select a palette colour by index. Returns false for an empty
@@ -265,6 +305,9 @@ impl SpriteEditor {
     /// Apply the current tool at a pixel with the selected colour.
     /// Records an undo step first (only when the edit changes pixels).
     pub fn apply_at(&mut self, x: i32, y: i32) -> usize {
+        if self.palette.colours.is_empty() {
+            return 0;
+        }
         let before = self.canvas.clone();
         let changed = self
             .canvas
@@ -320,11 +363,43 @@ mod tests {
     }
 
     #[test]
+    fn malformed_canvas_storage_accesses_are_safe_noops() {
+        let mut short_storage = PixelCanvas {
+            width: 2,
+            height: 2,
+            pixels: vec![red()],
+        };
+        assert_eq!(short_storage.get(1, 0), None);
+        assert!(!short_storage.set(1, 0, Rgba::WHITE));
+        assert_eq!(short_storage.fill(1, 0, Rgba::WHITE), 0);
+        assert_eq!(short_storage.pixels, vec![red()]);
+
+        let huge_dimensions = PixelCanvas {
+            width: u32::MAX,
+            height: u32::MAX,
+            pixels: vec![],
+        };
+        assert_eq!(huge_dimensions.get(i32::MAX, i32::MAX), None);
+    }
+
+    #[test]
     fn eraser_restores_transparency() {
         let mut c = PixelCanvas::new(4, 4, red());
         assert_eq!(c.apply_tool(Tool::Eraser, 2, 2, red()), 1);
         assert_eq!(c.get(2, 2), Some(Rgba::TRANSPARENT));
         assert_eq!(c.get(2, 1), Some(red()));
+    }
+
+    #[test]
+    fn no_op_pen_and_eraser_do_not_add_history() {
+        let mut ed = SpriteEditor::new(2, 1);
+        ed.canvas.set(0, 0, red());
+
+        assert_eq!(ed.apply_tool_at(Tool::Pen, 0, 0, red()), 0);
+        assert_eq!(ed.history.undo_depth(), 0);
+        assert_eq!(ed.apply_tool_at(Tool::Eraser, 1, 0, Rgba::BLACK), 0);
+        assert_eq!(ed.history.undo_depth(), 0);
+        assert!(!ed.undo());
     }
 
     #[test]
@@ -366,6 +441,16 @@ mod tests {
         let mut ed = SpriteEditor::new(4, 4);
         assert!(!ed.undo());
         assert!(!ed.redo());
+    }
+
+    #[test]
+    fn empty_palette_selection_and_paint_are_safe() {
+        let mut editor = SpriteEditor::new(2, 2);
+        editor.palette.colours.clear();
+        assert!(!editor.select_colour(0));
+        assert_eq!(editor.selected_rgba(), Rgba::TRANSPARENT);
+        assert_eq!(editor.apply_at(0, 0), 0);
+        assert_eq!(editor.canvas.get(0, 0), Some(Rgba::TRANSPARENT));
     }
 
     #[test]

@@ -28,7 +28,7 @@ OnFoot <--dismount-- Mounted <--land-- Flying
 - `mount(kind)` — only from `OnFoot`; mounting while mounted/flying
   is `TraversalError::AlreadyMounted`.
 - `dismount()` — only from `Mounted`; on foot is `AlreadyOnFoot`,
-  flying must `land` first (`NotFlying`).
+  flying must `land` first (`CannotDismountFlying`). `NotFlying` is reserved for an invalid `land()` request.
 - `take_off()` — only from `Mounted` on a flying kind; ground mounts
   and on-foot are `NotMountedFlying`.
 - `land()` — only from `Flying`, back to `Mounted` on the same kind.

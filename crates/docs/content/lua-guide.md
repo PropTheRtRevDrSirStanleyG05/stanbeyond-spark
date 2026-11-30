@@ -104,6 +104,29 @@ Quality modes: `"auto"` (default — the engine picks the highest
 tier the hardware supports), `"raster"`, `"raytraced"`,
 `"pathtracing"`. `set_quality` returns `false` for an unknown mode.
 
+## Screen-space drawing — rectangles, circles, lines, and cubic Bézier curves
+
+Successful script runs can return bounded, temporary 2D drawing
+commands. Coordinates are screen pixels from the top-left; the Android
+viewport renderer displays them below opaque UI chrome and preserves
+the order of mixed rectangles, circles, lines, and curves. The desktop
+GPUI 2D/3D tabs also show a clipped 320×160 shapes-only preview, not a
+scene render.
+This is not an in-game frame callback.
+
+```lua
+draw_rect(12, 18, 80, 32, 0.1, 0.3, 0.8, 1.0)
+draw_circle(150, 48, 22, 0.95, 0.35, 0.2, 1.0)
+draw_line(12, 60, 92, 60, 2.0, 1.0, 0.8, 0.1, 1.0)
+draw_cubic_bezier(12, 80, 32, 60, 52, 100, 72, 80, 2.0, 0.9, 0.3, 0.2, 1.0)
+```
+
+`draw_cubic_bezier` takes start point, two control points, end point,
+stroke width, then linear RGBA. These commands have equivalent `DRAW
+RECT`, `DRAW CIRCLE`, `DRAW LINE`, and `DRAW BEZIER` forms in
+STANBEYOND Basic. The complete limits and Rust host API are in the
+`LUA-API.md` draw-output section.
+
 ## Events — add_event_row
 
 Visual scripting is dropdowns + checkboxes only: linear When / If /

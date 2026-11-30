@@ -194,11 +194,15 @@ pub fn search<'a>(
             }
             let mut matched = Vec::new();
             for t in &tokens {
-                if title.contains(t.as_str()) {
+                let title_match = title.contains(t.as_str());
+                let domain_match = dom.contains(t.as_str());
+                if title_match {
                     score += 20;
-                    matched.push(t.clone());
-                } else if dom.contains(t.as_str()) {
+                }
+                if domain_match {
                     score += 10;
+                }
+                if title_match || domain_match {
                     matched.push(t.clone());
                 }
             }
@@ -321,13 +325,22 @@ pub struct ChatMessage {
 
 impl ChatMessage {
     pub fn system(content: impl Into<String>) -> Self {
-        Self { role: "system".into(), content: content.into() }
+        Self {
+            role: "system".into(),
+            content: content.into(),
+        }
     }
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: "user".into(), content: content.into() }
+        Self {
+            role: "user".into(),
+            content: content.into(),
+        }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self { role: "assistant".into(), content: content.into() }
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+        }
     }
 }
 
@@ -381,6 +394,16 @@ pub enum GlbError {
     BadJsonChunkType(u32),
     #[error("JSON chunk overruns the file (chunk length {0}, file length {1})")]
     JsonChunkOverrun(u32, usize),
+    #[error("file too short for a GLB chunk header at byte {0}")]
+    TruncatedChunkHeader(usize),
+    #[error("GLB chunk length {0} is not 4-byte aligned")]
+    UnalignedChunk(u32),
+    #[error("GLB chunk overruns the file (chunk length {0}, file length {1})")]
+    ChunkOverrun(u32, usize),
+    #[error("GLB contains an unexpected additional JSON chunk")]
+    UnexpectedJsonChunk,
+    #[error("GLB contains more than one BIN chunk")]
+    DuplicateBinChunk,
     #[error("JSON chunk is not valid JSON: {0}")]
     BadJson(String),
     #[error("JSON chunk has no glTF asset version")]
@@ -414,15 +437,64 @@ pub fn validate_glb_bytes(bytes: &[u8]) -> Result<GlbInfo, GlbError> {
     if chunk_type != 0x4E4F_534A {
         return Err(GlbError::BadJsonChunkType(chunk_type));
     }
-    let json_end = 20usize + json_len as usize;
+    if json_len % 4 != 0 {
+        return Err(GlbError::UnalignedChunk(json_len));
+    }
+    let json_end = 20usize
+        .checked_add(json_len as usize)
+        .ok_or(GlbError::JsonChunkOverrun(json_len, bytes.len()))?;
     if json_end > bytes.len() {
         return Err(GlbError::JsonChunkOverrun(json_len, bytes.len()));
     }
-    let json_text = std::str::from_utf8(&bytes[20..json_end])
-        .map_err(|e| GlbError::BadJson(e.to_string()))?;
+    let mut offset = json_end;
+    let mut seen_bin_chunk = false;
+    while offset < bytes.len() {
+        if bytes.len() - offset < 8 {
+            return Err(GlbError::TruncatedChunkHeader(offset));
+        }
+        let chunk_len = u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]);
+        let following_chunk_type = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]);
+        if following_chunk_type == 0x4E4F_534A {
+            return Err(GlbError::UnexpectedJsonChunk);
+        }
+        if following_chunk_type == 0x004E_4942 {
+            if seen_bin_chunk {
+                return Err(GlbError::DuplicateBinChunk);
+            }
+            seen_bin_chunk = true;
+        }
+        if chunk_len % 4 != 0 {
+            return Err(GlbError::UnalignedChunk(chunk_len));
+        }
+        let data_start = offset + 8;
+        let chunk_end = data_start
+            .checked_add(chunk_len as usize)
+            .ok_or(GlbError::ChunkOverrun(chunk_len, bytes.len()))?;
+        if chunk_end > bytes.len() {
+            return Err(GlbError::ChunkOverrun(chunk_len, bytes.len()));
+        }
+        offset = chunk_end;
+    }
+    let json_text =
+        std::str::from_utf8(&bytes[20..json_end]).map_err(|e| GlbError::BadJson(e.to_string()))?;
     let json: serde_json::Value =
         serde_json::from_str(json_text).map_err(|e| GlbError::BadJson(e.to_string()))?;
-    if json.get("asset").and_then(|a| a.get("version")).is_none() {
+    if json
+        .get("asset")
+        .and_then(|a| a.get("version"))
+        .and_then(serde_json::Value::as_str)
+        != Some("2.0")
+    {
         return Err(GlbError::NoAssetVersion);
     }
     Ok(GlbInfo {
@@ -468,13 +540,40 @@ pub fn make_minimal_glb(json: &serde_json::Value) -> Vec<u8> {
 /// `node <crate>/scripts/export_glb.mjs <code.mjs> <out.glb>`
 /// with `three` resolvable from the working directory
 /// (`npm install three` in the directory that runs the export).
+struct HeadlessExportTempDir {
+    path: std::path::PathBuf,
+}
+
+impl HeadlessExportTempDir {
+    fn new() -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+        loop {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("stanbeyond-glb-export-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for HeadlessExportTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 pub fn run_headless_export(
     three_js_code: &str,
     out_path: &std::path::Path,
 ) -> anyhow::Result<std::path::PathBuf> {
-    let dir = std::env::temp_dir().join(format!("stanbeyond-glb-export-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let code_path = dir.join("model_code.mjs");
+    let temp_dir = HeadlessExportTempDir::new()?;
+    let code_path = temp_dir.path.join("model_code.mjs");
     std::fs::write(&code_path, three_js_code)?;
     let runner = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("scripts")
@@ -558,11 +657,12 @@ fn default_basic_reference_path() -> std::path::PathBuf {
 /// Load the STANBEYOND Basic reference from one explicit path.
 /// File present -> full text, source `ScriptingCrateFile`.
 /// File absent -> [`BASIC_REFERENCE_FALLBACK`], source `Fallback`.
-pub fn load_basic_reference_from(
-    path: &std::path::Path,
-) -> (BasicReferenceSource, String) {
+pub fn load_basic_reference_from(path: &std::path::Path) -> (BasicReferenceSource, String) {
     match std::fs::read_to_string(path) {
-        Ok(text) => (BasicReferenceSource::ScriptingCrateFile(path.to_path_buf()), text),
+        Ok(text) => (
+            BasicReferenceSource::ScriptingCrateFile(path.to_path_buf()),
+            text,
+        ),
         Err(_) => (
             BasicReferenceSource::Fallback,
             BASIC_REFERENCE_FALLBACK.to_string(),
@@ -704,12 +804,43 @@ mod tests {
     }
 
     #[test]
+    fn search_scores_title_and_domain_token_matches_independently() {
+        let idx = AssetIndex {
+            dataset: "test".into(),
+            config: "meshes".into(),
+            fetched_at: String::new(),
+            count: 1,
+            expected_count: 1,
+            assets: vec![GlbAsset {
+                id: "boss-dragon".into(),
+                title: "bosses dragon".into(),
+                domain: "bosses".into(),
+                split: "train".into(),
+                row_idx: 0,
+                size_bytes: None,
+                glb_url: None,
+                glb_resolve_url: None,
+                hf_dataset_url: String::new(),
+            }],
+        };
+
+        let hits = search(&idx, "bosses", None, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].score, 105);
+        assert_eq!(hits[0].matched_tokens, vec!["bosses"]);
+    }
+
+    #[test]
     fn index_row_count_is_3918() {
         let idx = index();
         assert_eq!(idx.dataset, "ccore/ThreeJS-3D-GLB-Assets");
         assert_eq!(idx.config, "meshes");
         assert_eq!(idx.count, idx.assets.len(), "count field must match rows");
-        assert_eq!(idx.assets.len(), 3918, "meshes train (3501) + validation (417)");
+        assert_eq!(
+            idx.assets.len(),
+            3918,
+            "meshes train (3501) + validation (417)"
+        );
         assert_eq!(idx.expected_count, 3918);
     }
 
@@ -726,7 +857,8 @@ mod tests {
         let hits = search(&idx, "goblin", None, 10);
         assert!(!hits.is_empty(), "search 'goblin' must return hits");
         assert!(
-            hits.iter().any(|h| h.asset.title.to_lowercase().contains("goblin")),
+            hits.iter()
+                .any(|h| h.asset.title.to_lowercase().contains("goblin")),
             "at least one hit must be a Goblin asset, got {:?}",
             hits.iter().map(|h| &h.asset.title).collect::<Vec<_>>()
         );
@@ -802,8 +934,26 @@ mod tests {
     }
 
     #[test]
+    fn headless_export_temp_directories_are_unique() {
+        let first = HeadlessExportTempDir::new().unwrap();
+        let second = HeadlessExportTempDir::new().unwrap();
+        assert_ne!(first.path, second.path);
+
+        let first_code = first.path.join("model_code.mjs");
+        let second_code = second.path.join("model_code.mjs");
+        std::fs::write(&first_code, "first export").unwrap();
+        std::fs::write(&second_code, "second export").unwrap();
+        assert_eq!(std::fs::read_to_string(first_code).unwrap(), "first export");
+        assert_eq!(
+            std::fs::read_to_string(second_code).unwrap(),
+            "second export"
+        );
+    }
+
+    #[test]
     fn validate_glb_accepts_minimal_real_header() {
-        let json = serde_json::json!({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": []}]});
+        let json =
+            serde_json::json!({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": []}]});
         let bytes = make_minimal_glb(&json);
         let info = validate_glb_bytes(&bytes).expect("minimal GLB must validate");
         assert_eq!(info.version, 2);
@@ -824,7 +974,10 @@ mod tests {
         // Right magic, wrong version.
         let mut bad = make_minimal_glb(&serde_json::json!({"asset": {"version": "2.0"}}));
         bad[4] = 1;
-        assert!(matches!(validate_glb_bytes(&bad), Err(GlbError::BadVersion(1))));
+        assert!(matches!(
+            validate_glb_bytes(&bad),
+            Err(GlbError::BadVersion(1))
+        ));
         // Declared length lies.
         let mut bad2 = make_minimal_glb(&serde_json::json!({"asset": {"version": "2.0"}}));
         bad2[8] = 0xFF;
@@ -835,9 +988,67 @@ mod tests {
         // JSON chunk is not JSON.
         let mut bad3 = make_minimal_glb(&serde_json::json!({"asset": {"version": "2.0"}}));
         bad3[20] = b'!';
-        assert!(matches!(validate_glb_bytes(&bad3), Err(GlbError::BadJson(_))));
+        assert!(matches!(
+            validate_glb_bytes(&bad3),
+            Err(GlbError::BadJson(_))
+        ));
     }
 
+    #[test]
+    fn validate_glb_rejects_unframed_trailing_bytes() {
+        let mut bytes = make_minimal_glb(&serde_json::json!({"asset": {"version": "2.0"}}));
+        bytes.extend_from_slice(b"junk");
+        let total = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&total.to_le_bytes());
+        assert!(matches!(
+            validate_glb_bytes(&bytes),
+            Err(GlbError::TruncatedChunkHeader(_))
+        ));
+    }
+
+    #[test]
+    fn validate_glb_accepts_a_framed_binary_chunk() {
+        let mut bytes = make_minimal_glb(&serde_json::json!({"asset": {"version": "2.0"}}));
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+        let total = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&total.to_le_bytes());
+
+        validate_glb_bytes(&bytes).expect("a correctly framed BIN chunk is valid");
+    }
+
+    #[test]
+    fn validate_glb_rejects_duplicate_binary_chunks() {
+        let mut bytes = make_minimal_glb(&serde_json::json!({"asset": {"version": "2.0"}}));
+        for payload in [[1, 2, 3, 4], [5, 6, 7, 8]] {
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+            bytes.extend_from_slice(&payload);
+        }
+        let total = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&total.to_le_bytes());
+
+        assert!(matches!(
+            validate_glb_bytes(&bytes),
+            Err(GlbError::DuplicateBinChunk)
+        ));
+    }
+    #[test]
+    fn validate_glb_requires_exact_string_asset_version() {
+        for asset in [
+            serde_json::json!({}),
+            serde_json::json!({"version": 1}),
+            serde_json::json!({"version": "1.0"}),
+            serde_json::json!({"version": null}),
+        ] {
+            let bytes = make_minimal_glb(&serde_json::json!({"asset": asset}));
+            assert!(matches!(
+                validate_glb_bytes(&bytes),
+                Err(GlbError::NoAssetVersion)
+            ));
+        }
+    }
     // --- Tab-context tests (scope addition 2026-11-27) ---
 
     fn context() -> String {
@@ -872,13 +1083,28 @@ mod tests {
             assert!(ctx.contains(step), "tab context missing {step}");
         }
         // Step content, in the user's words.
-        assert!(ctx.contains("3,918") || ctx.contains("3918"), "step 1 must give the library size");
-        assert!(ctx.contains("RAG code-gen"), "step 2 must name RAG code-gen");
-        assert!(ctx.contains("createScene(THREE)"), "step 2 must state the code contract");
-        assert!(ctx.contains("headless"), "step 3 must name the headless run");
+        assert!(
+            ctx.contains("3,918") || ctx.contains("3918"),
+            "step 1 must give the library size"
+        );
+        assert!(
+            ctx.contains("RAG code-gen"),
+            "step 2 must name RAG code-gen"
+        );
+        assert!(
+            ctx.contains("createScene(THREE)"),
+            "step 2 must state the code contract"
+        );
+        assert!(
+            ctx.contains("headless"),
+            "step 3 must name the headless run"
+        );
         assert!(ctx.contains("validate"), "step 4 must name validation");
         assert!(ctx.contains("Import"), "step 5 must name import");
-        assert!(ctx.contains("GLB is canonical"), "context must state GLB is canonical");
+        assert!(
+            ctx.contains("GLB is canonical"),
+            "context must state GLB is canonical"
+        );
     }
 
     #[test]
@@ -902,9 +1128,18 @@ mod tests {
             assert!(ctx.contains(tool), "tab context missing MCP tool {tool}");
         }
         // When-to-use guidance must be present for each tool.
-        assert!(ctx.contains("when you have a .glb FILE PATH"), "import_glb usage missing");
-        assert!(ctx.contains("creating a NEW scene object"), "create_object usage missing");
-        assert!(ctx.contains("EXISTING object"), "set_property usage missing");
+        assert!(
+            ctx.contains("when you have a .glb FILE PATH"),
+            "import_glb usage missing"
+        );
+        assert!(
+            ctx.contains("creating a NEW scene object"),
+            "create_object usage missing"
+        );
+        assert!(
+            ctx.contains("EXISTING object"),
+            "set_property usage missing"
+        );
     }
 
     #[test]
@@ -914,7 +1149,10 @@ mod tests {
         let (source, text) = load_basic_reference_from(missing);
         assert_eq!(source, BasicReferenceSource::Fallback);
         assert!(text.contains("FALLBACK"), "fallback text must say FALLBACK");
-        assert!(text.contains("CREATE MODEL"), "fallback must summarise the real dialect");
+        assert!(
+            text.contains("CREATE MODEL"),
+            "fallback must summarise the real dialect"
+        );
         // Real file -> full text, source recorded.
         let dir = std::env::temp_dir().join(format!("glb-tab-basic-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -937,8 +1175,8 @@ mod tests {
         // the real STANBEYOND-BASIC.md exists, so this asserts the file
         // path is live. If the scripting crate ever moves the file, this
         // test fails loudly instead of silently flooding a paraphrase.
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(BASIC_REFERENCE_REL_PATH);
+        let path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(BASIC_REFERENCE_REL_PATH);
         let (source, text) = load_basic_reference();
         if path.exists() {
             assert_eq!(source, BasicReferenceSource::ScriptingCrateFile(path));

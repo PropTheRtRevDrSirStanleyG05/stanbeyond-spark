@@ -28,8 +28,8 @@
 //!   is applied on any error).
 
 use engine_core::mods::{
-    engine_version_compatible, JsonMod, ModEntry, ModKind, ModManifest, ModRegistry,
-    ModSource, ENGINE_VERSION,
+    engine_version_compatible, JsonMod, ModEntry, ModKind, ModManifest, ModRegistry, ModSource,
+    ENGINE_VERSION,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -45,7 +45,7 @@ const NATIVE_EXTS: [&str; 2] = ["dll", "so"];
 
 /// Decode standard base64 (used by `install_mod_pack`).
 pub fn decode_base64(s: &str) -> Result<Vec<u8>, String> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     STANDARD
         .decode(s.trim())
         .map_err(|e| format!("Invalid base64 pack bytes: {e}"))
@@ -61,10 +61,9 @@ pub fn default_mod_dirs() -> Vec<PathBuf> {
 }
 
 fn read_manifest(path: &Path) -> Result<ModManifest, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read manifest: {e}"))?;
-    let manifest: ModManifest = serde_json::from_str(&text)
-        .map_err(|e| format!("invalid manifest JSON: {e}"))?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read manifest: {e}"))?;
+    let manifest: ModManifest =
+        serde_json::from_str(&text).map_err(|e| format!("invalid manifest JSON: {e}"))?;
     manifest.validate()?;
     Ok(manifest)
 }
@@ -140,7 +139,10 @@ pub fn scan_mod_dirs(dirs: &[PathBuf]) -> (Vec<ModEntry>, Vec<String>) {
                     }
                     Err(e) => errors.push(format!("{}: cannot read: {e}", path.display())),
                 }
-            } else if fname.ends_with(".lua") || fname.ends_with(".basic") || fname.ends_with(".bas") {
+            } else if fname.ends_with(".lua")
+                || fname.ends_with(".basic")
+                || fname.ends_with(".bas")
+            {
                 // Sandboxed scripts: Lua (.lua), STANBEYOND Basic (.basic,
                 // plus the classic .bas spelling). Hot-reloadable, no opt-in.
                 let source = if fname.ends_with(".lua") {
@@ -168,7 +170,9 @@ pub fn scan_mod_dirs(dirs: &[PathBuf]) -> (Vec<ModEntry>, Vec<String>) {
                     folder: folder.clone(),
                     path: path.to_string_lossy().to_string(),
                 });
-            } else if NATIVE_EXTS.iter().any(|ext| fname.ends_with(&format!(".{ext}")))
+            } else if NATIVE_EXTS
+                .iter()
+                .any(|ext| fname.ends_with(&format!(".{ext}")))
                 || fname.ends_with(".wasm")
             {
                 // Native library (.dll/.so) or sandboxed WASM plugin:
@@ -238,7 +242,11 @@ pub fn mod_entry_json(entry: &ModEntry) -> Value {
 fn normalize_mod_object_kinds(raw: &mut Value) {
     if let Some(objects) = raw.get_mut("objects").and_then(|o| o.as_array_mut()) {
         for obj in objects {
-            if let Some(kind) = obj.get("kind").and_then(|k| k.as_str()).map(|s| s.to_string()) {
+            if let Some(kind) = obj
+                .get("kind")
+                .and_then(|k| k.as_str())
+                .map(|s| s.to_string())
+            {
                 let norm = match kind.as_str() {
                     "sprite_2d" | "sprite" => "sprite2d",
                     "model_3d" | "model" => "model3d",
@@ -289,7 +297,9 @@ pub fn apply_json_mod(state: &SharedState, path: &str) -> Result<Value, String> 
         JsonMod::from_json(&normalized)?
     };
 
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
 
     // Collision checks (inside the lock, before applying anything).
     let mut seen: Vec<&str> = Vec::new();
@@ -365,10 +375,7 @@ pub fn apply_json_mod(state: &SharedState, path: &str) -> Result<Value, String> 
 /// keeps entries that were registered from outside the scanned
 /// folders (e.g. a JSON mod loaded by path) — a rescan must not drop
 /// those. A scanned-folder mod that vanished from disk is dropped.
-pub fn rescan_preserving_enabled(
-    registry: &mut ModRegistry,
-    dirs: &[PathBuf],
-) -> Vec<String> {
+pub fn rescan_preserving_enabled(registry: &mut ModRegistry, dirs: &[PathBuf]) -> Vec<String> {
     let saved: Vec<ModEntry> = registry.entries.clone();
     let (entries, errors) = scan_mod_dirs(dirs);
     *registry = ModRegistry::new();

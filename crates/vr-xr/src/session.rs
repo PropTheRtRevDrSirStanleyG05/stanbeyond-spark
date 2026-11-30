@@ -8,7 +8,9 @@
 //! `available: false`, and `start` refuses from it.
 
 use crate::pose::Pose;
-use crate::runtime::{ControllerState, Hand, RuntimeInfo, StereoFrame, TrackingState, XrRuntimeBackend};
+use crate::runtime::{
+    ControllerState, Hand, RuntimeInfo, StereoFrame, TrackingState, XrRuntimeBackend,
+};
 use crate::scene;
 use crate::{ReferenceSpace, VrError, DEFAULT_FAR_M, DEFAULT_IPD_M, DEFAULT_NEAR_M};
 use engine_core::Scene;
@@ -77,16 +79,29 @@ impl VrConfig {
     /// range (IPD / render scale / clip planes) or rejected
     /// (near >= far, non-finite numbers).
     pub fn validate(&mut self) -> Result<(), VrError> {
-        if !self.ipd_m.is_finite() || !self.near_m.is_finite() || !self.far_m.is_finite() || !self.render_scale.is_finite() {
-            return Err(VrError::InvalidSetting("vr", "non-finite number in VR config".to_string()));
+        if !self.ipd_m.is_finite()
+            || !self.near_m.is_finite()
+            || !self.far_m.is_finite()
+            || !self.render_scale.is_finite()
+        {
+            return Err(VrError::InvalidSetting(
+                "vr",
+                "non-finite number in VR config".to_string(),
+            ));
         }
         self.ipd_m = self.ipd_m.clamp(0.050, 0.080);
         self.render_scale = self.render_scale.clamp(0.5, 2.0);
         if self.near_m <= 0.0 {
-            return Err(VrError::InvalidSetting("near_m", "near clip plane must be > 0".to_string()));
+            return Err(VrError::InvalidSetting(
+                "near_m",
+                "near clip plane must be > 0".to_string(),
+            ));
         }
         if self.far_m <= self.near_m {
-            return Err(VrError::InvalidSetting("far_m", "far clip plane must be > near clip plane".to_string()));
+            return Err(VrError::InvalidSetting(
+                "far_m",
+                "far clip plane must be > near clip plane".to_string(),
+            ));
         }
         Ok(())
     }
@@ -128,8 +143,12 @@ impl VrSession {
     /// is off (probe then reports unavailable, honestly).
     pub fn new(config: VrConfig) -> Result<Self, VrError> {
         let backend = match config.backend {
-            BackendChoice::Mock => Box::new(crate::runtime::MockRuntime::new()) as Box<dyn XrRuntimeBackend>,
-            BackendChoice::Null => Box::new(crate::runtime::NullRuntime) as Box<dyn XrRuntimeBackend>,
+            BackendChoice::Mock => {
+                Box::new(crate::runtime::MockRuntime::new()) as Box<dyn XrRuntimeBackend>
+            }
+            BackendChoice::Null => {
+                Box::new(crate::runtime::NullRuntime) as Box<dyn XrRuntimeBackend>
+            }
             BackendChoice::Auto | BackendChoice::Headset => crate::openxr_backend::make_backend()?,
         };
         Self::with_backend(config, backend)
@@ -141,7 +160,10 @@ impl VrSession {
     /// Vulkan handles (and a [`crate::openxr_backend::StereoSubmitter`])
     /// on it, and hands it here — `new` cannot do that, because
     /// the handles only exist once the renderer owns a device.
-    pub fn with_backend(config: VrConfig, backend: Box<dyn XrRuntimeBackend>) -> Result<Self, VrError> {
+    pub fn with_backend(
+        config: VrConfig,
+        backend: Box<dyn XrRuntimeBackend>,
+    ) -> Result<Self, VrError> {
         let mut config = config;
         config.validate()?;
         Ok(Self {
@@ -203,7 +225,8 @@ impl VrSession {
         let info = self.probe().clone();
         if !info.available {
             return Err(VrError::RuntimeUnavailable(
-                info.reason.unwrap_or_else(|| "no OpenXR runtime found".to_string()),
+                info.reason
+                    .unwrap_or_else(|| "no OpenXR runtime found".to_string()),
             ));
         }
         self.backend.begin_session(&self.config)?;
@@ -227,11 +250,21 @@ impl VrSession {
     /// on a lost-tracking frame the returned frame is replaced
     /// by the last good frame's poses (with the new frame index)
     /// so the camera never jumps — and the loss is counted.
+    /// If a poll error accompanies backend shutdown, the session is stopped too.
     pub fn poll_frame(&mut self) -> Result<Option<StereoFrame>, VrError> {
         if self.state != SessionState::Running {
             return Err(VrError::NotRunning);
         }
-        let Some(frame) = self.backend.poll_frame()? else {
+        let frame = match self.backend.poll_frame() {
+            Ok(frame) => frame,
+            Err(error) => {
+                if !self.backend.is_session_running() {
+                    self.stop();
+                }
+                return Err(error);
+            }
+        };
+        let Some(frame) = frame else {
             return Ok(None);
         };
         self.frames_produced += 1;
@@ -291,7 +324,11 @@ mod tests {
     use super::*;
 
     fn enabled_mock_config() -> VrConfig {
-        VrConfig { enabled: true, backend: BackendChoice::Mock, ..VrConfig::default() }
+        VrConfig {
+            enabled: true,
+            backend: BackendChoice::Mock,
+            ..VrConfig::default()
+        }
     }
 
     #[test]
@@ -305,15 +342,35 @@ mod tests {
 
     #[test]
     fn config_validation_clamps_and_rejects() {
-        let mut cfg = VrConfig { ipd_m: 0.5, render_scale: 9.0, ..VrConfig::default() };
+        let mut cfg = VrConfig {
+            ipd_m: 0.5,
+            render_scale: 9.0,
+            ..VrConfig::default()
+        };
         cfg.validate().unwrap();
         assert!((cfg.ipd_m - 0.080).abs() < 1e-6);
         assert!((cfg.render_scale - 2.0).abs() < 1e-6);
-        let mut bad = VrConfig { near_m: 10.0, far_m: 1.0, ..VrConfig::default() };
-        assert!(matches!(bad.validate(), Err(VrError::InvalidSetting("far_m", _))));
-        let mut bad2 = VrConfig { near_m: 0.0, ..VrConfig::default() };
-        assert!(matches!(bad2.validate(), Err(VrError::InvalidSetting("near_m", _))));
-        let mut bad3 = VrConfig { ipd_m: f32::NAN, ..VrConfig::default() };
+        let mut bad = VrConfig {
+            near_m: 10.0,
+            far_m: 1.0,
+            ..VrConfig::default()
+        };
+        assert!(matches!(
+            bad.validate(),
+            Err(VrError::InvalidSetting("far_m", _))
+        ));
+        let mut bad2 = VrConfig {
+            near_m: 0.0,
+            ..VrConfig::default()
+        };
+        assert!(matches!(
+            bad2.validate(),
+            Err(VrError::InvalidSetting("near_m", _))
+        ));
+        let mut bad3 = VrConfig {
+            ipd_m: f32::NAN,
+            ..VrConfig::default()
+        };
         assert!(bad3.validate().is_err());
     }
 
@@ -340,17 +397,82 @@ mod tests {
     }
 
     #[test]
+    fn runtime_exit_during_poll_reconciles_state_and_allows_restart() {
+        struct ExitingBackend {
+            running: bool,
+        }
+        impl XrRuntimeBackend for ExitingBackend {
+            fn name(&self) -> &'static str {
+                "exiting-test"
+            }
+            fn probe(&self) -> RuntimeInfo {
+                RuntimeInfo {
+                    available: true,
+                    name: "exiting-test".into(),
+                    version: "0".into(),
+                    reason: None,
+                    recommended_view_size: (64, 64),
+                    horizontal_fov_deg: 90.0,
+                }
+            }
+            fn begin_session(&mut self, _config: &VrConfig) -> Result<(), VrError> {
+                self.running = true;
+                Ok(())
+            }
+            fn end_session(&mut self) {
+                self.running = false;
+            }
+            fn is_session_running(&self) -> bool {
+                self.running
+            }
+            fn poll_frame(&mut self) -> Result<Option<StereoFrame>, VrError> {
+                self.running = false;
+                Err(VrError::OpenXr("runtime session ended (EXITING)".into()))
+            }
+        }
+
+        let mut session = VrSession::with_backend(
+            enabled_mock_config(),
+            Box::new(ExitingBackend { running: false }),
+        )
+        .unwrap();
+        session.start().unwrap();
+        assert!(matches!(session.poll_frame(), Err(VrError::OpenXr(_))));
+        assert_eq!(session.state(), SessionState::Idle);
+        session
+            .start()
+            .expect("session should restart after runtime exit");
+        assert!(session.is_running());
+    }
+
+    #[test]
     fn session_refuses_to_start_when_vr_is_off() {
-        let mut session = VrSession::new(VrConfig { enabled: false, backend: BackendChoice::Mock, ..VrConfig::default() }).unwrap();
-        assert!(matches!(session.start(), Err(VrError::InvalidSetting("enabled", _))));
+        let mut session = VrSession::new(VrConfig {
+            enabled: false,
+            backend: BackendChoice::Mock,
+            ..VrConfig::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            session.start(),
+            Err(VrError::InvalidSetting("enabled", _))
+        ));
         assert_eq!(session.state(), SessionState::Idle);
     }
 
     #[test]
     fn session_refuses_to_start_with_no_runtime() {
-        let mut session = VrSession::new(VrConfig { enabled: true, backend: BackendChoice::Null, ..VrConfig::default() }).unwrap();
+        let mut session = VrSession::new(VrConfig {
+            enabled: true,
+            backend: BackendChoice::Null,
+            ..VrConfig::default()
+        })
+        .unwrap();
         assert!(!session.probe().available);
-        assert!(matches!(session.start(), Err(VrError::RuntimeUnavailable(_))));
+        assert!(matches!(
+            session.start(),
+            Err(VrError::RuntimeUnavailable(_))
+        ));
         assert_eq!(session.state(), SessionState::Idle);
     }
 
@@ -387,18 +509,46 @@ mod tests {
             }
             fn poll_frame(&mut self) -> Result<Option<StereoFrame>, VrError> {
                 let good = Pose::from_position_euler([1.0, 1.6, 2.0], 0.0, 0.5, 0.0);
-                let bad = Pose { position: [0.0; 3], orientation: [0.0, 0.0, 0.0, 1.0] };
-                let (head, tracking) = if self.n == 0 { (good, TrackingState::Valid) } else { (bad, TrackingState::Lost) };
+                let bad = Pose {
+                    position: [0.0; 3],
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                };
+                let (head, tracking) = if self.n == 0 {
+                    (good, TrackingState::Valid)
+                } else {
+                    (bad, TrackingState::Lost)
+                };
                 let frame = StereoFrame {
                     frame_index: self.n,
                     predicted_display_time_ns: self.n as i64 * 20_000_000,
                     should_render: true,
                     head,
                     head_tracking: tracking,
-                    views: crate::views::stereo_views(&head, DEFAULT_IPD_M, crate::views::Fov::symmetric(0.8), (64, 64)),
+                    views: crate::views::stereo_views(
+                        &head,
+                        DEFAULT_IPD_M,
+                        crate::views::Fov::symmetric(0.8),
+                        (64, 64),
+                    ),
                     controllers: [
-                        ControllerState { hand: Hand::Left, pose: Pose::identity(), tracking, trigger: 0.0, grip: 0.0, thumbstick: [0.0, 0.0], buttons: 0 },
-                        ControllerState { hand: Hand::Right, pose: Pose::identity(), tracking, trigger: 0.0, grip: 0.0, thumbstick: [0.0, 0.0], buttons: 0 },
+                        ControllerState {
+                            hand: Hand::Left,
+                            pose: Pose::identity(),
+                            tracking,
+                            trigger: 0.0,
+                            grip: 0.0,
+                            thumbstick: [0.0, 0.0],
+                            buttons: 0,
+                        },
+                        ControllerState {
+                            hand: Hand::Right,
+                            pose: Pose::identity(),
+                            tracking,
+                            trigger: 0.0,
+                            grip: 0.0,
+                            thumbstick: [0.0, 0.0],
+                            buttons: 0,
+                        },
                     ],
                 };
                 self.n += 1;
@@ -407,7 +557,10 @@ mod tests {
         }
         let mut session = VrSession {
             config: enabled_mock_config(),
-            backend: Box::new(Flaky { n: 0, running: false }),
+            backend: Box::new(Flaky {
+                n: 0,
+                running: false,
+            }),
             state: SessionState::Idle,
             runtime_info: None,
             last_good_frame: None,
@@ -430,21 +583,30 @@ mod tests {
         let mut session = VrSession::new(enabled_mock_config()).unwrap();
         session.start().unwrap();
         session.poll_frame().unwrap().unwrap();
-        let mut scene = Scene { name: "test".into(), objects: vec![GameObject {
-            id: "cam".into(),
-            name: "Main Camera".into(),
-            kind: ObjectKind::Camera,
-            asset: None,
-            position: engine_core::Vec3::zero(),
-            rotation: engine_core::Vec3::zero(),
-            scale: engine_core::Vec3::new(1.0, 1.0, 1.0),
-            visible: true,
-            physics: Default::default(),
-            behaviours: Default::default(),
-            light: None,
-            material: Default::default(),
-            auto_collider: Default::default(),
-        }], events: vec![], background: [0.0; 3], lighting_quality: Default::default(), frame_gen: Default::default() };
+        let mut scene = Scene {
+            name: "test".into(),
+            objects: vec![GameObject {
+                id: "cam".into(),
+                name: "Main Camera".into(),
+                kind: ObjectKind::Camera,
+                asset: None,
+                position: engine_core::Vec3::zero(),
+                rotation: engine_core::Vec3::zero(),
+                scale: engine_core::Vec3::new(1.0, 1.0, 1.0),
+                visible: true,
+                physics: Default::default(),
+                behaviours: Default::default(),
+                light: None,
+                camera_settings: Some(Default::default()),
+                material: Default::default(),
+                auto_collider: Default::default(),
+            }],
+            events: vec![],
+            active_camera_id: Some("cam".into()),
+            background: [0.0; 3],
+            lighting_quality: Default::default(),
+            frame_gen: Default::default(),
+        };
         session.apply_to_scene(&mut scene);
         let cam = scene.objects.iter().find(|o| o.id == "cam").unwrap();
         // Mock head starts at (0, 1.6, 0.15): the camera moved there.

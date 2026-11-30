@@ -57,26 +57,35 @@ pub struct Envelope {
 
 impl Default for Envelope {
     fn default() -> Self {
-        Self { attack_secs: 0.005, decay_secs: 0.05, sustain_level: 0.7, release_secs: 0.05 }
+        Self {
+            attack_secs: 0.005,
+            decay_secs: 0.05,
+            sustain_level: 0.7,
+            release_secs: 0.05,
+        }
     }
 }
 
 impl Envelope {
     /// Envelope level in [0, 1] at time `t` within a note of total
-    /// `duration`. Release occupies the final `release_secs`.
+    /// `duration`. Release occupies the final `release_secs` and begins
+    /// from the ADS level at the start of that interval.
     pub fn level(&self, t: f32, duration: f32) -> f32 {
         if t < 0.0 || t >= duration {
             return 0.0;
         }
         let release_start = (duration - self.release_secs).max(0.0);
         if t >= release_start {
-            // Linear release from the sustain level to 0.
             if self.release_secs <= 0.0 {
                 return 0.0;
             }
             let u = (t - release_start) / self.release_secs;
-            return self.sustain_level * (1.0 - u);
+            return self.ads_level(release_start) * (1.0 - u);
         }
+        self.ads_level(t)
+    }
+
+    fn ads_level(&self, t: f32) -> f32 {
         if t < self.attack_secs {
             if self.attack_secs <= 0.0 {
                 return 1.0;
@@ -157,22 +166,47 @@ impl Rng {
 /// at `sample_rate` Hz. Sample count is exactly
 /// `round(duration_secs * sample_rate)`. Deterministic for fixed params.
 pub fn render(params: &SfxParams, sample_rate: u32) -> Vec<f32> {
-    let n = (params.duration_secs * sample_rate as f32).round().max(0.0) as usize;
-    let mut out = Vec::with_capacity(n);
+    // Keep malformed persisted/editor input from contaminating output PCM.
+    // Treat every non-finite numeric parameter as zero at this public boundary.
+    let finite_or_zero = |value: f32| if value.is_finite() { value } else { 0.0 };
+    let duration_secs = finite_or_zero(params.duration_secs);
+    let freq_start_hz = f64::from(finite_or_zero(params.freq_start_hz));
+    let freq_end_hz = f64::from(finite_or_zero(params.freq_end_hz));
+    let volume = finite_or_zero(params.volume);
+    let noise_mix = finite_or_zero(params.noise_mix).clamp(0.0, 1.0);
+    let envelope = Envelope {
+        attack_secs: finite_or_zero(params.envelope.attack_secs),
+        decay_secs: finite_or_zero(params.envelope.decay_secs),
+        sustain_level: finite_or_zero(params.envelope.sustain_level),
+        release_secs: finite_or_zero(params.envelope.release_secs),
+    };
+    // Compute in f64 so finite durations cannot overflow during multiplication.
+    let sample_count = (f64::from(duration_secs) * f64::from(sample_rate)).round();
+    if !sample_count.is_finite() || sample_count < 0.0 || sample_count > usize::MAX as f64 {
+        return Vec::new();
+    }
+    let n = sample_count as usize;
+    let mut out = Vec::new();
+    if out.try_reserve_exact(n).is_err() {
+        return Vec::new();
+    }
     let mut rng = Rng::new(params.seed);
     let mut phase = 0.0f32;
-    let noise_mix = params.noise_mix.clamp(0.0, 1.0);
     for i in 0..n {
         let t = i as f32 / sample_rate as f32;
         // Linear pitch slide.
-        let u = if params.duration_secs > 0.0 { t / params.duration_secs } else { 1.0 };
-        let freq = params.freq_start_hz + (params.freq_end_hz - params.freq_start_hz) * u;
-        phase = (phase + freq / sample_rate as f32).fract();
+        let u = if duration_secs > 0.0 {
+            t / duration_secs
+        } else {
+            1.0
+        };
+        let freq = freq_start_hz + (freq_end_hz - freq_start_hz) * f64::from(u);
+        phase = (phase + (freq / f64::from(sample_rate)) as f32).fract();
         let osc = params.oscillator.sample(phase);
         let noise = rng.noise();
         let mixed = osc * (1.0 - noise_mix) + noise * noise_mix;
-        let env = params.envelope.level(t, params.duration_secs);
-        out.push((mixed * env * params.volume).clamp(-1.0, 1.0));
+        let env = envelope.level(t, duration_secs);
+        out.push((mixed * env * volume).clamp(-1.0, 1.0));
     }
     out
 }
@@ -205,19 +239,58 @@ mod tests {
 
     #[test]
     fn envelope_shape_is_adsr() {
-        let env = Envelope { attack_secs: 0.1, decay_secs: 0.1, sustain_level: 0.5, release_secs: 0.2 };
+        let env = Envelope {
+            attack_secs: 0.1,
+            decay_secs: 0.1,
+            sustain_level: 0.5,
+            release_secs: 0.2,
+        };
         assert!((env.level(0.0, 1.0) - 0.0).abs() < 1e-6);
-        assert!((env.level(0.05, 1.0) - 0.5).abs() < 1e-6, "mid-attack is half");
+        assert!(
+            (env.level(0.05, 1.0) - 0.5).abs() < 1e-6,
+            "mid-attack is half"
+        );
         assert!((env.level(0.1, 1.0) - 1.0).abs() < 1e-6, "attack peak is 1");
-        assert!((env.level(0.15, 1.0) - 0.75).abs() < 1e-6, "mid-decay is halfway to sustain");
+        assert!(
+            (env.level(0.15, 1.0) - 0.75).abs() < 1e-6,
+            "mid-decay is halfway to sustain"
+        );
         assert!((env.level(0.5, 1.0) - 0.5).abs() < 1e-6, "sustain holds");
-        assert!((env.level(0.9, 1.0) - 0.25).abs() < 1e-6, "mid-release is half of sustain");
+        assert!(
+            (env.level(0.9, 1.0) - 0.25).abs() < 1e-6,
+            "mid-release is half of sustain"
+        );
         assert!((env.level(1.0, 1.0) - 0.0).abs() < 1e-6);
     }
 
     #[test]
+    fn short_note_release_starts_from_current_ads_level() {
+        let env = Envelope {
+            attack_secs: 0.5,
+            decay_secs: 0.1,
+            sustain_level: 0.2,
+            release_secs: 0.2,
+        };
+        let duration = 0.4;
+        let release_start = duration - env.release_secs;
+        let before_release = env.level(release_start - 1e-5, duration);
+        let at_release_start = env.level(release_start, duration);
+
+        assert!((at_release_start - 0.4).abs() < 1e-6);
+        assert!(
+            (before_release - at_release_start).abs() < 1e-4,
+            "release must be continuous: {before_release} -> {at_release_start}"
+        );
+        assert!(env.level(duration - 1e-4, duration) < 0.001);
+        assert_eq!(env.level(duration, duration), 0.0);
+    }
+
+    #[test]
     fn render_length_matches_duration_and_rate() {
-        let p = SfxParams { duration_secs: 0.25, ..Default::default() };
+        let p = SfxParams {
+            duration_secs: 0.25,
+            ..Default::default()
+        };
         let s = render(&p, 44100);
         assert_eq!(s.len(), 11025, "0.25s at 44100Hz");
         let s2 = render(&p, 22050);
@@ -225,17 +298,71 @@ mod tests {
     }
 
     #[test]
+    fn render_returns_empty_when_sample_count_cannot_be_allocated() {
+        let params = SfxParams {
+            duration_secs: f32::MAX,
+            ..Default::default()
+        };
+        assert!(render(&params, 1).is_empty());
+    }
+
+    #[test]
     fn render_is_deterministic() {
-        let p = SfxParams { oscillator: Oscillator::Noise, noise_mix: 1.0, ..Default::default() };
+        let p = SfxParams {
+            oscillator: Oscillator::Noise,
+            noise_mix: 1.0,
+            ..Default::default()
+        };
         assert_eq!(render(&p, 44100), render(&p, 44100));
     }
 
     #[test]
     fn render_stays_within_unit_range() {
-        let p = SfxParams { oscillator: Oscillator::Square, volume: 1.0, noise_mix: 0.5, ..Default::default() };
+        let p = SfxParams {
+            oscillator: Oscillator::Square,
+            volume: 1.0,
+            noise_mix: 0.5,
+            ..Default::default()
+        };
         for s in render(&p, 44100) {
             assert!(s.abs() <= 1.0);
         }
+    }
+
+    #[test]
+    fn render_sanitizes_nan_frequency() {
+        let p = SfxParams {
+            freq_start_hz: f32::NAN,
+            ..Default::default()
+        };
+        let samples = render(&p, 8000);
+        assert!(!samples.is_empty());
+        assert!(samples.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn extreme_finite_frequency_slide_keeps_pcm_finite() {
+        let params = SfxParams {
+            freq_start_hz: f32::MAX,
+            freq_end_hz: -f32::MAX,
+            duration_secs: 0.5,
+            ..Default::default()
+        };
+        let samples = render(&params, 8000);
+
+        assert!(!samples.is_empty());
+        assert!(samples.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn render_sanitizes_nan_noise_mix() {
+        let p = SfxParams {
+            noise_mix: f32::NAN,
+            ..Default::default()
+        };
+        let samples = render(&p, 8000);
+        assert!(!samples.is_empty());
+        assert!(samples.iter().all(|sample| sample.is_finite()));
     }
 
     #[test]

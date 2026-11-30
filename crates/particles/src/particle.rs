@@ -170,41 +170,62 @@ impl Emitter {
     }
 
     /// Advance the emitter by `dt` seconds: spawn + integrate + cull.
-    /// `dt <= 0` is a no-op. Deterministic for a fixed `dt` sequence.
+    /// Non-finite or `dt <= 0` is a no-op. Deterministic for a fixed `dt` sequence.
     pub fn step(&mut self, dt: f32) {
-        if dt <= 0.0 {
+        if !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        let previous_accumulator = self.spawn_accumulator;
+        let existing_count = self.particles.len();
         // --- spawn ---
         let mut to_spawn: usize;
         if self.params.looping {
-            self.spawn_accumulator += self.params.rate_per_sec * dt;
-            to_spawn = self.spawn_accumulator.floor() as usize;
-            self.spawn_accumulator -= to_spawn as f32;
+            let accumulated = (self.spawn_accumulator.max(0.0) as f64)
+                + (self.params.rate_per_sec.max(0.0) as f64) * dt as f64;
+            to_spawn = accumulated.floor().min(usize::MAX as f64) as usize;
+            self.spawn_accumulator = accumulated.fract() as f32;
+        } else if self.burst_remaining == 0 {
+            to_spawn = 0;
         } else {
-            to_spawn = self.burst_remaining.min(
-                (self.params.rate_per_sec * dt).ceil() as usize,
-            );
+            let accumulated = (self.spawn_accumulator.max(0.0) as f64)
+                + (self.params.rate_per_sec.max(0.0) as f64) * dt as f64;
+            to_spawn = self
+                .burst_remaining
+                .min(accumulated.floor().min(usize::MAX as f64) as usize);
+            self.spawn_accumulator = accumulated.min(f32::MAX as f64) as f32;
             // One-shot: emit the whole burst as fast as the rate allows,
             // then stop. When rate is huge the burst lands in one step.
-            self.burst_remaining -= to_spawn;
         }
-        let room = self.params.max_particles.saturating_sub(self.particles.len());
+        let room = self
+            .params
+            .max_particles
+            .saturating_sub(self.particles.len());
         to_spawn = to_spawn.min(room);
-        for _ in 0..to_spawn {
-            let p = self.spawn_particle();
+        if !self.params.looping {
+            self.burst_remaining -= to_spawn;
+            self.spawn_accumulator -= to_spawn as f32;
+            self.spawn_accumulator = self.spawn_accumulator.max(0.0);
+        }
+        let g = self.params.gravity;
+        let rate = self.params.rate_per_sec;
+        let first_spawn_at = if rate.is_finite() && rate > 0.0 {
+            (1.0 - previous_accumulator) / rate
+        } else {
+            0.0
+        };
+        for index in 0..to_spawn {
+            let spawn_at = if rate.is_finite() && rate > 0.0 {
+                (first_spawn_at + index as f32 / rate).clamp(0.0, dt)
+            } else {
+                0.0
+            };
+            let mut p = self.spawn_particle();
+            integrate_particle(&mut p, g, dt - spawn_at);
             self.particles.push(p);
         }
         // --- integrate + cull ---
-        let g = self.params.gravity;
-        for p in &mut self.particles {
-            p.velocity[0] += g[0] * dt;
-            p.velocity[1] += g[1] * dt;
-            p.velocity[2] += g[2] * dt;
-            p.position[0] += p.velocity[0] * dt;
-            p.position[1] += p.velocity[1] * dt;
-            p.position[2] += p.velocity[2] * dt;
-            p.age += dt;
+        for p in &mut self.particles[..existing_count] {
+            integrate_particle(p, g, dt);
         }
         self.particles.retain(|p| p.age < p.lifetime);
     }
@@ -274,7 +295,11 @@ impl Emitter {
     fn spread_direction(&mut self) -> [f32; 3] {
         let d = self.params.direction;
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        let base = if len < 1e-6 { [0.0, 1.0, 0.0] } else { [d[0] / len, d[1] / len, d[2] / len] };
+        let base = if len < 1e-6 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [d[0] / len, d[1] / len, d[2] / len]
+        };
         let spread = self.params.spread_degrees.to_radians();
         if spread <= 0.0 {
             return base;
@@ -303,6 +328,16 @@ impl Emitter {
         out[2] /= l;
         out
     }
+}
+
+fn integrate_particle(particle: &mut Particle, gravity: [f32; 3], dt: f32) {
+    particle.velocity[0] += gravity[0] * dt;
+    particle.velocity[1] += gravity[1] * dt;
+    particle.velocity[2] += gravity[2] * dt;
+    particle.position[0] += particle.velocity[0] * dt;
+    particle.position[1] += particle.velocity[1] * dt;
+    particle.position[2] += particle.velocity[2] * dt;
+    particle.age += dt;
 }
 
 #[cfg(test)]
@@ -339,6 +374,26 @@ mod tests {
     }
 
     #[test]
+    fn coarse_and_fine_steps_age_continuously_emitted_particles_consistently() {
+        let mut params = test_params();
+        params.rate_per_sec = 10.0;
+        params.lifetime_secs = [0.5, 0.5];
+        let mut coarse = Emitter::new(params.clone());
+        let mut fine = Emitter::new(params);
+
+        coarse.step(1.0);
+        for _ in 0..10 {
+            fine.step(0.1);
+        }
+
+        assert_eq!(coarse.alive(), 5);
+        assert_eq!(fine.alive(), 5);
+        for (coarse_particle, fine_particle) in coarse.particles.iter().zip(&fine.particles) {
+            assert!((coarse_particle.age - fine_particle.age).abs() < 1e-5);
+        }
+    }
+
+    #[test]
     fn emitter_fractional_rate_accumulates() {
         let mut p = test_params();
         p.rate_per_sec = 3.0;
@@ -362,8 +417,11 @@ mod tests {
         e.step(0.1);
         assert_eq!(e.alive(), 2);
         e.step(0.1);
-        // First particle is now 0.3 old == lifetime -> culled; 2 remain.
-        assert_eq!(e.alive(), 2);
+        // The first particle was born at t=0.1 and is only 0.2s old.
+        assert_eq!(e.alive(), 3);
+        e.step(0.1);
+        // It now reaches its 0.3s lifetime and is culled; three remain.
+        assert_eq!(e.alive(), 3);
     }
 
     #[test]
@@ -385,10 +443,16 @@ mod tests {
         p.gravity = [0.0, -10.0, 0.0];
         p.speed = [0.0, 0.0];
         let mut e = Emitter::new(p);
+        // At 1/s, the first particle is emitted at the end of this second.
+        e.step(1.0);
+        e.params.rate_per_sec = 0.0;
         e.step(1.0);
         assert_eq!(e.alive(), 1);
         let v = e.particles[0].velocity;
-        assert!((v[1] - (-10.0)).abs() < 1e-5, "vy should be -10 after 1s, got {v:?}");
+        assert!(
+            (v[1] - (-10.0)).abs() < 1e-5,
+            "vy should be -10 after 1s, got {v:?}"
+        );
         // Position integrates the post-gravity velocity (semi-implicit Euler).
         assert!((e.particles[0].position[1] - (-10.0)).abs() < 1e-5);
     }
@@ -416,7 +480,8 @@ mod tests {
         let mut e2 = Emitter::new(p2);
         e2.step(1.0);
         for pt in &e2.particles {
-            let r = (pt.position[0].powi(2) + pt.position[1].powi(2) + pt.position[2].powi(2)).sqrt();
+            let r =
+                (pt.position[0].powi(2) + pt.position[1].powi(2) + pt.position[2].powi(2)).sqrt();
             assert!(r <= 1.5 + 1e-6, "sphere spawn outside radius: {r}");
         }
     }
@@ -429,7 +494,10 @@ mod tests {
             a.step(0.13);
             b.step(0.13);
         }
-        assert_eq!(a.particles, b.particles, "same seed + same steps = same particles");
+        assert_eq!(
+            a.particles, b.particles,
+            "same seed + same steps = same particles"
+        );
     }
 
     #[test]
@@ -446,8 +514,83 @@ mod tests {
     }
 
     #[test]
+    fn emitter_one_shot_rate_accumulates_across_small_steps() {
+        let mut p = test_params();
+        p.looping = false;
+        p.burst_count = 3;
+        p.rate_per_sec = 1.0;
+        let mut e = Emitter::new(p);
+
+        for _ in 0..10 {
+            e.step(0.1);
+        }
+        assert_eq!(e.alive(), 1, "one particle should spawn after one second");
+        assert_eq!(e.burst_remaining, 2);
+
+        for _ in 0..20 {
+            e.step(0.1);
+        }
+        assert_eq!(e.alive(), 3, "the burst should finish after three seconds");
+        assert_eq!(e.burst_remaining, 0);
+    }
+
+    #[test]
+    fn emitter_one_shot_burst_waits_for_capacity_before_consuming_remaining() {
+        let mut p = test_params();
+        p.looping = false;
+        p.burst_count = 3;
+        p.rate_per_sec = 100.0;
+        p.max_particles = 1;
+        let mut e = Emitter::new(p);
+
+        e.step(1.0);
+        assert_eq!(e.alive(), 1);
+        assert_eq!(e.burst_remaining, 2);
+
+        e.particles.clear();
+        e.step(0.01);
+        assert_eq!(e.alive(), 1, "remaining burst spawns when capacity opens");
+        assert_eq!(e.burst_remaining, 1);
+    }
+
+    #[test]
+    fn non_finite_delta_preserves_live_particles_and_spawn_state() {
+        let mut params = test_params();
+        params.rate_per_sec = 1.0;
+        let mut emitter = Emitter::new(params);
+        emitter.step(1.0);
+        assert_eq!(emitter.alive(), 1);
+        let particles = emitter.particles.clone();
+        let accumulator = emitter.spawn_accumulator;
+        let burst_remaining = emitter.burst_remaining;
+
+        emitter.step(f32::NAN);
+
+        assert_eq!(emitter.particles, particles);
+        assert_eq!(emitter.spawn_accumulator, accumulator);
+        assert_eq!(emitter.burst_remaining, burst_remaining);
+    }
+
+    #[test]
+    fn finite_extreme_rate_and_delta_preserve_finite_spawn_remainder() {
+        let mut params = test_params();
+        params.rate_per_sec = f32::MAX;
+        params.max_particles = 1;
+        let mut emitter = Emitter::new(params);
+        emitter.step(2.0);
+        assert!(emitter.spawn_accumulator.is_finite());
+        assert!((0.0..1.0).contains(&emitter.spawn_accumulator));
+    }
+
+    #[test]
     fn particle_color_lerps_over_life() {
-        let pt = Particle { position: [0.0; 3], velocity: [0.0; 3], age: 0.5, lifetime: 1.0, size: 0.1 };
+        let pt = Particle {
+            position: [0.0; 3],
+            velocity: [0.0; 3],
+            age: 0.5,
+            lifetime: 1.0,
+            size: 0.1,
+        };
         let c = pt.color([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0]);
         assert!((c[0] - 0.5).abs() < 1e-6 && (c[2] - 0.5).abs() < 1e-6);
     }
@@ -458,6 +601,9 @@ mod tests {
         let json = serde_json::to_string(&p).unwrap();
         let back: EmitterParams = serde_json::from_str(&json).unwrap();
         assert_eq!(p, back);
-        assert!(json.contains("\"shape\":\"point\""), "shape serialises as snake_case: {json}");
+        assert!(
+            json.contains("\"shape\":\"point\""),
+            "shape serialises as snake_case: {json}"
+        );
     }
 }

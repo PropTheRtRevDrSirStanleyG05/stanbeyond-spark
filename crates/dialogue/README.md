@@ -40,9 +40,13 @@ Quests:
 let mut log: QuestLog = serde_json::from_str(&json)?;
 log.start("planks")?;
 let state = QuestState { flags, current_scene: Some("village".into()), talked_to, counters };
-let just_completed: Vec<(String, Vec<Reward>)> = log.check_all(&state); // marks Completed, returns rewards once
-let rewards = log.turn_in("planks")?; // marks TurnedIn; double turn-in is an error
+let just_completed: Vec<String> = log.check_all(&state); // marks Completed; IDs are notifications only
+let rewards = log.turn_in("planks")?; // sole reward-claim path; marks TurnedIn
 ```
+
+Rewards are returned only by `turn_in`, so a quest's rewards cannot be
+granted once at completion and again at turn-in. A second turn-in is an
+error.
 
 ## Editor-UI seam (for the shell/editor worker)
 
@@ -73,7 +77,7 @@ let rewards = log.turn_in("planks")?; // marks TurnedIn; double turn-in is an er
 
 ## Tests
 
-`cargo test -p dialogue` — 7 tests: sample 3-node dialogue with a
+`cargo test -p dialogue` — 13 tests: sample 3-node dialogue with a
 flag-gated choice (hidden until `has_key=true`, picking it early is a
 clean error), flag/reward effects, validation of bad trees, serde
 round-trips (tree + session), quest completing when its flag is set

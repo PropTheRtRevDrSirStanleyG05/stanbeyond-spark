@@ -7,10 +7,16 @@ physics dependency. All models are serde JSON for the project file.
 ## What is real
 
 - **Tilemap** (`tilemap.rs`): `Tilemap { width, height, tile_size_px,
-  tilesets, layers }`; `TileLayer` holds a row-major tile grid (`-1` =
-  empty) plus a parallel per-cell collision grid. Operations:
-  `paint` (collision from the tileset's solid list), `paint_with_collision`
-  (manual override), `erase`, `set_collision`, `fill_rect` (clipped),
+  tilesets, layers }`; `Tileset::tile_ids` lists known IDs, including
+  non-solid ones, and `solid_tiles` lists the solid subset. Tile IDs are
+  global: when IDs repeat across tilesets, any solid declaration wins.
+  Older JSON
+  without `tile_ids` remains readable (solid IDs are still known).
+  `TileLayer` holds a row-major tile grid (`-1` = empty) plus a parallel
+  per-cell collision grid. Known non-solid IDs clear collision; unknown
+  IDs preserve the cell's current flag. Operations: `paint`,
+  `paint_with_collision` (manual override), `erase`, `set_collision`,
+  `fill_rect` (clipped),
   `flood_fill` (4-connected, iterative, returns cells filled),
   `clear_layer`. Out-of-bounds / bad-layer are `LevelError`, not panics.
 - **Heightmap** (`terrain.rs`): `Heightmap { width, height,
@@ -19,6 +25,8 @@ physics dependency. All models are serde JSON for the project file.
   (3×3 neighbourhood average, read from a pre-stroke snapshot),
   `Flatten` (blend toward `target_height`). Deterministic: same brush
   on identical maps gives identical heights (pinned by test); no RNG.
+  If dimensions overflow or backing storage cannot be reserved, `new`
+  retains the requested dimensions and returns an empty `heights` vector.
 - **Export**: `Heightmap::to_heightfield_descriptor(origin)` and the
   inverse `Heightmap::from_heightfield_descriptor` round-trip exactly
   (pinned by test), including through serde JSON.
@@ -43,7 +51,7 @@ approximation — do not claim otherwise in the editor UI.
 | Panel control | Type in this crate |
 |---|---|
 | Tilemap size / tile size fields | `Tilemap::{width, height, tile_size_px}` |
-| Tileset dropdown | `Tilemap::tilesets: Vec<Tileset>` (`Tileset::{id, name, image_path, solid_tiles}`) |
+| Tileset dropdown | `Tilemap::tilesets: Vec<Tileset>` (`Tileset::{id, name, image_path, tile_ids, solid_tiles}`) |
 | Layer list / visibility checkbox | `Tilemap::layers: Vec<TileLayer>` (`TileLayer::{name, visible}`) |
 | Paint tool | `Tilemap::paint(x, y, layer, tile_id)` — collision auto-set from tileset |
 | Collision-override checkbox | `Tilemap::paint_with_collision(...)` / `set_collision(x, y, layer, solid)` |
@@ -57,5 +65,5 @@ approximation — do not claim otherwise in the editor UI.
 
 ## Tests
 
-`cargo test -p level-edit` — 15 tests (tilemap 8, terrain 7), all
+`cargo test -p level-edit` — 21 tests (tilemap 14, terrain 7), all
 headless and deterministic.

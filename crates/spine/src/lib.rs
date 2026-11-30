@@ -47,7 +47,7 @@
 //! sampled [`particles::SkeletalAnimation`] pose + slot attachments
 //! into quads.
 
-use particles::{Channel, ChannelProperty, Keyframe, SkeletalClip};
+use particles::{Channel, ChannelProperty, Keyframe, SegmentInterpolation, SkeletalClip};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use thiserror::Error;
@@ -60,10 +60,16 @@ pub enum SpineError {
     MissingField(&'static str),
     #[error("bone '{0}' has unknown parent '{1}'")]
     UnknownParent(String, String),
+    #[error("duplicate bone name '{0}'")]
+    DuplicateBone(String),
+    #[error("bone hierarchy contains a parent cycle through '{0}'")]
+    CyclicParent(String),
     #[error("animation references unknown bone '{0}'")]
     UnknownBone(String),
     #[error("slot '{0}' references unknown bone '{1}'")]
     SlotUnknownBone(String, String),
+    #[error("invalid Spine animation curve: {0}")]
+    InvalidCurve(String),
     #[error("binary .skel export is not supported in v0.1 — export JSON from Spine instead")]
     BinaryUnsupported,
     #[error("serde error: {0}")]
@@ -180,11 +186,27 @@ impl SpineSkeleton {
     /// Validate cross-references: every bone parent, slot bone, and
     /// animated bone must exist. Called by [`parse_spine_json`].
     pub fn validate(&self) -> Result<(), SpineError> {
+        let mut bone_names = std::collections::HashSet::new();
         for b in &self.bones {
+            if !bone_names.insert(b.name.as_str()) {
+                return Err(SpineError::DuplicateBone(b.name.clone()));
+            }
             if let Some(p) = &b.parent {
                 if self.bone(p).is_none() {
                     return Err(SpineError::UnknownParent(b.name.clone(), p.clone()));
                 }
+            }
+        }
+        for bone in &self.bones {
+            let mut path = std::collections::HashSet::new();
+            let mut current = Some(bone.name.as_str());
+            while let Some(name) = current {
+                if !path.insert(name) {
+                    return Err(SpineError::CyclicParent(name.to_string()));
+                }
+                current = self
+                    .bone(name)
+                    .and_then(|ancestor| ancestor.parent.as_deref());
             }
         }
         for s in &self.slots {
@@ -282,7 +304,9 @@ fn as_s(v: &serde_json::Value) -> String {
 pub fn parse_spine_json(text: &str) -> Result<SpineSkeleton, SpineError> {
     let v: serde_json::Value =
         serde_json::from_str(text).map_err(|e| SpineError::Json(e.to_string()))?;
-    let obj = v.as_object().ok_or(SpineError::MissingField("root object"))?;
+    let obj = v
+        .as_object()
+        .ok_or(SpineError::MissingField("root object"))?;
 
     let mut skel = SpineSkeleton {
         name: String::new(),
@@ -300,7 +324,9 @@ pub fn parse_spine_json(text: &str) -> Result<SpineSkeleton, SpineError> {
         skel.spine_version = f(s, "spine").map(as_s).unwrap_or_default();
     }
     let bones_v = obj.get("bones").ok_or(SpineError::MissingField("bones"))?;
-    let bones_a = bones_v.as_array().ok_or(SpineError::MissingField("bones"))?;
+    let bones_a = bones_v
+        .as_array()
+        .ok_or(SpineError::MissingField("bones"))?;
     for b in bones_a {
         skel.bones.push(Bone {
             name: f(b, "name").map(as_s).unwrap_or_default(),
@@ -339,9 +365,11 @@ pub fn parse_spine_json(text: &str) -> Result<SpineSkeleton, SpineError> {
                 skel.skins.push(skin);
             }
         }
-        if let Some(first) = skel.skins.first() {
-            skel.default_skin = Some(first.name.clone());
-        }
+        skel.default_skin = skel
+            .skins
+            .iter()
+            .find(|skin| skin.name == "default")
+            .map(|skin| skin.name.clone());
     }
     if let Some(ik) = obj.get("ik").and_then(|i| i.as_array()) {
         for c in ik {
@@ -352,7 +380,12 @@ pub fn parse_spine_json(text: &str) -> Result<SpineSkeleton, SpineError> {
     }
     if let Some(anims) = obj.get("animations").and_then(|a| a.as_object()) {
         for (name, body) in anims {
-            skel.clips.push(parse_animation(name, body, &mut skel.skipped_timelines));
+            skel.clips.push(parse_animation(
+                name,
+                body,
+                &mut skel.skipped_timelines,
+                &skel.bones,
+            )?);
         }
     }
     skel.validate()?;
@@ -360,15 +393,49 @@ pub fn parse_spine_json(text: &str) -> Result<SpineSkeleton, SpineError> {
 }
 
 fn parse_skin(s: &serde_json::Value) -> Skin {
-    let mut skin = Skin { name: f(s, "name").map(as_s).unwrap_or_default(), attachments: HashMap::new() };
+    let mut skin = Skin {
+        name: f(s, "name").map(as_s).unwrap_or_default(),
+        attachments: HashMap::new(),
+    };
     if let Some(atts) = f(s, "attachments").and_then(|a| a.as_object()) {
         for (slot, map) in atts {
             if let Some(m) = map.as_object() {
-                skin.attachments.insert(slot.clone(), m.keys().cloned().collect());
+                skin.attachments
+                    .insert(slot.clone(), m.keys().cloned().collect());
             }
         }
     }
     skin
+}
+
+fn parse_curve(keyframe: &serde_json::Value) -> Result<SegmentInterpolation, SpineError> {
+    match f(keyframe, "curve") {
+        None | Some(serde_json::Value::Null) => Ok(SegmentInterpolation::Linear),
+        Some(serde_json::Value::String(value)) if value == "stepped" => {
+            Ok(SegmentInterpolation::Stepped)
+        }
+        Some(serde_json::Value::Array(values)) if values.len() == 4 => {
+            let mut controls = [0.0; 4];
+            for (index, value) in values.iter().enumerate() {
+                let Some(number) = value.as_f64() else {
+                    return Err(SpineError::InvalidCurve(
+                        "Bezier controls must be four numbers".to_string(),
+                    ));
+                };
+                let number = number as f32;
+                if !number.is_finite() {
+                    return Err(SpineError::InvalidCurve(
+                        "Bezier controls must be finite numbers".to_string(),
+                    ));
+                }
+                controls[index] = number;
+            }
+            Ok(SegmentInterpolation::Bezier(controls))
+        }
+        Some(_) => Err(SpineError::InvalidCurve(
+            "expected null, 'stepped', or an array of four numbers".to_string(),
+        )),
+    }
 }
 
 /// Parse one animation object into a [`SpineClip`] reusing the
@@ -378,54 +445,115 @@ fn parse_animation(
     name: &str,
     body: &serde_json::Value,
     skipped: &mut Vec<(String, String, String)>,
-) -> SpineClip {
+    setup_bones: &[Bone],
+) -> Result<SpineClip, SpineError> {
     let mut channels: Vec<Channel> = Vec::new();
     let mut slot_attachments: Vec<SlotAttachmentKeyframe> = Vec::new();
     let mut duration: f32 = 0.0;
     if let Some(bones) = f(body, "bones").and_then(|b| b.as_object()) {
         for (bone, timelines) in bones {
-            let Some(tl) = timelines.as_object() else { continue };
+            let Some(tl) = timelines.as_object() else {
+                continue;
+            };
             for (kind, frames) in tl {
-                let Some(arr) = frames.as_array() else { continue };
+                let Some(arr) = frames.as_array() else {
+                    continue;
+                };
                 match kind.as_str() {
                     "rotate" => {
                         let kfs: Vec<Keyframe> = arr
                             .iter()
                             .map(|k| {
+                                let interpolation = parse_curve(k)?;
                                 let t = f(k, "time").map(as_f).unwrap_or(0.0);
-                                let a = f(k, "angle").map(as_f).unwrap_or(0.0).to_radians();
+                                let setup = setup_bones
+                                    .iter()
+                                    .find(|b| b.name == *bone)
+                                    .map(|b| b.rotation)
+                                    .unwrap_or(0.0);
+                                let a =
+                                    (setup + f(k, "angle").map(as_f).unwrap_or(0.0)).to_radians();
                                 duration = duration.max(t);
-                                Keyframe { time_secs: t, value: [0.0, 0.0, (a / 2.0).sin(), (a / 2.0).cos()] }
+                                Ok(Keyframe {
+                                    time_secs: t,
+                                    interpolation,
+                                    value: [0.0, 0.0, (a / 2.0).sin(), (a / 2.0).cos()],
+                                })
                             })
-                            .collect();
+                            .collect::<Result<_, SpineError>>()?;
                         if !kfs.is_empty() {
-                            channels.push(Channel { node: bone.clone(), property: ChannelProperty::Rotation, keyframes: kfs });
+                            channels.push(Channel {
+                                node: bone.clone(),
+                                property: ChannelProperty::Rotation,
+                                keyframes: kfs,
+                            });
                         }
                     }
                     "translate" => {
                         let kfs: Vec<Keyframe> = arr
                             .iter()
                             .map(|k| {
+                                let interpolation = parse_curve(k)?;
                                 let t = f(k, "time").map(as_f).unwrap_or(0.0);
                                 duration = duration.max(t);
-                                Keyframe { time_secs: t, value: [f(k, "x").map(as_f).unwrap_or(0.0), f(k, "y").map(as_f).unwrap_or(0.0), 0.0, 0.0] }
+                                Ok(Keyframe {
+                                    time_secs: t,
+                                    interpolation,
+                                    value: [
+                                        setup_bones
+                                            .iter()
+                                            .find(|b| b.name == *bone)
+                                            .map(|b| b.x)
+                                            .unwrap_or(0.0)
+                                            + f(k, "x").map(as_f).unwrap_or(0.0),
+                                        setup_bones
+                                            .iter()
+                                            .find(|b| b.name == *bone)
+                                            .map(|b| b.y)
+                                            .unwrap_or(0.0)
+                                            + f(k, "y").map(as_f).unwrap_or(0.0),
+                                        0.0,
+                                        0.0,
+                                    ],
+                                })
                             })
-                            .collect();
+                            .collect::<Result<_, SpineError>>()?;
                         if !kfs.is_empty() {
-                            channels.push(Channel { node: bone.clone(), property: ChannelProperty::Translation, keyframes: kfs });
+                            channels.push(Channel {
+                                node: bone.clone(),
+                                property: ChannelProperty::Translation,
+                                keyframes: kfs,
+                            });
                         }
                     }
                     "scale" => {
                         let kfs: Vec<Keyframe> = arr
                             .iter()
                             .map(|k| {
+                                let interpolation = parse_curve(k)?;
                                 let t = f(k, "time").map(as_f).unwrap_or(0.0);
                                 duration = duration.max(t);
-                                Keyframe { time_secs: t, value: [f(k, "x").map(as_f).unwrap_or(1.0), f(k, "y").map(as_f).unwrap_or(1.0), 1.0, 0.0] }
+                                let setup = setup_bones.iter().find(|b| b.name == *bone);
+                                Ok(Keyframe {
+                                    time_secs: t,
+                                    interpolation,
+                                    value: [
+                                        setup.map(|b| b.scale_x).unwrap_or(1.0)
+                                            * f(k, "x").map(as_f).unwrap_or(1.0),
+                                        setup.map(|b| b.scale_y).unwrap_or(1.0)
+                                            * f(k, "y").map(as_f).unwrap_or(1.0),
+                                        1.0,
+                                        0.0,
+                                    ],
+                                })
                             })
-                            .collect();
+                            .collect::<Result<_, SpineError>>()?;
                         if !kfs.is_empty() {
-                            channels.push(Channel { node: bone.clone(), property: ChannelProperty::Scale, keyframes: kfs });
+                            channels.push(Channel {
+                                node: bone.clone(),
+                                property: ChannelProperty::Scale,
+                                keyframes: kfs,
+                            });
                         }
                     }
                     other => {
@@ -455,10 +583,14 @@ fn parse_animation(
             }
         }
     }
-    SpineClip {
-        clip: SkeletalClip { name: name.to_string(), duration_secs: duration, channels },
+    Ok(SpineClip {
+        clip: SkeletalClip {
+            name: name.to_string(),
+            duration_secs: duration,
+            channels,
+        },
         slot_attachments,
-    }
+    })
 }
 
 /// Parse from raw bytes: JSON text is parsed; binary `.skel` bytes
@@ -515,8 +647,16 @@ mod tests {
         assert!((clip.clip.duration_secs - 1.0).abs() < 1e-6);
         // walk animates torso translate + leg rotate.
         assert_eq!(clip.clip.channels.len(), 2);
-        assert!(clip.clip.channels.iter().any(|c| c.node == "torso" && c.property == ChannelProperty::Translation));
-        assert!(clip.clip.channels.iter().any(|c| c.node == "leg" && c.property == ChannelProperty::Rotation));
+        assert!(clip
+            .clip
+            .channels
+            .iter()
+            .any(|c| c.node == "torso" && c.property == ChannelProperty::Translation));
+        assert!(clip
+            .clip
+            .channels
+            .iter()
+            .any(|c| c.node == "leg" && c.property == ChannelProperty::Rotation));
         assert_eq!(clip.slot_attachments.len(), 1);
         assert_eq!(clip.slot_attachments[0].attachment, "body");
     }
@@ -541,28 +681,53 @@ mod tests {
         let leg = &world["leg"];
         assert!((leg.x - 34.3301).abs() < 1e-3, "leg x {}", leg.x);
         assert!((leg.y - 17.8589).abs() < 1e-3, "leg y {}", leg.y);
-        assert!((leg.rotation - 20.0).abs() < 1e-4, "leg rot {}", leg.rotation);
+        assert!(
+            (leg.rotation - 20.0).abs() < 1e-4,
+            "leg rot {}",
+            leg.rotation
+        );
     }
 
     #[test]
     fn malformed_json_returns_clean_error() {
-        assert!(matches!(parse_spine_json("{not json"), Err(SpineError::Json(_))));
-        assert!(matches!(parse_spine_json("{}"), Err(SpineError::MissingField(_))));
-        assert!(matches!(parse_spine_json(r#"{"bones":[]}"#), Err(SpineError::MissingField(_))));
+        assert!(matches!(
+            parse_spine_json("{not json"),
+            Err(SpineError::Json(_))
+        ));
+        assert!(matches!(
+            parse_spine_json("{}"),
+            Err(SpineError::MissingField(_))
+        ));
+        assert!(matches!(
+            parse_spine_json(r#"{"bones":[]}"#),
+            Err(SpineError::MissingField(_))
+        ));
     }
 
     #[test]
     fn unknown_parent_and_unknown_bone_are_clean_errors() {
         let bad_parent = r#"{"bones":[{"name":"a","parent":"ghost"}]}"#;
-        assert!(matches!(parse_spine_json(bad_parent), Err(SpineError::UnknownParent(_, _))));
+        assert!(matches!(
+            parse_spine_json(bad_parent),
+            Err(SpineError::UnknownParent(_, _))
+        ));
         let bad_anim = r#"{"bones":[{"name":"a"}],"animations":{"idle":{"bones":{"ghost":{"rotate":[{"time":0,"angle":0}]}}}}}"#;
-        assert!(matches!(parse_spine_json(bad_anim), Err(SpineError::UnknownBone(_))));
+        assert!(matches!(
+            parse_spine_json(bad_anim),
+            Err(SpineError::UnknownBone(_))
+        ));
     }
 
     #[test]
     fn binary_skel_is_rejected_honestly() {
-        assert!(matches!(parse_skel_bytes(&[0x01, 0x02, 0x03]), Err(SpineError::BinaryUnsupported)));
-        assert!(matches!(parse_spine_bytes(b"\x00spine"), Err(SpineError::BinaryUnsupported)));
+        assert!(matches!(
+            parse_skel_bytes(&[0x01, 0x02, 0x03]),
+            Err(SpineError::BinaryUnsupported)
+        ));
+        assert!(matches!(
+            parse_spine_bytes(b"\x00spine"),
+            Err(SpineError::BinaryUnsupported)
+        ));
         // But JSON bytes still parse through the bytes entry point.
         assert!(parse_spine_bytes(fixture().as_bytes()).is_ok());
     }
@@ -573,13 +738,34 @@ mod tests {
         let clip = skel.clips[0].clip.clone();
         let mut anim = particles::SkeletalAnimation::new(clip, particles::AnimLoop::Once);
         let pose = anim.step(0.5);
-        // torso translate 0 -> (0, 6) over 1s: midpoint (0, 3).
+        // torso setup y=30 plus translate 0 -> 6: midpoint y=33.
         let torso = pose.iter().find(|p| p.node == "torso").expect("torso pose");
-        assert!((torso.translation[1] - 3.0).abs() < 1e-6, "torso y {}", torso.translation[1]);
-        // leg rotate 0 -> 40 deg about Z: midpoint 20 deg.
+        assert!(
+            (torso.translation[1] - 33.0).abs() < 1e-6,
+            "torso y {}",
+            torso.translation[1]
+        );
+        // leg setup rotation -10 plus midpoint offset 20 = 10 deg about Z.
         let leg = pose.iter().find(|p| p.node == "leg").expect("leg pose");
-        let expected = (20f32.to_radians() / 2.0).sin();
-        assert!((leg.rotation[2] - expected).abs() < 1e-5, "leg quat z {}", leg.rotation[2]);
+        let expected = (10f32.to_radians() / 2.0).sin();
+        assert!(
+            (leg.rotation[2] - expected).abs() < 1e-5,
+            "leg quat z {}",
+            leg.rotation[2]
+        );
+    }
+
+    #[test]
+    fn rotation_timeline_adds_setup_rotation_to_offsets() {
+        let skel = parse_spine_json(r#"{"bones":[{"name":"a","rotation":30}],"animations":{"turn":{"bones":{"a":{"rotate":[{"time":0,"angle":0},{"time":1,"angle":15}]}}}}}"#).unwrap();
+        let clip = skel.clips[0].clip.clone();
+        let mut anim = particles::SkeletalAnimation::new(clip, particles::AnimLoop::Once);
+        let pose0 = anim.step(0.0);
+        let pose1 = anim.step(1.0);
+        let q0 = pose0.iter().find(|p| p.node == "a").unwrap().rotation;
+        let q1 = pose1.iter().find(|p| p.node == "a").unwrap().rotation;
+        assert!((q0[2] - (30f32.to_radians() / 2.0).sin()).abs() < 1e-5);
+        assert!((q1[2] - (45f32.to_radians() / 2.0).sin()).abs() < 1e-5);
     }
 
     #[test]
@@ -597,5 +783,126 @@ mod tests {
         assert_eq!(skel.skipped_timelines.len(), 1);
         assert_eq!(skel.skipped_timelines[0].2, "shear");
         assert_eq!(skel.clips[0].clip.channels.len(), 0);
+    }
+    #[test]
+    fn translate_timeline_adds_setup_bone_translation() {
+        let skel = parse_spine_json(r#"{"bones":[{"name":"a","x":4,"y":-3}],"animations":{"move":{"bones":{"a":{"translate":[{"time":0,"x":0,"y":0},{"time":1,"x":2,"y":6}]}}}}}"#).unwrap();
+        let clip = skel.clips[0].clip.clone();
+        let mut anim = particles::SkeletalAnimation::new(clip, particles::AnimLoop::Once);
+        let pose = anim.step(0.5);
+        let bone = pose.iter().find(|p| p.node == "a").unwrap();
+        assert!((bone.translation[0] - 5.0).abs() < 1e-6);
+        assert!((bone.translation[1] - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scale_timeline_preserves_setup_scale_for_omitted_axis() {
+        let skel = parse_spine_json(r#"{"bones":[{"name":"a","scaleX":2,"scaleY":3}],"animations":{"scale":{"bones":{"a":{"scale":[{"time":0,"x":1.5}]}}}}}"#).unwrap();
+        let clip = skel.clips[0].clip.clone();
+        let mut anim = particles::SkeletalAnimation::new(clip, particles::AnimLoop::Once);
+        let pose = anim.step(0.0);
+        let bone = pose.iter().find(|p| p.node == "a").unwrap();
+        assert!((bone.scale[0] - 3.0).abs() < 1e-6);
+        assert!((bone.scale[1] - 3.0).abs() < 1e-6);
+        assert!((bone.scale[2] - 1.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+
+    #[test]
+    fn rejects_self_parenting_bone_hierarchy() {
+        let json = r#"{
+            "skeleton": {"spine": "4.0"},
+            "bones": [{"name": "root", "parent": "root"}]
+        }"#;
+        assert!(parse_spine_json(json).is_err());
+    }
+
+    #[test]
+    fn legacy_skins_select_only_the_named_default() {
+        let with_default =
+            parse_spine_json(r#"{"bones":[{"name":"root"}],"skins":{"alt":{},"default":{}}}"#)
+                .unwrap();
+        assert_eq!(with_default.default_skin.as_deref(), Some("default"));
+        let without_default =
+            parse_spine_json(r#"{"bones":[{"name":"root"}],"skins":{"alt":{},"other":{}}}"#)
+                .unwrap();
+        assert_eq!(without_default.default_skin, None);
+    }
+
+    #[test]
+    fn array_skins_select_named_default_not_first_entry() {
+        let skel = parse_spine_json(
+            r#"{"bones":[{"name":"root"}],"skins":[{"name":"alt"},{"name":"default"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(skel.default_skin.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn imports_step_and_bezier_curves_in_transform_keyframes() {
+        let json = r#"{"bones":[{"name":"root"}],"animations":{"move":{"bones":{"root":{
+            "translate":[{"time":0,"x":0,"y":0,"curve":"stepped"},{"time":1,"x":1,"y":1}],
+            "rotate":[{"time":0,"angle":0,"curve":[0.1,0.2,0.8,0.9]},{"time":1,"angle":10}],
+            "scale":[{"time":0,"x":1,"y":1,"curve":null},{"time":1,"x":2,"y":2}]
+        }}}}}"#;
+        let skel = parse_spine_json(json).unwrap();
+        let channels = &skel.clips[0].clip.channels;
+        let translation = channels
+            .iter()
+            .find(|c| c.property == ChannelProperty::Translation)
+            .unwrap();
+        assert_eq!(
+            translation.keyframes[0].interpolation,
+            SegmentInterpolation::Stepped
+        );
+        assert_eq!(
+            translation.keyframes[1].interpolation,
+            SegmentInterpolation::Linear
+        );
+        let rotation = channels
+            .iter()
+            .find(|c| c.property == ChannelProperty::Rotation)
+            .unwrap();
+        assert_eq!(
+            rotation.keyframes[0].interpolation,
+            SegmentInterpolation::Bezier([0.1, 0.2, 0.8, 0.9])
+        );
+        assert_eq!(
+            rotation.keyframes[1].interpolation,
+            SegmentInterpolation::Linear
+        );
+        let scale = channels
+            .iter()
+            .find(|c| c.property == ChannelProperty::Scale)
+            .unwrap();
+        assert_eq!(
+            scale.keyframes[0].interpolation,
+            SegmentInterpolation::Linear
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_curve_values() {
+        for curve in [r#""smooth""#, "[1,2,3]", r#"[1,2,3,"x"]"#] {
+            let json = format!(
+                r#"{{"bones":[{{"name":"root"}}],"animations":{{"a":{{"bones":{{"root":{{"translate":[{{"time":0,"curve":{curve}}}]}}}}}}}}}}"#
+            );
+            assert!(matches!(
+                parse_spine_json(&json),
+                Err(SpineError::InvalidCurve(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn duplicate_bone_names_are_not_silently_collapsed() {
+        let json = r#"{"bones":[{"name":"root","x":1},{"name":"root","x":2}] }"#;
+        assert!(
+            matches!(parse_spine_json(json), Err(SpineError::DuplicateBone(name)) if name == "root")
+        );
     }
 }

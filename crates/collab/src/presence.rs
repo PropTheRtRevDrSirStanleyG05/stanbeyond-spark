@@ -75,8 +75,7 @@ impl PresenceList {
 
     /// Current peers, sorted by name (stable panel order).
     pub fn peers(&self) -> Vec<PeerPresence> {
-        let mut out: Vec<PeerPresence> =
-            self.peers.values().map(|(p, _)| p.clone()).collect();
+        let mut out: Vec<PeerPresence> = self.peers.values().map(|(p, _)| p.clone()).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name).then(a.peer_id.cmp(&b.peer_id)));
         out
     }

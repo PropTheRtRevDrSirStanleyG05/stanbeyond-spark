@@ -173,12 +173,30 @@ fn smoothstep(t: f64) -> f64 {
 /// Value noise at world coordinates, one octave. `cell` is the lattice
 /// spacing in world units. Pure function.
 pub fn value_noise(wx: f64, wz: f64, cell: f64, seed: u64) -> f64 {
+    // A lattice interpolation needs a finite positive cell size and two
+    // representable neighboring integer lattice coordinates. Return the
+    // neutral lower-bound sample for inputs outside that domain rather
+    // than allowing float-to-int saturation followed by integer overflow.
+    if !wx.is_finite() || !wz.is_finite() || !cell.is_finite() || cell <= 0.0 {
+        return 0.0;
+    }
     let gx = wx / cell;
     let gz = wz / cell;
-    let x0 = gx.floor() as i64;
-    let z0 = gz.floor() as i64;
-    let fx = smoothstep(gx - x0 as f64);
-    let fz = smoothstep(gz - z0 as f64);
+    let x_floor = gx.floor();
+    let z_floor = gz.floor();
+    if !x_floor.is_finite()
+        || !z_floor.is_finite()
+        || x_floor < i64::MIN as f64
+        || z_floor < i64::MIN as f64
+        || x_floor >= i64::MAX as f64
+        || z_floor >= i64::MAX as f64
+    {
+        return 0.0;
+    }
+    let x0 = x_floor as i64;
+    let z0 = z_floor as i64;
+    let fx = smoothstep(gx - x_floor);
+    let fz = smoothstep(gz - z_floor);
     let v00 = lattice_value(x0, z0, seed);
     let v10 = lattice_value(x0 + 1, z0, seed);
     let v01 = lattice_value(x0, z0 + 1, seed);
@@ -281,7 +299,13 @@ pub fn generate_tile(id: TileId, seed: u64) -> TerrainTile {
             splat.push(splat_for(biome, h_norm));
         }
     }
-    TerrainTile { id, seed, heights, biomes, splat }
+    TerrainTile {
+        id,
+        seed,
+        heights,
+        biomes,
+        splat,
+    }
 }
 
 /// Serialise a tile's heights as little-endian `f32` bytes — the exact
@@ -298,7 +322,10 @@ pub fn encode_tile_bytes(tile: &TerrainTile) -> Vec<u8> {
 /// length is not a whole number of `f32`s or not one tile's worth.
 pub fn decode_tile_bytes(bytes: &[u8]) -> Result<Vec<f32>, String> {
     if bytes.len() % 4 != 0 {
-        return Err(format!("tile payload {} bytes is not a multiple of 4", bytes.len()));
+        return Err(format!(
+            "tile payload {} bytes is not a multiple of 4",
+            bytes.len()
+        ));
     }
     if bytes.len() / 4 != VERTICES_PER_SIDE * VERTICES_PER_SIDE {
         return Err(format!(
@@ -344,8 +371,8 @@ impl ChunkLoader for TerrainChunkLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use world_streaming::{StreamingScheduler, FrameStats};
     use std::time::Duration;
+    use world_streaming::{FrameStats, StreamingScheduler};
 
     #[test]
     fn same_seed_same_heights() {
@@ -432,6 +459,15 @@ mod tests {
     }
 
     #[test]
+    fn value_noise_handles_coordinates_outside_lattice_range_without_panicking() {
+        assert_eq!(value_noise(f64::MAX, 0.0, 1.0, 0), 0.0);
+        assert_eq!(value_noise(0.0, f64::MAX, 1.0, 0), 0.0);
+        assert_eq!(value_noise(0.0, 0.0, 0.0, 0), 0.0);
+        assert_eq!(value_noise(f64::NAN, 0.0, 1.0, 0), 0.0);
+        assert!(height_normalized(f64::MAX, 0.0, 0).is_finite());
+    }
+
+    #[test]
     fn tile_bytes_encode_decode_round_trip() {
         let tile = generate_tile(TileId::new(-3, 5), 2024);
         let bytes = encode_tile_bytes(&tile);
@@ -449,7 +485,10 @@ mod tests {
         let count_dom = tile.biomes.iter().filter(|b| **b == dom).count();
         for biome in Biome::all() {
             let count = tile.biomes.iter().filter(|b| **b == biome).count();
-            assert!(count_dom >= count, "{dom:?} ({count_dom}) is not the majority over {biome:?} ({count})");
+            assert!(
+                count_dom >= count,
+                "{dom:?} ({count_dom}) is not the majority over {biome:?} ({count})"
+            );
         }
     }
 
@@ -459,12 +498,7 @@ mod tests {
     #[test]
     fn tile_load_unload_through_streaming_scheduler() {
         let seed = 31337;
-        let mut sched = StreamingScheduler::new(
-            TILE_WORLD_SIZE,
-            1,
-            2,
-            Duration::from_millis(100),
-        );
+        let mut sched = StreamingScheduler::new(TILE_WORLD_SIZE, 1, 2, Duration::from_millis(100));
         let mut loader = TerrainChunkLoader::new(seed);
         // Radius 1 => 3x3 = 9 tiles around the player.
         let stats: FrameStats = sched.update((0.0, 0.0), &mut loader);
@@ -477,7 +511,10 @@ mod tests {
         // Walk 5 tiles east: the origin tile must unload, the tile
         // ahead of the player must load with correct heights.
         sched.update((320.0, 0.0), &mut loader);
-        assert!(!sched.is_loaded(&ChunkId::new(0, 0)), "tile behind must unload");
+        assert!(
+            !sched.is_loaded(&ChunkId::new(0, 0)),
+            "tile behind must unload"
+        );
         assert!(sched.is_loaded(&ChunkId::new(6, 0)), "tile ahead must load");
         let ahead = sched.payload(&ChunkId::new(6, 0)).unwrap().to_vec();
         assert_eq!(

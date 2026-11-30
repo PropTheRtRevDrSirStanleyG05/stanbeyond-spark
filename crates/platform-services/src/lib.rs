@@ -303,7 +303,12 @@ impl Ads for MockBackend {
 
 impl Iap for MockBackend {
     fn purchase(&mut self, product_id: &str) -> ServiceResult<PurchaseResult> {
-        if self.owned_products.get(product_id).copied().unwrap_or(false) {
+        if self
+            .owned_products
+            .get(product_id)
+            .copied()
+            .unwrap_or(false)
+        {
             Ok(PurchaseResult::AlreadyOwned)
         } else {
             self.owned_products.insert(product_id.to_string(), true);
@@ -311,7 +316,10 @@ impl Iap for MockBackend {
         }
     }
     fn owns(&self, product_id: &str) -> bool {
-        self.owned_products.get(product_id).copied().unwrap_or(false)
+        self.owned_products
+            .get(product_id)
+            .copied()
+            .unwrap_or(false)
     }
     fn owned_products(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
@@ -617,7 +625,10 @@ mod tests {
         reg.enable_mock_steam(ServiceKind::Leaderboards);
         assert!(reg.unlock_achievement("first-win").unwrap());
         assert!(reg.is_achievement_unlocked("first-win"));
-        assert!(!reg.unlock_achievement("first-win").unwrap(), "second unlock is not new");
+        assert!(
+            !reg.unlock_achievement("first-win").unwrap(),
+            "second unlock is not new"
+        );
         reg.submit_score("highscores", "alice", 500).unwrap();
         reg.submit_score("highscores", "bob", 900).unwrap();
         reg.submit_score("highscores", "carol", 700).unwrap();
@@ -635,9 +646,16 @@ mod tests {
     fn cloud_save_round_trips_through_mock() {
         let mut reg = ServiceRegistry::new();
         reg.enable_mock_steam(ServiceKind::CloudSaves);
-        assert_eq!(reg.cloud_load("slot1").unwrap(), None, "missing slot is None, not an error");
+        assert_eq!(
+            reg.cloud_load("slot1").unwrap(),
+            None,
+            "missing slot is None, not an error"
+        );
         reg.cloud_save("slot1", b"save-bytes-123").unwrap();
-        assert_eq!(reg.cloud_load("slot1").unwrap(), Some(b"save-bytes-123".to_vec()));
+        assert_eq!(
+            reg.cloud_load("slot1").unwrap(),
+            Some(b"save-bytes-123".to_vec())
+        );
         reg.cloud_save("slot1", b"updated").unwrap();
         assert_eq!(reg.cloud_load("slot1").unwrap(), Some(b"updated".to_vec()));
         reg.cloud_delete("slot1").unwrap();
@@ -655,7 +673,10 @@ mod tests {
             Err(ServiceError::NotConfigured("iap".to_string()))
         );
         reg.enable_mock_itch(ServiceKind::Iap);
-        assert_eq!(reg.purchase("gold-pack").unwrap(), PurchaseResult::Purchased);
+        assert_eq!(
+            reg.purchase("gold-pack").unwrap(),
+            PurchaseResult::Purchased
+        );
         assert!(reg.owns_product("gold-pack"));
         assert_eq!(
             reg.purchase("gold-pack").unwrap(),
@@ -690,7 +711,10 @@ mod tests {
         assert!(reg.unlock_achievement("a").unwrap());
         reg.disable(ServiceKind::Achievements);
         assert!(!reg.is_enabled(ServiceKind::Achievements));
-        assert!(!reg.is_achievement_unlocked("a"), "mock state is discarded on disable");
+        assert!(
+            !reg.is_achievement_unlocked("a"),
+            "mock state is discarded on disable"
+        );
         assert_eq!(reg.unlock_achievement("a").unwrap(), false);
     }
 

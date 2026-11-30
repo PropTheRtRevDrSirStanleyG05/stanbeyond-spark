@@ -9,6 +9,33 @@ Release targets (no macOS — no Mac builds, no `.dylib`, no Mac testing):
 | Linux | AppImage | appimagetool |
 | Android | `.APK` (engine itself + exported games) | cargo-apk / cargo-ndk |
 | Web | HTML (WASM game export) | wasm-pack / cargo build --target wasm32-unknown-unknown |
+| WebAssembly 64-bit | raw headless engine module (not a browser export) | `packaging/wasm64.sh` |
+
+## wasm64 — experimental headless target
+
+Run `./packaging/wasm64.sh` to build the engine library for
+`wasm64-unknown-unknown`. Rust currently has no prebuilt standard-library
+component for this target, so the script requires `rust-src` and builds the
+standard library with Cargo's `build-std` path. The resulting module uses a
+64-bit WebAssembly target, but this does **not** make it a browser/JavaScript
+Memory64 export: the existing wasm-bindgen HTML bridge and
+`packaging/html-wasm.sh` remain wasm32-only and unchanged.
+
+This target is the headless engine configuration (`--no-default-features`),
+not the desktop GPUI application. BYOK HTTP calls and native fTetWild process
+launching are unavailable on wasm64; the BYOK API returns an explicit
+unavailable error. This is a compile/build path, not a claim of runtime
+compatibility with current browsers or hosts.
+
+The raw module exports `stanbeyond_mem64_abi_version`,
+`stanbeyond_mem64_pointer_bits`, `stanbeyond_mem64_alloc`,
+`stanbeyond_mem64_free`, and `stanbeyond_mem64_step_scene_json`. The last
+function accepts a serialized `engine_core::Scene` and fixed-tick count,
+steps the engine's real physics session, then returns serialized scene JSON
+in a module-owned buffer. Pointer parameters and buffer lengths use wasm64
+pointer/`usize` width; returned buffers must be freed with the matching
+pointer and exact length. The ABI docs in `app/src/wasm64.rs` define safety
+requirements and status codes.
 
 ## UI split by platform (binding)
 
@@ -43,6 +70,7 @@ export packaging (done on desktop).
 - `packaging/appimage.sh` — AppImage build via appimagetool
 - `packaging/android-apk.sh` — cargo-apk build for `aarch64-linux-android`
 - `packaging/html-wasm.sh` — WASM game export build
+- `packaging/wasm64.sh` — experimental raw wasm64 headless engine build
 - `packaging/common.sh` — shared helpers (preset resolution, artifact reporting)
 - `packaging/preset_json` — see `crates/build-presets/examples/preset_json.rs`:
   the scripts resolve the preset through the build-presets crate and

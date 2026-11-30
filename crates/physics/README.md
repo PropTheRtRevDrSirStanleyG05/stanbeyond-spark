@@ -18,7 +18,8 @@ convenience wrapper is used under the hood (one per dimension).
 ## What is implemented (v0.1)
 
 - `PhysicsWorld` owns a Rapier 2D world **and** a Rapier 3D world.
-  `Sprite2d` objects step in 2D; `Model3d` / `Box3d` in 3D.
+  `Sprite2d` objects step in 2D; `Model3d` / `Box3d` in 3D. It can
+  also own tetrahedral Neo-Hookean FEM bodies keyed by scene-object id.
 - `PhysicsWorld::new()` / `::from_scene(&Scene)` / `::step(dt)` /
   `::step_tick()` / `::sync_to_scene(&mut Scene)`, plus
   `position_of` / `velocity_of` / `is_ccd_enabled` / `is_static` /
@@ -47,6 +48,38 @@ convenience wrapper is used under the hood (one per dimension).
   physics disabled, or kinds Light / Camera / Text, get no body.
 - Gravity configurable via `set_gravity(Vec3)`; default Earth
   `(0, -9.81, 0)` on Y.
+- FEM integration: `add_tetrahedral_body(id, body)` validates and owns a
+  volumetric body; each Rapier 3D substep advances the custom Neo-Hookean
+  solver and synchronizes a zero-elasticity Rapier soft-body proxy for
+  two-way rigid/deformable contact. Only contact-induced position and
+  velocity changes are transferred back; FEM remains the sole source of
+  elasticity and gravity. Use `deformed_surface_mesh(id)` for current CPU
+  geometry, and `tetrahedral_body_step_error(id)` for a rejected update.
+- Verlet contact helpers: `step_verlet_with_contacts(particles, constraints,
+  params, particle_radius)` keeps the original one-way projection behavior.
+  `step_verlet_with_two_way_contacts(particles, constraints, params,
+  particle_radius, particle_masses)` additionally exchanges frictionless,
+  zero-restitution normal impulses with dynamic 3D rigid bodies. Supply one
+  positive mass in kilograms per particle; off-center contacts transfer torque
+  as well as linear impulse. Both helpers should be called after stepping
+  `PhysicsWorld` so the broad phase is current.
+- `add_tetrahedral_surface(id, positions, triangles, material)` provides
+  an exact centroid fan for closed convex triangle surfaces.
+  `add_star_shaped_tetrahedral_surface(id, positions, triangles,
+  interior_point, material)` preserves every input facet as an exact
+  boundary constraint for a closed, connected, genus-zero surface visible
+  from the supplied kernel point. It validates winding, manifold topology,
+  degeneracy, triangle intersections, and positive tetrahedron volumes; the
+  regression suite demonstrates one concave roof-dent case. For a non-star-
+  shaped shell, `TetrahedralBody::from_convex_cells(...)` supports a caller-
+  supplied conforming decomposition into closed convex cells; pass the
+  resulting body to `add_tetrahedral_body`. Its C-prism regression verifies
+  exact exterior facets, non-overlap, and volume. General automatic PLC
+  tetrahedralization remains unsupported; cavities, handles, non-manifold
+  boundaries, and nonconforming interfaces are rejected, not approximated.
+- Rollback snapshots include FEM node state, Rapier contact-proxy state,
+  and proxy handles, and validate their IDs/topology before restoring the
+  serialized Rapier worlds.
 - Multiple dispatch: `collision_handler_name(a, b)` and
   `default_collision_registry()` register **all 15 pairs** of the 5
   shapes (minimum required: `(Sphere,Box)`, `(Sphere,Sphere)`,
@@ -166,11 +199,22 @@ are what actually simulates.
   per spec §2 / §6.
 - No joints, character controllers, sensors, or raycasts yet. Those are
   additive on top of this wrapper.
+- General automatic constrained tetrahedralization for arbitrary non-star-
+  shaped surfaces is not implemented. Non-star-shaped inputs are supported
+  when the caller supplies a conforming convex-cell decomposition; the exact
+  centroid fan handles closed convex surfaces, and the explicit-kernel fan
+  handles closed genus-zero star-shaped surfaces, including the tested
+  concave roof-dent case. The separate Verlet cloth/rope solver retains its
+  one-way projection helper and also offers a mass-aware two-way contact
+  method for dynamic rigid bodies.
 
 ## Tests
 
-`CARGO_BUILD_JOBS=1 cargo test -p physics` — **21 unit tests + 1 doc
-test, all passing** (13 pre-existing + 8 new auto-collider tests), all
+`CARGO_BUILD_JOBS=1 cargo test -p physics` — **45 unit tests + 1 doc
+test, all passing**, including FEM ownership, gravity stepping, unique ids,
+surface extraction, convex and star-shaped concave surface insertion,
+Rapier soft-body contact and
+proxy removal, Verlet node projection, snapshot restoration, and auto-collider behavior, all
 with real assertions against the live Rapier simulation (see
 `src/lib.rs`):
 3D + 2D box drops landing at rest, statics never moving, zero-gravity

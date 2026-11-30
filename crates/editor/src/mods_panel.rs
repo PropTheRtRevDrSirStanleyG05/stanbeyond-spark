@@ -116,11 +116,17 @@ impl ModsPanelState {
     /// (by mod name); newly detected native mods start disabled
     /// (never auto-run — see module docs).
     pub fn rescan(&mut self) {
-        let preserved: Vec<(String, bool)> = self
+        let preserved: Vec<(String, bool, bool)> = self
             .registry
             .entries
             .iter()
-            .map(|e| (e.manifest.name.clone(), e.manifest.enabled))
+            .map(|e| {
+                (
+                    e.manifest.name.clone(),
+                    e.manifest.enabled,
+                    e.manifest.requires_opt_in(),
+                )
+            })
             .collect();
         self.registry = ModRegistry::new();
         self.scan_errors.clear();
@@ -128,7 +134,17 @@ impl ModsPanelState {
         for root in self.roots.clone() {
             self.scan_root(&root);
         }
-        for (name, enabled) in preserved {
+        for (name, enabled, was_native) in preserved {
+            if enabled
+                && !was_native
+                && self
+                    .registry
+                    .entries
+                    .iter()
+                    .any(|entry| entry.manifest.name == name && entry.manifest.requires_opt_in())
+            {
+                continue;
+            }
             self.registry.set_enabled(&name, enabled);
         }
     }
@@ -662,6 +678,28 @@ mod tests {
             .find(|e| e.manifest.name == "Coin Pack")
             .unwrap();
         assert!(!coin.manifest.enabled, "toggle must survive rescan");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rescan_does_not_transfer_enabled_safe_toggle_to_native_mod() {
+        let root = tmp_root("rescan-native-upgrade");
+        let manifest_path = root.join("mods/example/manifest.json");
+        write(&manifest_path, &json_manifest("Example"));
+        let mut panel = ModsPanelState::new(vec![root.clone()]);
+        assert!(panel.entries()[0].manifest.enabled);
+
+        write(&manifest_path, &native_manifest("Example"));
+        panel.rescan();
+
+        let native = panel
+            .entries()
+            .iter()
+            .find(|entry| entry.manifest.name == "Example")
+            .expect("replacement native mod should be detected");
+        assert!(native.manifest.requires_opt_in());
+        assert!(!native.manifest.enabled);
+        assert!(panel.registry.enabled_native().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

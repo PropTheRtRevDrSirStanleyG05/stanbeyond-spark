@@ -18,10 +18,6 @@ use serde::{Deserialize, Serialize};
 /// A 3-component vector (world space).
 pub type Vec3 = [f32; 3];
 
-fn sub(a: Vec3, b: Vec3) -> Vec3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
 fn dot(a: Vec3, b: Vec3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -34,16 +30,38 @@ fn cross(a: Vec3, b: Vec3) -> Vec3 {
     ]
 }
 
-fn length(a: Vec3) -> f32 {
-    dot(a, a).sqrt()
+fn distance_and_direction(a: Vec3, b: Vec3) -> (f32, Vec3) {
+    let delta = [
+        f64::from(a[0]) - f64::from(b[0]),
+        f64::from(a[1]) - f64::from(b[1]),
+        f64::from(a[2]) - f64::from(b[2]),
+    ];
+    let distance = delta[0].hypot(delta[1]).hypot(delta[2]);
+    let direction = if distance == 0.0 {
+        [0.0; 3]
+    } else {
+        delta.map(|component| (component / distance) as f32)
+    };
+    (distance.min(f64::from(f32::MAX)) as f32, direction)
 }
 
 fn normalize(a: Vec3) -> Vec3 {
-    let l = length(a);
-    if l < 1e-9 {
-        [0.0, 0.0, 0.0]
+    if a.iter().any(|component| !component.is_finite()) {
+        return [0.0; 3];
+    }
+    let scale = a
+        .iter()
+        .map(|component| component.abs())
+        .fold(0.0_f32, f32::max);
+    if scale == 0.0 {
+        return [0.0; 3];
+    }
+    let scaled = a.map(|component| component / scale);
+    let scaled_length = dot(scaled, scaled).sqrt();
+    if scale < 1e-9 / scaled_length {
+        [0.0; 3]
     } else {
-        [a[0] / l, a[1] / l, a[2] / l]
+        scaled.map(|component| component / scaled_length)
     }
 }
 
@@ -59,7 +77,11 @@ pub struct Listener {
 
 impl Default for Listener {
     fn default() -> Self {
-        Self { position: [0.0, 0.0, 0.0], forward: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0] }
+        Self {
+            position: [0.0, 0.0, 0.0],
+            forward: [0.0, 0.0, -1.0],
+            up: [0.0, 1.0, 0.0],
+        }
     }
 }
 
@@ -99,12 +121,7 @@ impl FalloffCurve {
     /// `max_distance` caps audibility (only Linear uses it as a
     /// hard cutoff; Inverse/Exponential fade toward 0 and are cut
     /// to exactly 0 beyond it).
-    pub fn attenuation(
-        self,
-        distance: f32,
-        reference_distance: f32,
-        max_distance: f32,
-    ) -> f32 {
+    pub fn attenuation(self, distance: f32, reference_distance: f32, max_distance: f32) -> f32 {
         let d = distance.max(0.0);
         let r = reference_distance.max(0.01);
         let m = max_distance.max(r);
@@ -168,7 +185,8 @@ impl SoundSource {
     }
 
     pub fn distance_to(&self, listener: &Listener) -> f32 {
-        length(sub(self.position, listener.position))
+        let safe_vec = |v: Vec3| v.map(|x| if x.is_finite() { x } else { 0.0 });
+        distance_and_direction(safe_vec(self.position), safe_vec(listener.position)).0
     }
 }
 
@@ -192,20 +210,52 @@ pub struct SourceMix {
 ///   ahead / behind / overhead. A source at the listener's exact
 ///   position pans centre.
 pub fn source_mix(source: &SoundSource, listener: &Listener) -> SourceMix {
-    let to_source = sub(source.position, listener.position);
-    let distance = length(to_source);
+    let safe_vec = |v: Vec3| v.map(|x| if x.is_finite() { x } else { 0.0 });
+    let position = safe_vec(source.position);
+    let listener_position = safe_vec(listener.position);
+    let (distance, direction) = distance_and_direction(position, listener_position);
     let volume = if source.omnidirectional {
-        source.base_volume.clamp(0.0, 1.0)
+        if source.base_volume.is_finite() {
+            source.base_volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     } else {
-        source.base_volume.clamp(0.0, 1.0)
-            * source.falloff.attenuation(distance, source.reference_distance, source.max_distance)
+        (if source.base_volume.is_finite() {
+            source.base_volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }) * source.falloff.attenuation(
+            distance,
+            if source.reference_distance.is_finite() {
+                source.reference_distance
+            } else {
+                1.0
+            },
+            if source.max_distance.is_finite() {
+                source.max_distance
+            } else {
+                50.0
+            },
+        )
     };
     let pan = if distance < 1e-6 {
         0.0
     } else {
-        dot(normalize(to_source), listener.right()).clamp(-1.0, 1.0)
+        dot(
+            direction,
+            normalize(cross(
+                normalize(safe_vec(listener.forward)),
+                normalize(safe_vec(listener.up)),
+            )),
+        )
+        .clamp(-1.0, 1.0)
     };
-    SourceMix { volume, pan, distance }
+    SourceMix {
+        volume,
+        pan,
+        distance,
+    }
 }
 
 // ----------------------------------------------------------- reverb
@@ -221,7 +271,10 @@ pub struct ReverbParams {
 
 impl Default for ReverbParams {
     fn default() -> Self {
-        Self { decay_seconds: 1.2, wet_level: 0.4 }
+        Self {
+            decay_seconds: 1.2,
+            wet_level: 0.4,
+        }
     }
 }
 
@@ -252,9 +305,14 @@ pub fn reverb_for(source_position: Vec3, zones: &[ReverbZone]) -> Option<&Reverb
 /// `wet = volume × wet_level`, `dry = volume × (1 − wet_level)`.
 /// With no zone (`None`), everything is dry.
 pub fn apply_reverb(volume: f32, zone: Option<&ReverbZone>) -> (f32, f32) {
+    let volume = if volume.is_finite() { volume } else { 0.0 };
     match zone {
         Some(z) => {
-            let wet = z.reverb.wet_level.clamp(0.0, 1.0);
+            let wet = if z.reverb.wet_level.is_finite() {
+                z.reverb.wet_level.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             (volume * (1.0 - wet), volume * wet)
         }
         None => (volume, 0.0),
@@ -273,13 +331,12 @@ pub struct SpatialMix {
     pub zone_name: Option<String>,
 }
 
-pub fn spatial_mix(
-    source: &SoundSource,
-    listener: &Listener,
-    zones: &[ReverbZone],
-) -> SpatialMix {
+pub fn spatial_mix(source: &SoundSource, listener: &Listener, zones: &[ReverbZone]) -> SpatialMix {
     let mix = source_mix(source, listener);
-    let zone = reverb_for(source.position, zones);
+    let zone = reverb_for(
+        source.position.map(|v| if v.is_finite() { v } else { 0.0 }),
+        zones,
+    );
     let (dry, wet) = apply_reverb(mix.volume, zone);
     SpatialMix {
         source: mix,
@@ -315,12 +372,32 @@ mod tests {
         // 45 degrees front-right: pan = sin(45 deg).
         let diag = SoundSource::new("d", [10.0, 0.0, -10.0]);
         let pan = source_mix(&diag, &l).pan;
-        assert!((pan - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5, "pan {pan}");
+        assert!(
+            (pan - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5,
+            "pan {pan}"
+        );
         // At the listener: centre, full volume.
         let here = SoundSource::new("h", [0.0, 0.0, 0.0]);
         let m = source_mix(&here, &l);
         assert_eq!(m.pan, 0.0);
         assert!((m.volume - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn large_finite_listener_orientation_preserves_rightward_pan() {
+        let listener = Listener {
+            position: [0.0; 3],
+            forward: [0.0, 0.0, -1.0e20],
+            up: [0.0, 1.0e20, 0.0],
+        };
+        let right = listener.right();
+        assert!((right[0] - 1.0).abs() < 1e-6);
+        assert!(right[1].abs() < 1e-6 && right[2].abs() < 1e-6);
+
+        let source = SoundSource::new("right", [10.0, 0.0, 0.0]);
+        let mix = source_mix(&source, &listener);
+        assert!((mix.pan - 1.0).abs() < 1e-6);
+        assert!(mix.pan.is_finite());
     }
 
     #[test]
@@ -365,7 +442,11 @@ mod tests {
         assert!((FalloffCurve::Exponential.attenuation(4.0, r, m) - 0.0625).abs() < 1e-6);
         // All three are full volume at/below the reference distance
         // and silent at/beyond max.
-        for curve in [FalloffCurve::Linear, FalloffCurve::Inverse, FalloffCurve::Exponential] {
+        for curve in [
+            FalloffCurve::Linear,
+            FalloffCurve::Inverse,
+            FalloffCurve::Exponential,
+        ] {
             assert_eq!(curve.attenuation(0.5, r, m), 1.0);
             assert_eq!(curve.attenuation(11.0, r, m), 0.0);
             assert_eq!(curve.attenuation(50.0, r, m), 0.0);
@@ -373,10 +454,13 @@ mod tests {
         // Exponential fades fastest, inverse middle, linear slowest
         // at the same mid distance.
         let d = 5.0;
-        assert!(FalloffCurve::Exponential.attenuation(d, r, m)
-            < FalloffCurve::Inverse.attenuation(d, r, m));
-        assert!(FalloffCurve::Inverse.attenuation(d, r, m)
-            < FalloffCurve::Linear.attenuation(d, r, m));
+        assert!(
+            FalloffCurve::Exponential.attenuation(d, r, m)
+                < FalloffCurve::Inverse.attenuation(d, r, m)
+        );
+        assert!(
+            FalloffCurve::Inverse.attenuation(d, r, m) < FalloffCurve::Linear.attenuation(d, r, m)
+        );
     }
 
     #[test]
@@ -385,7 +469,10 @@ mod tests {
             name: "cave".into(),
             center: [0.0, 0.0, -10.0],
             half_extents: [5.0, 5.0, 5.0],
-            reverb: ReverbParams { decay_seconds: 2.5, wet_level: 0.6 },
+            reverb: ReverbParams {
+                decay_seconds: 2.5,
+                wet_level: 0.6,
+            },
         };
         let zones = [cave];
         // Inside the zone: wet split 60/40.
@@ -409,7 +496,10 @@ mod tests {
             name: "hall".into(),
             center: [0.0, 0.0, -10.0],
             half_extents: [10.0, 10.0, 10.0],
-            reverb: ReverbParams { decay_seconds: 1.0, wet_level: 0.2 },
+            reverb: ReverbParams {
+                decay_seconds: 1.0,
+                wet_level: 0.2,
+            },
         };
         let both = [zones[0].clone(), hall];
         assert_eq!(reverb_for([0.0, 0.0, -10.0], &both).unwrap().name, "cave");
@@ -431,5 +521,62 @@ mod tests {
         // Falloff enum serialises as snake_case.
         let json = serde_json::to_string(&FalloffCurve::Exponential).unwrap();
         assert_eq!(json, "\"exponential\"");
+    }
+    #[test]
+    fn source_mix_sanitizes_non_finite_inputs() {
+        let mut source = SoundSource::new("bad", [f32::NAN, f32::INFINITY, -2.0]);
+        source.base_volume = f32::NAN;
+        source.reference_distance = f32::NAN;
+        let listener = Listener {
+            position: [f32::NAN, 0.0, 0.0],
+            forward: [f32::INFINITY, 0.0, -1.0],
+            up: [0.0, f32::NAN, 0.0],
+        };
+        let mix = source_mix(&source, &listener);
+        assert!(mix.volume.is_finite() && mix.pan.is_finite() && mix.distance.is_finite());
+        let split = apply_reverb(f32::NAN, None);
+        assert!(split.0.is_finite() && split.1.is_finite());
+    }
+
+    #[test]
+    fn source_mix_saturates_extreme_finite_distance() {
+        let source = SoundSource::new("extreme", [f32::MAX, 0.0, 0.0]);
+        let mix = source_mix(&source, &Listener::default());
+        assert!(mix.volume.is_finite());
+        assert!(mix.pan.is_finite());
+        assert!(mix.distance.is_finite());
+        assert_eq!(mix.distance, f32::MAX);
+    }
+
+    #[test]
+    fn distance_to_uses_overflow_resistant_distance() {
+        let source = SoundSource::new("extreme", [1.0e20, 0.0, 0.0]);
+        let distance = source.distance_to(&Listener::default());
+        assert!(distance.is_finite());
+        assert_eq!(distance, 1.0e20);
+
+        let farthest = SoundSource::new("farthest", [f32::MAX, f32::MAX, 0.0]);
+        assert_eq!(farthest.distance_to(&Listener::default()), f32::MAX);
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+
+    #[test]
+    fn non_finite_reverb_wet_level_is_sanitized() {
+        let zone = ReverbZone {
+            name: "bad-zone".into(),
+            center: [0.0, 0.0, 0.0],
+            half_extents: [1.0, 1.0, 1.0],
+            reverb: ReverbParams {
+                decay_seconds: 1.0,
+                wet_level: f32::NAN,
+            },
+        };
+        let (dry, wet) = apply_reverb(1.0, Some(&zone));
+        assert!(dry.is_finite() && wet.is_finite());
+        assert_eq!((dry, wet), (1.0, 0.0));
     }
 }

@@ -31,19 +31,21 @@
 //! * Object list: tap a row to select the object.
 //! * Inspector: tap a checkbox to toggle it; tap a dropdown to
 //!   cycle to the next option (the full option list sheet is a
-//!   later phase — cycling is the v0.1 touch behaviour). Includes
-//!   the auto-collider checkbox + collider override dropdown, the
-//!   lighting quality dropdown and the frame-gen dropdown (the last
-//!   two are scene-level; they work even with no object selected).
+//!   later phase — cycling is the v0.1 touch behaviour). Camera
+//!   controls include active-camera selection, a projection dropdown,
+//!   and a minus/plus stepper for the active projection's numeric value.
+//!   The inspector also includes the auto-collider checkbox
+//!   + collider override dropdown, lighting-quality dropdown and
+//!   frame-gen dropdown (the last two are scene-level).
 //! * Event sheet: tap a When / If / Do cell to cycle that field;
 //!   tap the enabled checkbox to toggle the row.
 //! * Mods: tap a row to toggle enable/disable. Native mods follow
 //!   the same trust flow as desktop: enabling one returns
 //!   `NeedsNativeConfirmation` instead of toggling.
-//! * Chat: message list + input row + Send (44dp). Tapping Send
-//!   returns `ChatSendRequested`; the shell owns the input text and
-//!   the `ChatSession` (not Clone, so it cannot live in this UI
-//!   state) and calls `chat.send(editor, &input)` itself.
+//! * Chat: message list + input row + Send (44dp). Android's app loop
+//!   owns the non-Clone `ChatSession`; this UI keeps only the editable
+//!   text buffer. Balance suggestions are rendered as readable,
+//!   unchecked review rows with an Apply checked action.
 //! * Bindings: action rows; tap a row to select it, tap again (or
 //!   the remap cell) to start listening, then tap an available
 //!   input chip to capture it. Use `handle_tap_with_bindings`
@@ -62,10 +64,9 @@
 //! * Scene view: tap does nothing in v0.1 (object picking by tap
 //!   is a later phase).
 //!
-//! Text is NOT rendered in v0.1: the GPU frame draws panel
-//! backgrounds, tab highlights, row fills and control swatches as
-//! coloured rects; glyph rendering (font atlas) is a later phase.
-//! Layout reserves the space text will occupy.
+//! Most panels remain rect-only in v0.1. The chat panel additionally
+//! uses a small bitmap font rendered as overlay rects so messages,
+//! balance values, rationale, status and input are readable.
 
 use crate::bindings::BindingsMenuState;
 use crate::catalog::{
@@ -76,7 +77,15 @@ use crate::catalog::{
 use crate::mods_panel::EnableOutcome;
 use crate::script_panel::ScriptPanelState;
 use crate::state::EditorState;
-use engine_core::{FrameGenMode, MaterialKind, ObjectKind, QualityMode};
+use engine_core::{CameraProjection, FrameGenMode, MaterialKind, ObjectKind, QualityMode};
+
+#[path = "android_chat_ui.rs"]
+mod android_chat_ui;
+pub use android_chat_ui::{
+    handle_tap_with_chat, send_chat_with_session, ui_overlay_rects_with_chat,
+};
+#[cfg(feature = "android-ui")]
+pub use android_chat_ui::{present_android_frame_with_chat, render_android_frame_with_chat};
 
 /// Minimum touch target size (dp), per platform guidance.
 /// All interactive rects in the layout are at least this big.
@@ -267,11 +276,17 @@ impl AndroidLayout {
 
     /// Inspector control rects for the currently selected object.
     /// Each row is 48dp tall: label on the left, control on the
-    /// right (checkbox square or dropdown swatch, >= 44dp).
+    /// right (checkbox, dropdown, or a two-button stepper).
     pub fn inspector_controls(&self) -> Vec<InspectorControl> {
+        self.inspector_controls_for_camera(false)
+    }
+
+    /// Inspector controls with camera controls included only when the
+    /// selected object is a Camera.
+    pub fn inspector_controls_for_camera(&self, selected_is_camera: bool) -> Vec<InspectorControl> {
         let row_h = LIST_ROW_DP * self.density;
         let min = self.min_tap_px();
-        let control_w = (self.content.w * 0.5).max(min);
+        let control_w = (self.content.w * 0.5).max(min * 2.0);
         let mk = |i: usize, id: &'static str, kind: ControlKind| InspectorControl {
             id,
             kind,
@@ -287,6 +302,14 @@ impl AndroidLayout {
             mk(1, "kind", ControlKind::Dropdown),
         ];
         let mut i = 2;
+        if selected_is_camera {
+            controls.push(mk(i, "active_camera", ControlKind::Checkbox));
+            i += 1;
+            controls.push(mk(i, "camera_projection", ControlKind::Dropdown));
+            i += 1;
+            controls.push(mk(i, "camera_projection_value", ControlKind::Stepper));
+            i += 1;
+        }
         for b in BEHAVIOUR_OPTIONS {
             controls.push(mk(i, behaviour_id(b.value), ControlKind::Checkbox));
             i += 1;
@@ -322,6 +345,27 @@ impl AndroidLayout {
         i += 1;
         controls.push(mk(i, "ai_balance", ControlKind::Checkbox));
         controls
+    }
+
+    /// Split a camera value stepper into left/decrease and right/increase
+    /// touch targets. The inspector control is at least two minimum targets
+    /// wide, so each half remains >= 44dp.
+    pub fn stepper_button_rects(&self, rect: PxRect) -> (PxRect, PxRect) {
+        let half = rect.w * 0.5;
+        (
+            PxRect {
+                x: rect.x,
+                y: rect.y,
+                w: half,
+                h: rect.h,
+            },
+            PxRect {
+                x: rect.x + half,
+                y: rect.y,
+                w: rect.w - half,
+                h: rect.h,
+            },
+        )
     }
 
     /// Chat message rows (one 48dp row per message, newest last)
@@ -573,6 +617,7 @@ pub struct InspectorControl {
 pub enum ControlKind {
     Checkbox,
     Dropdown,
+    Stepper,
 }
 
 /// The four touch cells of one event row.
@@ -589,6 +634,9 @@ pub struct EventRowCells {
 pub struct AndroidUiState {
     pub panel: AndroidPanel,
     pub layout: AndroidLayout,
+    chat_input: String,
+    chat_input_focused: bool,
+    chat_status: String,
 }
 
 impl AndroidUiState {
@@ -596,11 +644,61 @@ impl AndroidUiState {
         Self {
             panel: AndroidPanel::Viewport2d,
             layout: AndroidLayout::compute(screen_w_px, screen_h_px, density),
+            chat_input: String::new(),
+            chat_input_focused: false,
+            chat_status: String::new(),
         }
     }
 
     pub fn switch_panel(&mut self, panel: AndroidPanel) {
         self.panel = panel;
+    }
+
+    /// Current Android chat input text.
+    pub fn chat_input(&self) -> &str {
+        &self.chat_input
+    }
+
+    /// Whether the chat input currently owns keyboard input.
+    pub fn chat_input_focused(&self) -> bool {
+        self.chat_input_focused
+    }
+
+    /// Move keyboard focus into the Android chat input.
+    pub fn focus_chat_input(&mut self) {
+        self.chat_input_focused = true;
+    }
+
+    /// Remove keyboard focus without discarding the draft text.
+    pub fn blur_chat_input(&mut self) {
+        self.chat_input_focused = false;
+    }
+
+    /// Add text delivered by the Android keyboard while the chat
+    /// input is focused.
+    pub fn push_chat_input(&mut self, text: &str) {
+        if self.chat_input_focused {
+            self.chat_input.push_str(text);
+            self.chat_status.clear();
+        }
+    }
+
+    /// Remove the final Unicode scalar value from the chat input.
+    pub fn backspace_chat_input(&mut self) {
+        if self.chat_input_focused {
+            self.chat_input.pop();
+        }
+    }
+
+    /// Clear the input after a successfully handled send.
+    pub fn clear_chat_input(&mut self) {
+        self.chat_input.clear();
+        self.chat_input_focused = false;
+    }
+
+    /// User-visible status for the chat panel (send/apply outcome).
+    pub fn set_chat_status(&mut self, status: impl Into<String>) {
+        self.chat_status = status.into();
     }
 }
 
@@ -616,15 +714,46 @@ pub enum TapOutcome {
         field: &'static str,
         value: String,
     },
+    /// A camera's active projection value changed through its stepper.
+    CameraProjectionValueChanged {
+        property: &'static str,
+        value: f32,
+    },
     /// A native mod needs the trust warning + explicit confirmation
     /// before it can be enabled.
     NeedsNativeConfirmation {
         name: String,
         warning: String,
     },
-    /// The chat Send button was tapped. The shell owns the input
-    /// text + ChatSession and calls `chat.send(editor, &input)`.
+    /// The chat Send button was tapped; the platform app submits the
+    /// draft through its shared ChatSession.
     ChatSendRequested,
+    /// The shared chat session accepted the message and produced a
+    /// turn. The reply remains available in the message list.
+    ChatSent {
+        reply: String,
+    },
+    /// Sending through the shared session failed; the draft remains
+    /// available for correction or retry.
+    ChatSendFailed {
+        message: String,
+    },
+    /// The Android chat input was focused; the platform app should
+    /// show its software keyboard.
+    ChatInputFocused,
+    /// A user's tap changed one unchecked balance suggestion.
+    BalanceSuggestionToggled {
+        index: usize,
+        accepted: bool,
+    },
+    /// The user explicitly applied the checked balance suggestions.
+    BalanceApplied {
+        summary: String,
+    },
+    /// Applying checked suggestions was blocked or failed.
+    BalanceApplyFailed {
+        message: String,
+    },
     /// A bindings action row was selected.
     BindingSelected(String),
     /// A bindings remap started listening for the next input.
@@ -1126,7 +1255,10 @@ fn handle_inspector_tap(
     if editor.selected_object().is_none() {
         return TapOutcome::NoOp;
     }
-    for control in ui.layout.inspector_controls() {
+    let selected_is_camera = editor
+        .selected_object()
+        .is_some_and(|object| object.kind == ObjectKind::Camera);
+    for control in ui.layout.inspector_controls_for_camera(selected_is_camera) {
         if !control.rect.contains(x, y) {
             continue;
         }
@@ -1178,6 +1310,60 @@ fn handle_inspector_tap(
                     }
                 } else {
                     TapOutcome::NoOp
+                }
+            }
+            "active_camera" => {
+                let active = editor.selected_camera_is_active();
+                if editor.set_selected_camera_active(!active).is_ok() {
+                    TapOutcome::Toggled(format!("active scene camera = {}", !active))
+                } else {
+                    TapOutcome::NoOp
+                }
+            }
+            "camera_projection" => {
+                let current = editor
+                    .selected_object()
+                    .and_then(|object| object.camera_settings)
+                    .unwrap_or_default()
+                    .projection;
+                let next = match current {
+                    CameraProjection::Perspective => "orthographic",
+                    CameraProjection::Orthographic => "perspective",
+                };
+                if editor.set_selected_camera_projection(next).is_ok() {
+                    TapOutcome::Cycled {
+                        field: "camera_projection",
+                        value: next.to_string(),
+                    }
+                } else {
+                    TapOutcome::NoOp
+                }
+            }
+            "camera_projection_value" => {
+                let (decrease, increase) = ui.layout.stepper_button_rects(control.rect);
+                let increasing = if increase.contains(x, y) {
+                    true
+                } else if decrease.contains(x, y) {
+                    false
+                } else {
+                    return TapOutcome::NoOp;
+                };
+                match editor.step_selected_camera_projection_value(increasing) {
+                    Ok(value) => {
+                        let projection = editor
+                            .selected_object()
+                            .and_then(|object| object.camera_settings)
+                            .unwrap_or_default()
+                            .projection;
+                        TapOutcome::CameraProjectionValueChanged {
+                            property: match projection {
+                                CameraProjection::Perspective => "vertical_fov_degrees",
+                                CameraProjection::Orthographic => "orthographic_height",
+                            },
+                            value,
+                        }
+                    }
+                    Err(_) => TapOutcome::NoOp,
                 }
             }
             "physics_enabled" => {
@@ -1357,11 +1543,12 @@ pub fn ui_overlay_rects(ui: &AndroidUiState, editor: &EditorState) -> Vec<PxRect
         }
         AndroidPanel::Inspector => {
             if let Some(obj) = editor.selected_object() {
-                for c in l.inspector_controls() {
+                for c in l.inspector_controls_for_camera(obj.kind == ObjectKind::Camera) {
                     let on = match c.id {
                         "visible" => obj.visible,
                         "physics_enabled" => obj.physics.enabled,
                         "auto_collider" => obj.auto_collider.enabled,
+                        "active_camera" => editor.selected_camera_is_active(),
                         "behaviour_platformer" => obj.behaviours.platformer,
                         "behaviour_top_down_movement" => obj.behaviours.top_down_movement,
                         "behaviour_draggable" => obj.behaviours.draggable,
@@ -1385,8 +1572,63 @@ pub fn ui_overlay_rects(ui: &AndroidUiState, editor: &EditorState) -> Vec<PxRect
                                 }
                             }
                             ControlKind::Dropdown => colours::DROPDOWN,
+                            ControlKind::Stepper => colours::DROPDOWN,
                         },
                     });
+                    if c.id == "camera_projection" {
+                        let settings = obj.camera_settings.unwrap_or_default();
+                        let label = match settings.projection {
+                            CameraProjection::Perspective => "PROJ: PERSPECTIVE",
+                            CameraProjection::Orthographic => "PROJ: ORTHO",
+                        };
+                        let density = l.density;
+                        android_chat_ui::push_text(
+                            &mut rects,
+                            label,
+                            l.content.x + 8.0 * density,
+                            c.rect.y + (c.rect.h - 10.0 * density) * 0.5,
+                            (c.rect.x - l.content.x - 16.0 * density).max(0.0),
+                            density,
+                            [0.90, 0.92, 0.97, 1.0],
+                        );
+                    }
+                    if c.id == "camera_projection_value" {
+                        let settings = obj.camera_settings.unwrap_or_default();
+                        let label = match settings.projection {
+                            CameraProjection::Perspective => {
+                                format!("FOV {:.1} DEG", settings.vertical_fov_degrees)
+                            }
+                            CameraProjection::Orthographic => {
+                                format!("HEIGHT {:.2} U", settings.orthographic_height)
+                            }
+                        };
+                        let density = l.density;
+                        let (decrease, increase) = l.stepper_button_rects(c.rect);
+                        for (button, glyph) in [(decrease, "-"), (increase, "+")] {
+                            rects.push(PxRectColour {
+                                rect: button,
+                                colour: colours::DROPDOWN,
+                            });
+                            android_chat_ui::push_text(
+                                &mut rects,
+                                glyph,
+                                button.x + (button.w - 6.0 * density) * 0.5,
+                                button.y + (button.h - 10.0 * density) * 0.5,
+                                button.w,
+                                density,
+                                [0.96, 0.97, 1.0, 1.0],
+                            );
+                        }
+                        android_chat_ui::push_text(
+                            &mut rects,
+                            &label,
+                            l.content.x + 8.0 * density,
+                            c.rect.y + (c.rect.h - 10.0 * density) * 0.5,
+                            (c.rect.x - l.content.x - 16.0 * density).max(0.0),
+                            density,
+                            [0.90, 0.92, 0.97, 1.0],
+                        );
+                    }
                 }
             } else {
                 // No selection: still draw the scene-level controls
@@ -1399,10 +1641,7 @@ pub fn ui_overlay_rects(ui: &AndroidUiState, editor: &EditorState) -> Vec<PxRect
                             colour: colours::DROPDOWN,
                         });
                     }
-                    if c.id == "ai_enabled"
-                        || c.id == "ai_playtest"
-                        || c.id == "ai_balance"
-                    {
+                    if c.id == "ai_enabled" || c.id == "ai_playtest" || c.id == "ai_balance" {
                         let on = match c.id {
                             "ai_enabled" => editor.ai_assist.ai_enabled,
                             "ai_playtest" => editor.ai_assist.playtest_enabled,
@@ -1541,9 +1780,7 @@ pub fn ui_overlay_rects(ui: &AndroidUiState, editor: &EditorState) -> Vec<PxRect
                         .iter()
                         .enumerate()
                     {
-                        let set = editor
-                            .scripts_panel
-                            .has_breakpoint(&key, i + 1);
+                        let set = editor.scripts_panel.has_breakpoint(&key, i + 1);
                         rects.push(PxRectColour {
                             rect: *cell,
                             colour: if set {
@@ -1586,6 +1823,200 @@ pub struct PxRectColour {
     pub colour: [f32; 4],
 }
 
+#[cfg(feature = "android-ui")]
+fn script_draw_overlay(
+    editor: &EditorState,
+    visible: bool,
+) -> anyhow::Result<Vec<renderer::vector_path::UiPath>> {
+    const CUBIC_BEZIER_SEGMENTS: usize = 64;
+    let max_coordinate = scripting::draw::MAX_SCRIPT_DRAW_COORDINATE;
+    let clamp_coordinate = |value: f32| value.clamp(-max_coordinate, max_coordinate);
+    let sample_cubic =
+        |from: [f32; 2], control1: [f32; 2], control2: [f32; 2], to: [f32; 2], t: f32| {
+            let u = 1.0 - t;
+            let u2 = u * u;
+            let t2 = t * t;
+            [
+                u2 * u * from[0]
+                    + 3.0 * u2 * t * control1[0]
+                    + 3.0 * u * t2 * control2[0]
+                    + t2 * t * to[0],
+                u2 * u * from[1]
+                    + 3.0 * u2 * t * control1[1]
+                    + 3.0 * u * t2 * control2[1]
+                    + t2 * t * to[1],
+            ]
+        };
+    let mut paths = Vec::new();
+    if !visible {
+        return Ok(paths);
+    }
+    for command in &editor.script_draw_commands {
+        match command {
+            scripting::ScriptDrawCommand::Rect {
+                x,
+                y,
+                width,
+                height,
+                colour,
+            } => paths.push(
+                renderer::vector_path::UiPath::builder(*colour)
+                    .move_to(*x, *y)
+                    .line_to(*x + *width, *y)
+                    .line_to(*x + *width, *y + *height)
+                    .line_to(*x, *y + *height)
+                    .close()
+                    .build()?,
+            ),
+            scripting::ScriptDrawCommand::Circle {
+                x,
+                y,
+                radius,
+                colour,
+            } => {
+                const CIRCLE_KAPPA: f32 = 0.552_284_8;
+                let point_on_circle = |dx: f32, dy: f32| [*x + dx * *radius, *y + dy * *radius];
+                paths.push(
+                    renderer::vector_path::UiPath::builder(*colour)
+                        .move_to(point_on_circle(1.0, 0.0)[0], point_on_circle(1.0, 0.0)[1])
+                        .cubic_to(
+                            point_on_circle(1.0, CIRCLE_KAPPA),
+                            point_on_circle(CIRCLE_KAPPA, 1.0),
+                            point_on_circle(0.0, 1.0),
+                        )
+                        .cubic_to(
+                            point_on_circle(-CIRCLE_KAPPA, 1.0),
+                            point_on_circle(-1.0, CIRCLE_KAPPA),
+                            point_on_circle(-1.0, 0.0),
+                        )
+                        .cubic_to(
+                            point_on_circle(-1.0, -CIRCLE_KAPPA),
+                            point_on_circle(-CIRCLE_KAPPA, -1.0),
+                            point_on_circle(0.0, -1.0),
+                        )
+                        .cubic_to(
+                            point_on_circle(CIRCLE_KAPPA, -1.0),
+                            point_on_circle(1.0, -CIRCLE_KAPPA),
+                            point_on_circle(1.0, 0.0),
+                        )
+                        .close()
+                        .build()?,
+                );
+            }
+            scripting::ScriptDrawCommand::Line {
+                from,
+                to,
+                width,
+                colour,
+            } => {
+                // A straight stroke is a filled quad here so rectangles and
+                // lines remain in the exact order the script emitted them.
+                let dx = to[0] - from[0];
+                let dy = to[1] - from[1];
+                let scale = dx.abs().max(dy.abs());
+                let unit_length = (dx / scale).hypot(dy / scale);
+                let half_width = *width * 0.5;
+                let normal = [
+                    -(dy / scale) / unit_length * half_width,
+                    (dx / scale) / unit_length * half_width,
+                ];
+                let max_coordinate = scripting::draw::MAX_SCRIPT_DRAW_COORDINATE;
+                let clamp_coordinate = |value: f32| value.clamp(-max_coordinate, max_coordinate);
+                let point = |base: [f32; 2], direction: f32| {
+                    [
+                        clamp_coordinate(base[0] + normal[0] * direction),
+                        clamp_coordinate(base[1] + normal[1] * direction),
+                    ]
+                };
+                let [ax, ay] = point(*from, 1.0);
+                let [bx, by] = point(*to, 1.0);
+                let [cx, cy] = point(*to, -1.0);
+                let [dx, dy] = point(*from, -1.0);
+                paths.push(
+                    renderer::vector_path::UiPath::builder(*colour)
+                        .move_to(ax, ay)
+                        .line_to(bx, by)
+                        .line_to(cx, cy)
+                        .line_to(dx, dy)
+                        .close()
+                        .build()?,
+                );
+            }
+            scripting::ScriptDrawCommand::CubicBezier {
+                from,
+                control1,
+                control2,
+                to,
+                width,
+                colour,
+            } => {
+                // Build one filled outline from samples of the cubic stroke.
+                // Keeping it in the same UiPath vector as rectangles/lines
+                // preserves script emission order on the Android overlay.
+                let half_width = *width * 0.5;
+                let samples: Vec<[f32; 2]> = (0..=CUBIC_BEZIER_SEGMENTS)
+                    .map(|index| {
+                        sample_cubic(
+                            *from,
+                            *control1,
+                            *control2,
+                            *to,
+                            index as f32 / CUBIC_BEZIER_SEGMENTS as f32,
+                        )
+                    })
+                    .collect();
+                let mut left = Vec::with_capacity(samples.len());
+                let mut right = Vec::with_capacity(samples.len());
+                for (index, sample) in samples.iter().enumerate() {
+                    let t = index as f32 / CUBIC_BEZIER_SEGMENTS as f32;
+                    let u = 1.0 - t;
+                    let mut tangent = [
+                        3.0 * u * u * (control1[0] - from[0])
+                            + 6.0 * u * t * (control2[0] - control1[0])
+                            + 3.0 * t * t * (to[0] - control2[0]),
+                        3.0 * u * u * (control1[1] - from[1])
+                            + 6.0 * u * t * (control2[1] - control1[1])
+                            + 3.0 * t * t * (to[1] - control2[1]),
+                    ];
+                    let mut tangent_length = tangent[0].hypot(tangent[1]);
+                    if tangent_length <= f32::EPSILON {
+                        let previous = samples[index.saturating_sub(1)];
+                        let next = samples[(index + 1).min(samples.len() - 1)];
+                        tangent = [next[0] - previous[0], next[1] - previous[1]];
+                        tangent_length = tangent[0].hypot(tangent[1]);
+                    }
+                    if tangent_length <= f32::EPSILON {
+                        tangent = [1.0, 0.0];
+                        tangent_length = 1.0;
+                    }
+                    let normal = [
+                        -tangent[1] / tangent_length * half_width,
+                        tangent[0] / tangent_length * half_width,
+                    ];
+                    left.push([
+                        clamp_coordinate(sample[0] + normal[0]),
+                        clamp_coordinate(sample[1] + normal[1]),
+                    ]);
+                    right.push([
+                        clamp_coordinate(sample[0] - normal[0]),
+                        clamp_coordinate(sample[1] - normal[1]),
+                    ]);
+                }
+                let mut builder =
+                    renderer::vector_path::UiPath::builder(*colour).move_to(left[0][0], left[0][1]);
+                for point in left.iter().skip(1) {
+                    builder = builder.line_to(point[0], point[1]);
+                }
+                for point in right.iter().rev() {
+                    builder = builder.line_to(point[0], point[1]);
+                }
+                paths.push(builder.close().build()?);
+            }
+        }
+    }
+    Ok(paths)
+}
+
 /// Render one Android UI frame headlessly: the scene (wgpu, via the
 /// `renderer` crate) with the UI chrome drawn on top as overlay
 /// rects. Requires the `android-ui` cargo feature.
@@ -1601,11 +2032,18 @@ pub fn render_android_frame(
 ) -> anyhow::Result<Vec<u8>> {
     let w = ui.layout.screen_w as u32;
     let h = ui.layout.screen_h as u32;
+    let paths = script_draw_overlay(
+        editor,
+        matches!(
+            ui.panel,
+            AndroidPanel::Viewport2d | AndroidPanel::Viewport3d
+        ),
+    )?;
     let rects: Vec<renderer::UiRect> = ui_overlay_rects(ui, editor)
         .iter()
         .map(|r| renderer::UiRect::new(r.rect.x, r.rect.y, r.rect.w, r.rect.h, r.colour))
         .collect();
-    renderer.render_to_image_with_overlay(&editor.scene, w, h, &rects)
+    renderer.render_to_image_with_paths_under_overlay(&editor.scene, w, h, &rects, &paths, &[])
 }
 
 /// Present one Android UI frame to a surface: the same scene + UI
@@ -1622,17 +2060,30 @@ pub fn present_android_frame(
     ui: &AndroidUiState,
     editor: &EditorState,
 ) -> anyhow::Result<bool> {
+    let paths = script_draw_overlay(
+        editor,
+        matches!(
+            ui.panel,
+            AndroidPanel::Viewport2d | AndroidPanel::Viewport3d
+        ),
+    )?;
     let rects: Vec<renderer::UiRect> = ui_overlay_rects(ui, editor)
         .iter()
         .map(|r| renderer::UiRect::new(r.rect.x, r.rect.y, r.rect.w, r.rect.h, r.colour))
         .collect();
-    renderer.render_presented(presenter, &editor.scene, &rects)
+    renderer.render_presented_with_paths_under_overlay(
+        presenter,
+        &editor.scene,
+        &rects,
+        &paths,
+        &[],
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::{example_scene, GameObject};
+    use engine_core::example_scene;
 
     fn editor() -> EditorState {
         EditorState::new(example_scene())
@@ -1718,7 +2169,10 @@ mod tests {
         let (x, y) = u.layout.tab_rects[0].center();
         handle_tap(&mut u, &mut ed, x, y);
         assert_eq!(ed.active_tab(), crate::tabs::EditorTab::Viewport2d);
-        assert_eq!((ed.tabs.viewport_2d.pan_x, ed.tabs.viewport_2d.pan_y), (30.0, 40.0));
+        assert_eq!(
+            (ed.tabs.viewport_2d.pan_x, ed.tabs.viewport_2d.pan_y),
+            (30.0, 40.0)
+        );
         assert_eq!(ed.tabs.viewport_2d.zoom, 1.25);
         // And the 3D orbit + Modeling query survived too.
         assert_eq!(ed.tabs.viewport_3d.yaw_deg, 65.0);
@@ -1787,6 +2241,167 @@ mod tests {
             }
         );
         assert_eq!(ed.selected_object().unwrap().kind, ObjectKind::Model3d);
+    }
+
+    #[test]
+    fn tap_camera_inspector_selects_and_clears_active_scene_camera() {
+        let mut u = ui();
+        let mut ed = editor();
+        ed.add_object(engine_core::GameObject::camera_object(
+            "camera-1", "Camera 1",
+        ))
+        .unwrap();
+        ed.select_object(Some("camera-1")).unwrap();
+        u.switch_panel(AndroidPanel::Inspector);
+
+        let control = u
+            .layout
+            .inspector_controls_for_camera(true)
+            .into_iter()
+            .find(|control| control.id == "active_camera")
+            .unwrap();
+        let (x, y) = control.rect.center();
+        assert!(matches!(
+            handle_tap(&mut u, &mut ed, x, y),
+            TapOutcome::Toggled(_)
+        ));
+        assert_eq!(ed.scene.active_camera_id.as_deref(), Some("camera-1"));
+        assert!(matches!(
+            handle_tap(&mut u, &mut ed, x, y),
+            TapOutcome::Toggled(_)
+        ));
+        assert_eq!(ed.scene.active_camera_id, None);
+        assert!(!u
+            .layout
+            .inspector_controls_for_camera(false)
+            .iter()
+            .any(|control| control.id == "active_camera"));
+    }
+
+    #[test]
+    fn tap_camera_inspector_cycles_projection_and_hides_control_for_other_objects() {
+        let mut u = ui();
+        let mut ed = editor();
+        ed.add_object(engine_core::GameObject::camera_object(
+            "camera-1", "Camera 1",
+        ))
+        .unwrap();
+        ed.select_object(Some("camera-1")).unwrap();
+        u.switch_panel(AndroidPanel::Inspector);
+
+        let control = u
+            .layout
+            .inspector_controls_for_camera(true)
+            .into_iter()
+            .find(|control| control.id == "camera_projection")
+            .unwrap();
+        let (x, y) = control.rect.center();
+        assert_eq!(
+            handle_tap(&mut u, &mut ed, x, y),
+            TapOutcome::Cycled {
+                field: "camera_projection",
+                value: "orthographic".to_string(),
+            }
+        );
+        assert_eq!(
+            ed.selected_object()
+                .unwrap()
+                .camera_settings
+                .unwrap()
+                .projection,
+            CameraProjection::Orthographic
+        );
+        assert!(matches!(
+            handle_tap(&mut u, &mut ed, x, y),
+            TapOutcome::Cycled {
+                field: "camera_projection",
+                value,
+            } if value == "perspective"
+        ));
+
+        let value_control = u
+            .layout
+            .inspector_controls_for_camera(true)
+            .into_iter()
+            .find(|control| control.id == "camera_projection_value")
+            .unwrap();
+        let (decrease, increase) = u.layout.stepper_button_rects(value_control.rect);
+        assert!(decrease.w >= MIN_TAP_TARGET_DP * u.layout.density);
+        assert!(increase.w >= MIN_TAP_TARGET_DP * u.layout.density);
+        assert!(decrease.h >= MIN_TAP_TARGET_DP * u.layout.density);
+        assert!(increase.h >= MIN_TAP_TARGET_DP * u.layout.density);
+        let (x, y) = increase.center();
+        assert_eq!(
+            handle_tap(&mut u, &mut ed, x, y),
+            TapOutcome::CameraProjectionValueChanged {
+                property: "vertical_fov_degrees",
+                value: 60.0,
+            }
+        );
+        let (x, y) = decrease.center();
+        assert_eq!(
+            handle_tap(&mut u, &mut ed, x, y),
+            TapOutcome::CameraProjectionValueChanged {
+                property: "vertical_fov_degrees",
+                value: 55.0,
+            }
+        );
+
+        let projection_control = u
+            .layout
+            .inspector_controls_for_camera(true)
+            .into_iter()
+            .find(|control| control.id == "camera_projection")
+            .unwrap();
+        let (x, y) = projection_control.rect.center();
+        assert!(matches!(
+            handle_tap(&mut u, &mut ed, x, y),
+            TapOutcome::Cycled {
+                field: "camera_projection",
+                value,
+            } if value == "orthographic"
+        ));
+        let (x, y) = increase.center();
+        assert_eq!(
+            handle_tap(&mut u, &mut ed, x, y),
+            TapOutcome::CameraProjectionValueChanged {
+                property: "orthographic_height",
+                value: 11.0,
+            }
+        );
+        let settings = ed.selected_object().unwrap().camera_settings.unwrap();
+        assert_eq!(settings.vertical_fov_degrees, 55.0);
+        assert_eq!(settings.orthographic_height, 11.0);
+        let overlay = ui_overlay_rects(&u, &ed);
+        let label_colour = [0.90, 0.92, 0.97, 1.0];
+        assert!(overlay.iter().any(|item| {
+            item.rect.x >= u.layout.content.x + 8.0 * u.layout.density
+                && item.rect.x < value_control.rect.x
+                && item.rect.y >= value_control.rect.y
+                && item.rect.y < value_control.rect.y + value_control.rect.h
+                && item.colour == label_colour
+        }));
+        for button in [decrease, increase] {
+            assert!(overlay.iter().any(|item| {
+                item.rect.x == button.x
+                    && item.rect.y == button.y
+                    && item.rect.w == button.w
+                    && item.rect.h == button.h
+                    && item.colour == colours::DROPDOWN
+            }));
+        }
+
+        ed.select_object(Some("obj-coin")).unwrap();
+        assert!(!u
+            .layout
+            .inspector_controls_for_camera(false)
+            .iter()
+            .any(|control| control.id == "camera_projection"));
+        assert!(!u
+            .layout
+            .inspector_controls_for_camera(false)
+            .iter()
+            .any(|control| control.id == "camera_projection_value"));
     }
 
     #[test]
@@ -1982,7 +2597,6 @@ mod tests {
         }
     }
 
-    #[test]
     #[test]
     fn inspector_ai_toggles_need_both_gates() {
         // The three AI checkboxes live in the Inspector as
@@ -2215,6 +2829,61 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "android-ui")]
+    #[test]
+    fn script_draw_overlay_keeps_mixed_command_order_and_hides_outside_viewports() {
+        let mut ed = editor();
+        ed.script_draw_commands = vec![
+            scripting::ScriptDrawCommand::Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+                colour: [1.0, 0.0, 0.0, 1.0],
+            },
+            scripting::ScriptDrawCommand::Circle {
+                x: 60.0,
+                y: 40.0,
+                radius: 12.0,
+                colour: [1.0, 0.0, 1.0, 1.0],
+            },
+            scripting::ScriptDrawCommand::Line {
+                from: [0.0, 20.0],
+                to: [40.0, 20.0],
+                width: 4.0,
+                colour: [0.0, 1.0, 0.0, 1.0],
+            },
+            scripting::ScriptDrawCommand::CubicBezier {
+                from: [0.0, 40.0],
+                control1: [10.0, 20.0],
+                control2: [30.0, 60.0],
+                to: [40.0, 40.0],
+                width: 3.0,
+                colour: [1.0, 1.0, 0.0, 1.0],
+            },
+            scripting::ScriptDrawCommand::Rect {
+                x: 20.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+                colour: [0.0, 0.0, 1.0, 1.0],
+            },
+        ];
+
+        let paths = script_draw_overlay(&ed, true).unwrap();
+        assert_eq!(
+            paths.iter().map(|path| path.colour()).collect::<Vec<_>>(),
+            vec![
+                [1.0, 0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+            ]
+        );
+        assert!(script_draw_overlay(&ed, false).unwrap().is_empty());
+    }
+
     #[test]
     fn scripts_tab_open_run_save_close() {
         use crate::script_panel::ScriptPanelState;
@@ -2309,10 +2978,7 @@ mod tests {
         // editor area + list rows start below both rows.
         assert!(l.script_debug_rect().y > l.script_run_rect().y);
         assert!(l.script_editor_rect().y > l.script_debug_rect().y);
-        assert_eq!(
-            l.script_rows(1)[0].y,
-            l.content.y + 2.0 * 48.0 * l.density
-        );
+        assert_eq!(l.script_rows(1)[0].y, l.content.y + 2.0 * 48.0 * l.density);
     }
 
     #[test]

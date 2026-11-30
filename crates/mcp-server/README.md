@@ -256,10 +256,15 @@ deliberate choice among the three honest options:
   `bind_control_add` / `unbind_control` / `reset_controls` inside a
   script affect only that run's private bindings. Use `bind_action`
   for the server's bindings.
-- **No execution timeout.** A runaway script (`while true do end`)
-  blocks the server — same as the scripting crate itself. The whole
-  run holds the state lock, so a run is atomic against concurrent
-  tool calls, but there is no instruction limit in v0.1.
+- **Lua/Basic execution limits.** Each run has a 5,000,000 Lua VM-
+  instruction budget and a 64 MiB Lua-state memory cap; an infinite
+  Lua or Basic loop returns an error instead of running indefinitely.
+  The instruction budget is not a wall-clock timeout for one built-in
+  C call. The script-visible `debug`, `package`/`require`, and
+  `coroutine` libraries and the `dofile`/`loadfile` globals are
+  disabled; `io` and `os` are not loaded. The editor debugger retains a
+  private reference to `debug` outside script globals. The whole MCP
+  run still holds the state lock and writes back only on success.
 
 ## GLB workflow
 

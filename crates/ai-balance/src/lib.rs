@@ -59,13 +59,12 @@ pub mod testing;
 pub use ai_playtest::AiAssist;
 pub use applier::{ApplyOutcome, InMemoryApplier, McpApplier, SuggestionApplier};
 pub use mcp::{
-    apply_tool_definition, balance_tool_definition, check_gate, BalanceTools,
-    APPLY_TOOL_NAME, DISABLED_MESSAGE, RUN_TOOL_NAME,
+    apply_tool_definition, balance_tool_definition, check_gate, BalanceTools, APPLY_TOOL_NAME,
+    DISABLED_MESSAGE, RUN_TOOL_NAME,
 };
 pub use session::{
     BalanceError, BalanceReport, BalanceRunDriver, BalanceSession, PlaytestRunDriver,
 };
 pub use suggest::{
-    BalanceConfig, BalancingSuggestion, EnemyStats, RunMetrics, TweakKind,
-    suggest_from_runs,
+    suggest_from_runs, BalanceConfig, BalancingSuggestion, EnemyStats, RunMetrics, TweakKind,
 };

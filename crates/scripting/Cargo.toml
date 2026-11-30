@@ -22,7 +22,7 @@ anyhow = "1"
 # plugins are clean runtime errors (ScriptError::LuaUnavailable /
 # ScriptError::WasmUnavailable); the pure-Rust parts (Basic
 # transpiler, loader, scene access) still work.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 # Lua 5.4 (mlua 0.11, vendored C sources). Needs a C compiler with
 # a libc — wasm32-unknown-unknown has none (clang: no stdlib.h).
 mlua = { version = "0.11", features = ["lua54", "vendored"] }

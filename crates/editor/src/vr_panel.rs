@@ -149,7 +149,11 @@ impl VrPanelState {
 
     /// Set the IPD in metres, clamped to 50–80 mm.
     pub fn set_ipd_m(&mut self, ipd_m: f32) {
-        self.ipd_m = if ipd_m.is_finite() { ipd_m.clamp(0.050, 0.080) } else { DEFAULT_IPD_M };
+        self.ipd_m = if ipd_m.is_finite() {
+            ipd_m.clamp(0.050, 0.080)
+        } else {
+            DEFAULT_IPD_M
+        };
     }
 
     /// Record a runtime probe result for display. A missing
@@ -171,7 +175,11 @@ impl VrPanelState {
         } else if !self.can_start() {
             self.status.clone()
         } else {
-            format!("VR ready to start ({}) — {}", self.mode.label(), self.status)
+            format!(
+                "VR ready to start ({}) — {}",
+                self.mode.label(),
+                self.status
+            )
         }
     }
 
@@ -239,12 +247,18 @@ mod tests {
     fn mode_alone_and_checkbox_alone_each_enable_nothing() {
         let mut panel = VrPanelState::default();
         panel.set_mode(VrMode::MockPreview);
-        assert!(!panel.can_start(), "mode without the checkbox enables nothing");
+        assert!(
+            !panel.can_start(),
+            "mode without the checkbox enables nothing"
+        );
         assert!(panel.to_config().is_err());
 
         let mut panel2 = VrPanelState::default();
         panel2.set_enabled(true);
-        assert!(!panel2.can_start(), "checkbox without a mode enables nothing");
+        assert!(
+            !panel2.can_start(),
+            "checkbox without a mode enables nothing"
+        );
         assert!(panel2.to_config().is_err());
     }
 

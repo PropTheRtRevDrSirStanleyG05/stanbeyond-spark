@@ -11,6 +11,33 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+/// Maximum uncompressed size returned for one ZIP entry.
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+
+fn read_entry_with_limit(
+    reader: impl Read,
+    declared_size: u64,
+    max_bytes: u64,
+) -> ShareResult<Vec<u8>> {
+    if declared_size > max_bytes {
+        return Err(ShareError::ZipFailed(format!(
+            "entry declares {declared_size} uncompressed bytes; limit is {max_bytes}"
+        )));
+    }
+    // Do not reserve from archive-controlled metadata. The bounded reader
+    // also protects against an entry that expands beyond its declaration.
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(ShareError::ZipFailed(format!(
+            "entry expands beyond the {max_bytes}-byte limit"
+        )));
+    }
+    Ok(bytes)
+}
+
 /// What [`create_zip`] produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZipInfo {
@@ -37,6 +64,25 @@ pub fn create_zip(bundle_dir: &Path, zip_path: &Path) -> ShareResult<ZipInfo> {
     }
     let mut files = Vec::new();
     collect_files(bundle_dir, bundle_dir, &mut files)?;
+    if zip_path.exists() {
+        let output_path = std::fs::canonicalize(zip_path)?;
+        let mut sources = Vec::with_capacity(files.len());
+        for rel in files {
+            let source_path = bundle_dir.join(&rel);
+            let canonical_source = std::fs::canonicalize(&source_path)?;
+            if canonical_source == output_path {
+                continue;
+            }
+            if same_file_identity(&source_path, zip_path)? {
+                return Err(ShareError::ZipFailed(format!(
+                    "zip destination aliases bundle file: {}",
+                    source_path.display()
+                )));
+            }
+            sources.push(rel);
+        }
+        files = sources;
+    }
     files.sort();
     let out = File::create(zip_path)?;
     let mut zip = zip::ZipWriter::new(out);
@@ -51,7 +97,9 @@ pub fn create_zip(bundle_dir: &Path, zip_path: &Path) -> ShareResult<ZipInfo> {
         f.read_to_end(&mut buf)?;
         zip.write_all(&buf)?;
     }
-    let mut zip = zip.finish().map_err(|e| ShareError::ZipFailed(e.to_string()))?;
+    let mut zip = zip
+        .finish()
+        .map_err(|e| ShareError::ZipFailed(e.to_string()))?;
     zip.flush()?;
     let bytes = zip.metadata()?.len();
     Ok(ZipInfo {
@@ -59,6 +107,22 @@ pub fn create_zip(bundle_dir: &Path, zip_path: &Path) -> ShareResult<ZipInfo> {
         entries: files,
         bytes,
     })
+}
+
+fn same_file_identity(source: &Path, output: &Path) -> ShareResult<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let source_meta = std::fs::metadata(source)?;
+        let output_meta = std::fs::metadata(output)?;
+        return Ok(source_meta.dev() == output_meta.dev() && source_meta.ino() == output_meta.ino());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = source;
+        let _ = output;
+        Ok(false)
+    }
 }
 
 /// Collect relative file paths under `dir`, skipping directories
@@ -101,16 +165,16 @@ pub fn list_zip(zip_path: &Path) -> ShareResult<Vec<String>> {
     Ok(names)
 }
 
-/// Read one entry's bytes out of a zip.
+/// Read one entry's bytes out of a zip, rejecting entries above
+/// [`MAX_ZIP_ENTRY_BYTES`] before unbounded decompression or allocation.
 pub fn read_zip_entry(zip_path: &Path, name: &str) -> ShareResult<Vec<u8>> {
     let f = File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(f).map_err(|e| ShareError::ZipFailed(e.to_string()))?;
-    let mut entry = archive
+    let entry = archive
         .by_name(name)
         .map_err(|e| ShareError::ZipFailed(format!("entry {name} not found: {e}")))?;
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut buf)?;
-    Ok(buf)
+    let declared_size = entry.size();
+    read_entry_with_limit(entry, declared_size, MAX_ZIP_ENTRY_BYTES)
 }
 
 /// Assert a zip contains exactly the expected entries (order-free).
@@ -179,6 +243,37 @@ mod tests {
     }
 
     #[test]
+    fn zip_entry_reader_enforces_declared_and_actual_size_limits() {
+        let declared_too_large = read_entry_with_limit(std::io::Cursor::new(b"ignored"), 9, 8);
+        assert!(matches!(declared_too_large, Err(ShareError::ZipFailed(_))));
+
+        // The declaration can be small while the decompressed stream is
+        // larger; only limit + 1 bytes may be read before rejecting it.
+        let actual_too_large = read_entry_with_limit(std::io::Cursor::new(b"123456789"), 1, 8);
+        assert!(matches!(actual_too_large, Err(ShareError::ZipFailed(_))));
+        assert_eq!(
+            read_entry_with_limit(std::io::Cursor::new(b"safe"), 4, 8).unwrap(),
+            b"safe"
+        );
+    }
+
+    #[test]
+    fn zip_does_not_include_existing_destination_inside_bundle() {
+        let s = Scratch::new("zip-inside-bundle");
+        let bundle = s.bundle();
+        let archive = bundle.join("archive.zip");
+        std::fs::write(&archive, b"old archive bytes").unwrap();
+
+        let info = create_zip(&bundle, &archive).unwrap();
+        assert!(!info.entries.iter().any(|entry| entry == "archive.zip"));
+        verify_zip_contains(
+            &archive,
+            &["stanbeyond-game.html", "pkg/stanbeyond_game_bg.wasm"],
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn zip_rejects_a_missing_bundle_dir() {
         let s = Scratch::new("zip-missing");
         let err = create_zip(&s.path.join("nope"), &s.path.join("x.zip")).unwrap_err();
@@ -192,8 +287,8 @@ mod tests {
         let bundle = s.bundle();
         let zip_path = s.path.join("g.zip");
         create_zip(&bundle, &zip_path).unwrap();
-        let err = verify_zip_contains(&zip_path, &["stanbeyond-game.html", "nope.txt"])
-            .unwrap_err();
+        let err =
+            verify_zip_contains(&zip_path, &["stanbeyond-game.html", "nope.txt"]).unwrap_err();
         assert!(err.to_string().contains("zip contents mismatch"));
     }
 

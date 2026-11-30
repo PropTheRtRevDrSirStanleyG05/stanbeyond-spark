@@ -42,7 +42,7 @@ pub struct NetcodePanelState {
     pub live: bool,
     /// Last known live-session facts, for the status line
     /// (tick, rollbacks, desync flag). Set by the shell, not the panel.
-    pub live_tick: u32,
+    pub live_tick: u64,
     pub live_rollbacks: u32,
     pub live_desynced: bool,
 }
@@ -75,7 +75,10 @@ impl NetcodePanelState {
         }
         self.mode = NetcodeMode::Host;
         self.live = false;
-        self.status = format!("Hosting on 0.0.0.0:{} — waiting for a joiner.", self.host_port);
+        self.status = format!(
+            "Hosting on 0.0.0.0:{} — waiting for a joiner.",
+            self.host_port
+        );
         Ok(())
     }
 
@@ -89,7 +92,9 @@ impl NetcodePanelState {
         // Validate shape without connecting: host:port, port numeric.
         let parsed: Result<std::net::SocketAddr, _> = addr.parse();
         if let Err(e) = parsed {
-            return Err(format!("join address {addr:?} is not a valid host:port ({e})"));
+            return Err(format!(
+                "join address {addr:?} is not a valid host:port ({e})"
+            ));
         }
         self.mode = NetcodeMode::Join;
         self.live = false;
@@ -109,7 +114,7 @@ impl NetcodePanelState {
 
     /// The shell calls this once a tick (or once a second) with the
     /// live session's facts, so the panel can show them.
-    pub fn set_live_status(&mut self, tick: u32, rollbacks: u32, desynced: bool) {
+    pub fn set_live_status(&mut self, tick: u64, rollbacks: u32, desynced: bool) {
         self.live = true;
         self.live_tick = tick;
         self.live_rollbacks = rollbacks;

@@ -58,7 +58,7 @@
 //! there is no separate execution path and no extra privilege.
 
 use engine_core::mods::{ModKind, ModManifest, ModSource};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -167,10 +167,7 @@ impl ScriptEntry {
             return None;
         };
         if m.kind != ModKind::Script {
-            return Some(format!(
-                "manifest kind is {:?}, expected script",
-                m.kind
-            ));
+            return Some(format!("manifest kind is {:?}, expected script", m.kind));
         }
         let expected = self.language.expected_source();
         if m.source != expected {
@@ -285,7 +282,8 @@ impl ScriptLoader {
     pub fn discover(&mut self) -> Result<&[ScriptEntry], ScriptError> {
         let mut found: Vec<(PathBuf, PathBuf, ScriptLanguage)> = Vec::new();
         if self.dir.is_dir() {
-            collect_scripts(&self.dir, &self.dir, &mut found);
+            let mut visited = HashSet::new();
+            collect_scripts(&self.dir, &self.dir, &mut found, &mut visited);
         }
         found.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -314,10 +312,7 @@ impl ScriptLoader {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        let manifest_path = path.with_file_name(format!(
-            "{}{}",
-            name, MANIFEST_SUFFIX
-        ));
+        let manifest_path = path.with_file_name(format!("{}{}", name, MANIFEST_SUFFIX));
         let mut manifest = None;
         let mut manifest_error = None;
         let mut enabled = true;
@@ -374,8 +369,7 @@ impl ScriptLoader {
             let rel = entry.relative_path.to_string_lossy();
             if entry.name == name_or_path || rel == name_or_path {
                 entry.enabled = enabled;
-                self.overrides
-                    .insert(entry.relative_path.clone(), enabled);
+                self.overrides.insert(entry.relative_path.clone(), enabled);
                 matched = true;
             }
         }
@@ -390,7 +384,9 @@ impl ScriptLoader {
     /// scene in all three cases.
     pub fn run(&self, engine: &ScriptEngine, entry: &ScriptEntry) -> Result<(), ScriptError> {
         if !entry.enabled {
-            return Err(ScriptError::ScriptDisabled(entry.display_name().to_string()));
+            return Err(ScriptError::ScriptDisabled(
+                entry.display_name().to_string(),
+            ));
         }
         if let Some(reason) = entry.incompatibility_reason() {
             return Err(ScriptError::Incompatible {
@@ -400,19 +396,16 @@ impl ScriptLoader {
         }
         match entry.language {
             ScriptLanguage::Wasm => {
-                let bytes =
-                    std::fs::read(&entry.path).map_err(|e| ScriptError::Io {
-                        path: entry.path.display().to_string(),
-                        source: e,
-                    })?;
+                let bytes = std::fs::read(&entry.path).map_err(|e| ScriptError::Io {
+                    path: entry.path.display().to_string(),
+                    source: e,
+                })?;
                 engine.load_wasm(&entry.name, &bytes)
             }
             ScriptLanguage::Lua | ScriptLanguage::Basic => {
-                let source = std::fs::read_to_string(&entry.path).map_err(|e| {
-                    ScriptError::Io {
-                        path: entry.path.display().to_string(),
-                        source: e,
-                    }
+                let source = std::fs::read_to_string(&entry.path).map_err(|e| ScriptError::Io {
+                    path: entry.path.display().to_string(),
+                    source: e,
                 })?;
                 match entry.language {
                     ScriptLanguage::Lua => engine.load_source(&source),
@@ -474,14 +467,12 @@ impl ScriptLoader {
             .iter()
             .find(|e| e.name == name_or_path || e.relative_path.to_string_lossy() == name_or_path)
             .cloned()
-            .ok_or_else(|| {
-                ScriptError::Io {
-                    path: name_or_path.to_string(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "no such script in this loader",
-                    ),
-                }
+            .ok_or_else(|| ScriptError::Io {
+                path: name_or_path.to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no such script in this loader",
+                ),
             })?;
         let outcome = match self.run(engine, &entry) {
             Ok(()) => {
@@ -523,8 +514,7 @@ impl ScriptLoader {
             }
             let outcome = match self.run(engine, &entry) {
                 Ok(()) => {
-                    self.last_content
-                        .insert(entry.relative_path.clone(), bytes);
+                    self.last_content.insert(entry.relative_path.clone(), bytes);
                     ScriptOutcome::Ran
                 }
                 Err(e) => ScriptOutcome::Failed(e),
@@ -572,20 +562,24 @@ fn collect_scripts(
     root: &Path,
     dir: &Path,
     out: &mut Vec<(PathBuf, PathBuf, ScriptLanguage)>,
+    visited: &mut HashSet<PathBuf>,
 ) {
+    let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    if !visited.insert(canonical_dir) {
+        return;
+    }
     let Ok(read) = std::fs::read_dir(dir) else {
         return;
     };
     for item in read.flatten() {
         let path = item.path();
         if path.is_dir() {
-            collect_scripts(root, &path, out);
+            collect_scripts(root, &path, out, visited);
         } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             if let Some(lang) = ScriptLanguage::from_extension(ext) {
-                let relative = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_path_buf();
+                let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
                 out.push((relative, path, lang));
             }
         }
@@ -602,8 +596,12 @@ mod tests {
 
     fn test_dir(tag: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir()
-            .join(format!("sb-loader-test-{}-{}-{}", std::process::id(), n, tag));
+        let dir = std::env::temp_dir().join(format!(
+            "sb-loader-test-{}-{}-{}",
+            std::process::id(),
+            n,
+            tag
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -619,7 +617,13 @@ mod tests {
         path
     }
 
-    fn manifest(name: &str, version: &str, engine_version: &str, source: &str, enabled: bool) -> String {
+    fn manifest(
+        name: &str,
+        version: &str,
+        engine_version: &str,
+        source: &str,
+        enabled: bool,
+    ) -> String {
         format!(
             r#"{{"name": "{}", "version": "{}", "engine_version": "{}", "kind": "script", "source": "{}", "enabled": {}}}"#,
             name, version, engine_version, source, enabled
@@ -658,6 +662,23 @@ mod tests {
         let mut loader = ScriptLoader::new(&dir);
         let entries = loader.discover().unwrap();
         assert!(entries.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_does_not_recurse_through_directory_symlink_cycle() {
+        use std::os::unix::fs::symlink;
+
+        let dir = test_dir("symlink-cycle");
+        write(&dir, "real.lua", "print('real')");
+        symlink(&dir, dir.join("cycle")).unwrap();
+
+        let mut loader = ScriptLoader::new(&dir);
+        let entries = loader.discover().unwrap();
+        assert_eq!(entries.len(), 1, "the real script is found only once");
+        assert_eq!(entries[0].relative_path, PathBuf::from("real.lua"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -704,7 +725,11 @@ mod tests {
     #[test]
     fn disabled_script_is_listed_but_never_run() {
         let dir = test_dir("disabled");
-        write(&dir, "off.lua", "create_object(\"ghost\", \"sprite\", 0, 0, 0)");
+        write(
+            &dir,
+            "off.lua",
+            "create_object(\"ghost\", \"sprite\", 0, 0, 0)",
+        );
         write(
             &dir,
             "off.manifest.json",
@@ -720,7 +745,10 @@ mod tests {
         let engine = ScriptEngine::new().unwrap();
         let results = loader.run_all(&engine);
         assert!(matches!(results[0].outcome, ScriptOutcome::SkippedDisabled));
-        assert!(engine.scene().objects.is_empty(), "disabled script never ran");
+        assert!(
+            engine.scene().objects.is_empty(),
+            "disabled script never ran"
+        );
 
         // Re-enable at runtime and it runs.
         assert!(loader.set_enabled("off", true));
@@ -734,7 +762,11 @@ mod tests {
     #[test]
     fn incompatible_engine_version_fails_cleanly() {
         let dir = test_dir("incompatible");
-        write(&dir, "future.lua", "create_object(\"x\", \"sprite\", 0, 0, 0)");
+        write(
+            &dir,
+            "future.lua",
+            "create_object(\"x\", \"sprite\", 0, 0, 0)",
+        );
         write(
             &dir,
             "future.manifest.json",
@@ -745,7 +777,10 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(!entries[0].is_compatible());
         let reason = entries[0].incompatibility_reason().unwrap();
-        assert!(reason.contains("0.2.0"), "reason names the version: {reason}");
+        assert!(
+            reason.contains("0.2.0"),
+            "reason names the version: {reason}"
+        );
 
         let engine = ScriptEngine::new().unwrap();
         let results = loader.run_all(&engine);
@@ -754,7 +789,10 @@ mod tests {
             "{:?}",
             results[0].outcome
         );
-        assert!(engine.scene().objects.is_empty(), "incompatible script never ran");
+        assert!(
+            engine.scene().objects.is_empty(),
+            "incompatible script never ran"
+        );
 
         // Direct run() fails with a clean Incompatible error.
         let err = loader.run(&engine, &entries[0]).unwrap_err();
@@ -784,7 +822,10 @@ mod tests {
             "{:?}",
             results[0].outcome
         );
-        assert!(engine.logs().is_empty(), "script with bad manifest never ran");
+        assert!(
+            engine.logs().is_empty(),
+            "script with bad manifest never ran"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -809,7 +850,11 @@ mod tests {
     fn run_all_continues_after_a_failing_script() {
         let dir = test_dir("continue-after-fail");
         write(&dir, "a_broken.lua", "this is not valid lua !!!");
-        write(&dir, "b_good.lua", "create_object(\"ok\", \"sprite\", 0, 0, 0)");
+        write(
+            &dir,
+            "b_good.lua",
+            "create_object(\"ok\", \"sprite\", 0, 0, 0)",
+        );
         let mut loader = ScriptLoader::new(&dir);
         loader.discover().unwrap();
         let engine = ScriptEngine::new().unwrap();
@@ -883,15 +928,15 @@ mod tests {
             results
         );
         assert_eq!(engine.scene().objects.len(), 3);
-        assert!(engine
-            .scene()
-            .objects
-            .iter()
-            .any(|o| o.name == "wasm-demo"));
+        assert!(engine.scene().objects.iter().any(|o| o.name == "wasm-demo"));
         assert!(engine.logs().iter().any(|l| l.contains("hello.lua")));
         assert!(engine.logs().iter().any(|l| l.contains("demo.wasm")));
         assert_eq!(
-            engine.logs().iter().filter(|l| l.contains("counter.sb")).count(),
+            engine
+                .logs()
+                .iter()
+                .filter(|l| l.contains("counter.sb"))
+                .count(),
             3
         );
     }

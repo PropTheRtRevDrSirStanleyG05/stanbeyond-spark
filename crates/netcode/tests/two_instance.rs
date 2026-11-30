@@ -24,8 +24,8 @@ use std::time::Duration;
 /// Player 1 is non-trivial from tick 0 (phase 2, full-left): if its
 /// early inputs were all NONE, predictions would accidentally match
 /// and no rollback would ever fire.
-pub fn scripted(tick: u32, player: usize) -> PlayerInput {
-    let phase = (tick / 15 + player as u32 * 2) % 4;
+pub fn scripted(tick: u64, player: usize) -> PlayerInput {
+    let phase = (tick / 15 + player as u64 * 2) % 4;
     let move_x = match phase {
         0 => 127,
         1 => 0,
@@ -33,7 +33,7 @@ pub fn scripted(tick: u32, player: usize) -> PlayerInput {
         _ => 64,
     };
     let mut buttons = 0;
-    if tick % 37 == (player as u32 * 11) % 37 {
+    if tick % 37 == (player as u64 * 11) % 37 {
         buttons |= BUTTON_JUMP;
     }
     PlayerInput {
@@ -47,8 +47,8 @@ pub fn scripted(tick: u32, player: usize) -> PlayerInput {
 #[derive(Debug)]
 struct PeerReport {
     role: &'static str,
-    ticks: u32,
-    checksums: Vec<(u32, u64)>,
+    ticks: u64,
+    checksums: Vec<(u64, u64)>,
     final_checksum: u64,
     rollback_count: u32,
     resimulated_ticks: u64,
@@ -68,7 +68,7 @@ struct PeerReport {
 fn run_peer<S: RollbackSim + Send + 'static>(
     mut session: NetSession<S>,
     slot: usize,
-    ticks: u32,
+    ticks: u64,
     barrier: std::sync::Arc<std::sync::Barrier>,
 ) -> PeerReport {
     let role = if slot == 0 { "host" } else { "joiner" };
@@ -88,7 +88,10 @@ fn run_peer<S: RollbackSim + Send + 'static>(
         barrier.wait();
     }
     let settled = session.settle(Duration::from_secs(10));
-    assert!(settled, "{role} did not confirm all remote inputs in settle");
+    assert!(
+        settled,
+        "{role} did not confirm all remote inputs in settle"
+    );
     let checksums = session.rollback().checksum_history();
     PeerReport {
         role,
@@ -109,7 +112,7 @@ fn run_peer<S: RollbackSim + Send + 'static>(
 /// Run a host + joiner pair in two threads and return both reports.
 fn run_pair<S: RollbackSim + Send + 'static, F: Fn() -> S + Send + 'static>(
     make_sim: F,
-    ticks: u32,
+    ticks: u64,
     host_delay: u32,
     join_delay: u32,
 ) -> (PeerReport, PeerReport) {
@@ -133,7 +136,7 @@ fn run_pair<S: RollbackSim + Send + 'static, F: Fn() -> S + Send + 'static>(
 
 /// Shared assertions for every proof run: same tick count, identical
 /// per-tick checksums, no desync, nothing missed, everything confirmed.
-fn assert_agreement(host: &PeerReport, join: &PeerReport, ticks: u32) {
+fn assert_agreement(host: &PeerReport, join: &PeerReport, ticks: u64) {
     assert_eq!(host.ticks, ticks, "host tick count");
     assert_eq!(join.ticks, ticks, "joiner tick count");
     assert_eq!(host.missed_rollbacks, 0, "host missed rollbacks");
@@ -141,14 +144,17 @@ fn assert_agreement(host: &PeerReport, join: &PeerReport, ticks: u32) {
     assert!(!host.desynced, "host recorded a desync");
     assert!(!join.desynced, "joiner recorded a desync");
     assert!(host.all_remote_confirmed, "host still has predicted inputs");
-    assert!(join.all_remote_confirmed, "joiner still has predicted inputs");
+    assert!(
+        join.all_remote_confirmed,
+        "joiner still has predicted inputs"
+    );
     assert_eq!(
-        host.checksums.len() as u32,
+        host.checksums.len() as u64,
         ticks,
         "host checksum history length"
     );
     assert_eq!(
-        join.checksums.len() as u32,
+        join.checksums.len() as u64,
         ticks,
         "joiner checksum history length"
     );

@@ -134,7 +134,9 @@ impl MusicSet {
 
     pub fn validate(&self) -> Result<(), MusicError> {
         if self.layers.is_empty() {
-            return Err(MusicError::Invalid("music set needs at least one layer".into()));
+            return Err(MusicError::Invalid(
+                "music set needs at least one layer".into(),
+            ));
         }
         for (i, layer) in self.layers.iter().enumerate() {
             if layer.states.is_empty() {
@@ -193,7 +195,9 @@ impl MusicSet {
     }
 
     pub fn from_json(json: &str) -> Result<MusicSet, MusicError> {
-        Ok(serde_json::from_str(json)?)
+        let set: MusicSet = serde_json::from_str(json)?;
+        set.validate()?;
+        Ok(set)
     }
 }
 
@@ -256,6 +260,8 @@ impl Mixer {
     }
 
     pub fn update(&mut self, state: GameplayState, dt: f32) -> MixerOutput {
+        // Invalid frame deltas must not poison mixer state with NaNs or rewind time.
+        let dt = if dt.is_finite() && dt >= 0.0 { dt } else { 0.0 };
         if self.current_state != Some(state) {
             let prev_state = self.current_state;
             self.current_state = Some(state);
@@ -321,7 +327,11 @@ mod tests {
         let combat = set.targets(GameplayState::Combat);
         assert_eq!(combat[&LayerKind::Drums], 0.8);
         assert_eq!(combat[&LayerKind::Bass], 0.75);
-        assert_eq!(combat[&LayerKind::Ambience], 0.0, "ambience must drop in combat");
+        assert_eq!(
+            combat[&LayerKind::Ambience],
+            0.0,
+            "ambience must drop in combat"
+        );
         assert!(combat[&LayerKind::Drums] > calm[&LayerKind::Drums]);
         assert!(combat[&LayerKind::Bass] > calm[&LayerKind::Bass]);
         assert_eq!(calm[&LayerKind::Ambience], 0.7);
@@ -332,7 +342,11 @@ mod tests {
     fn boss_beats_combat_drums_by_priority() {
         let set = MusicSet::default_set();
         let boss = set.targets(GameplayState::Boss);
-        assert_eq!(boss[&LayerKind::Drums], 0.95, "boss drums layer is listed first and wins");
+        assert_eq!(
+            boss[&LayerKind::Drums],
+            0.95,
+            "boss drums layer is listed first and wins"
+        );
         assert_eq!(boss[&LayerKind::Bass], 0.75);
     }
 
@@ -408,7 +422,10 @@ mod tests {
                 },
             ],
         };
-        assert_eq!(swapped.targets(GameplayState::Explore)[&LayerKind::Melody], 0.3);
+        assert_eq!(
+            swapped.targets(GameplayState::Explore)[&LayerKind::Melody],
+            0.3
+        );
     }
 
     #[test]
@@ -433,5 +450,18 @@ mod tests {
         set.layers[0].target_volume = 1.5;
         assert!(set.validate().is_err());
         assert!(Mixer::new(set).is_err());
+        let invalid_json = r#"{"name":"empty","layers":[]}"#;
+        assert!(MusicSet::from_json(invalid_json).is_err());
+    }
+
+    #[test]
+    fn non_finite_frame_delta_does_not_poison_mixer() {
+        for dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1] {
+            let mut mixer = Mixer::new(MusicSet::default_set()).unwrap();
+            let out = mixer.update(GameplayState::Calm, dt);
+            assert!(out.crossfade_progress.is_finite());
+            assert!(out.volumes.values().all(|volume| volume.is_finite()));
+            assert_eq!(out.volumes[&LayerKind::Ambience], 0.0);
+        }
     }
 }

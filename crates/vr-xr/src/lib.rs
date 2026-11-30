@@ -5,18 +5,20 @@
 //! The engine's VR/XR layer: a session lifecycle, stereo
 //! (per-eye) view computation, and a head/hand tracking pipeline
 //! that feeds poses into the engine's own scene model
-//! (`engine-core` `Scene` / `GameObject`) so the existing renderer,
-//! lighting and physics systems render the current scene
-//! stereoscopically with no second scene graph.
+//! (`engine-core` `Scene` / `GameObject`). It does not yet render the
+//! scene stereoscopically: standard scene rendering resolves an active
+//! camera for single-view renders, but the OpenXR path has no stereo
+//! submitter.
 //!
 //! - Head pose drives the scene camera: [`scene::apply_head_pose_to_scene`]
 //!   writes the head pose into the scene's `Camera` object (creating
-//!   a `vr_head_camera` object when the scene has none), so the
-//!   renderer — which already renders from the camera object —
-//!   renders the VR view. Per-eye views come from
+//!   a `vr_head_camera` object when the scene has none). This updates
+//!   scene data but does not set `Scene.active_camera_id` or submit
+//!   OpenXR per-eye views. Per-eye views come from
 //!   [`views::stereo_views`]: the head pose offset by ±IPD/2 along
 //!   the head's right axis, each with its own asymmetric
-//!   projection matrix ([`views::projection_matrix_vulkan`]).
+//!   projection matrix ([`views::projection_matrix_vulkan`]); these
+//!   matrices are not yet submitted for rendering.
 //! - Controller poses are exposed to the scene and to scripts:
 //!   [`scene::sync_controllers_to_scene`] keeps
 //!   `vr_controller_left` / `vr_controller_right` objects in sync

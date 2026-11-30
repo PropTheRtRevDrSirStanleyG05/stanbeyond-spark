@@ -17,8 +17,8 @@
 //!   begins the session. It also creates the stereo swapchain
 //!   (one swapchain, two array layers, runtime-recommended size
 //!   × render scale, first runtime-offered colour format).
-//! - Frame loop: `poll_frame` waits for the frame, acquires +
-//!   waits the swapchain image, begins the frame, locates the
+//! - Frame loop: `poll_frame` waits for and begins the frame,
+//!   acquires + waits the swapchain image, locates the
 //!   stereo views, hands each eye to the [`StereoSubmitter`]
 //!   (the renderer), releases the image, and ends the frame
 //!   with a projection layer.
@@ -49,6 +49,186 @@ use crate::views::{Eye, EyeView};
 use crate::VrError;
 use std::ffi::c_void;
 
+/// Rendering work to perform for an OpenXR frame. Kept independent
+/// of OpenXR handles so the runtime's should-render contract is testable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRenderPolicy {
+    pub draw_eyes: bool,
+    pub submit_projection: bool,
+}
+
+pub fn frame_render_policy(should_render: bool, has_submitter: bool) -> FrameRenderPolicy {
+    FrameRenderPolicy {
+        draw_eyes: should_render && has_submitter,
+        submit_projection: should_render && has_submitter,
+    }
+}
+
+enum FrameImageCommand {
+    WaitFrame,
+    BeginFrame,
+    AcquireImage,
+    WaitImage,
+    ReleaseImage,
+    EndWithoutLayers,
+}
+
+enum FrameImageValue<T, I> {
+    State(T),
+    Image(I),
+    Unit,
+}
+
+fn start_frame_with_image<T, I, E>(
+    mut command: impl FnMut(FrameImageCommand) -> Result<FrameImageValue<T, I>, E>,
+) -> Result<(T, I), E> {
+    let state = match command(FrameImageCommand::WaitFrame)? {
+        FrameImageValue::State(state) => state,
+        _ => unreachable!("wait-frame command must return a state"),
+    };
+    command(FrameImageCommand::BeginFrame)?;
+    let image = match command(FrameImageCommand::AcquireImage) {
+        Ok(FrameImageValue::Image(image)) => image,
+        Ok(_) => unreachable!("acquire-image command must return an image"),
+        Err(error) => {
+            let _ = command(FrameImageCommand::EndWithoutLayers);
+            return Err(error);
+        }
+    };
+    match command(FrameImageCommand::WaitImage) {
+        Ok(_) => Ok((state, image)),
+        Err(error) => {
+            let _ = command(FrameImageCommand::ReleaseImage);
+            let _ = command(FrameImageCommand::EndWithoutLayers);
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::{
+        frame_render_policy, start_frame_with_image, FrameImageCommand, FrameImageValue,
+        FrameRenderPolicy,
+    };
+
+    #[test]
+    fn non_rendering_frame_never_draws_or_submits_projection() {
+        assert_eq!(
+            frame_render_policy(false, true),
+            FrameRenderPolicy {
+                draw_eyes: false,
+                submit_projection: false
+            }
+        );
+    }
+
+    #[test]
+    fn rendering_frame_needs_submitter_for_draw_and_projection() {
+        assert_eq!(
+            frame_render_policy(true, true),
+            FrameRenderPolicy {
+                draw_eyes: true,
+                submit_projection: true
+            }
+        );
+        assert_eq!(
+            frame_render_policy(true, false),
+            FrameRenderPolicy {
+                draw_eyes: false,
+                submit_projection: false
+            }
+        );
+    }
+
+    #[test]
+    fn frame_image_start_obeys_order_and_cleans_up_failures() {
+        let mut calls = Vec::new();
+        let result = start_frame_with_image(|step| {
+            calls.push(match step {
+                FrameImageCommand::WaitFrame => "wait frame",
+                FrameImageCommand::BeginFrame => "begin frame",
+                FrameImageCommand::AcquireImage => "acquire image",
+                FrameImageCommand::WaitImage => "wait image",
+                FrameImageCommand::ReleaseImage => "release image",
+                FrameImageCommand::EndWithoutLayers => "end without layers",
+            });
+            Ok::<_, &str>(match step {
+                FrameImageCommand::WaitFrame => FrameImageValue::State(7),
+                FrameImageCommand::AcquireImage => FrameImageValue::Image(3),
+                _ => FrameImageValue::Unit,
+            })
+        });
+        assert_eq!(result.unwrap(), (7, 3));
+        assert_eq!(
+            calls,
+            ["wait frame", "begin frame", "acquire image", "wait image"]
+        );
+
+        calls.clear();
+        let result = start_frame_with_image(|step| {
+            calls.push(match step {
+                FrameImageCommand::WaitFrame => "wait frame",
+                FrameImageCommand::BeginFrame => "begin frame",
+                FrameImageCommand::AcquireImage => "acquire image",
+                FrameImageCommand::WaitImage => "wait image",
+                FrameImageCommand::ReleaseImage => "release image",
+                FrameImageCommand::EndWithoutLayers => "end without layers",
+            });
+            if matches!(step, FrameImageCommand::AcquireImage) {
+                return Err("acquire");
+            }
+            Ok::<_, &str>(match step {
+                FrameImageCommand::WaitFrame => FrameImageValue::State(7),
+                FrameImageCommand::AcquireImage => FrameImageValue::Image(3),
+                _ => FrameImageValue::Unit,
+            })
+        });
+        assert_eq!(result, Err("acquire"));
+        assert_eq!(
+            calls,
+            [
+                "wait frame",
+                "begin frame",
+                "acquire image",
+                "end without layers"
+            ]
+        );
+
+        calls.clear();
+        let result = start_frame_with_image(|step| {
+            calls.push(match step {
+                FrameImageCommand::WaitFrame => "wait frame",
+                FrameImageCommand::BeginFrame => "begin frame",
+                FrameImageCommand::AcquireImage => "acquire image",
+                FrameImageCommand::WaitImage => "wait image",
+                FrameImageCommand::ReleaseImage => "release image",
+                FrameImageCommand::EndWithoutLayers => "end without layers",
+            });
+            if matches!(step, FrameImageCommand::WaitImage) {
+                return Err("wait image");
+            }
+            Ok::<_, &str>(match step {
+                FrameImageCommand::WaitFrame => FrameImageValue::State(7),
+                FrameImageCommand::AcquireImage => FrameImageValue::Image(3),
+                _ => FrameImageValue::Unit,
+            })
+        });
+        assert_eq!(result, Err("wait image"));
+        assert_eq!(
+            calls,
+            [
+                "wait frame",
+                "begin frame",
+                "acquire image",
+                "wait image",
+                "release image",
+                "end without layers"
+            ]
+        );
+    }
+}
+
 /// Raw Vulkan handles the renderer supplies so the OpenXR
 /// session can share the engine's device. The renderer (wgpu)
 /// owns these objects; the pointers must stay valid for the
@@ -78,7 +258,13 @@ unsafe impl Sync for VulkanHandles {}
 /// projection matrices. `view` carries the eye's pose + FOV for
 /// the frame being submitted.
 pub trait StereoSubmitter {
-    fn draw_eye(&mut self, eye: Eye, view: &EyeView, vk_image: *const c_void, image_index: u32) -> Result<(), VrError>;
+    fn draw_eye(
+        &mut self,
+        eye: Eye,
+        view: &EyeView,
+        vk_image: *const c_void,
+        image_index: u32,
+    ) -> Result<(), VrError>;
 }
 
 /// Build the backend [`crate::session::VrSession`] uses for
@@ -86,12 +272,12 @@ pub trait StereoSubmitter {
 /// real binding; without it, an explicit error (the session
 /// then reports "unavailable" honestly instead of silently
 /// falling back to the mock).
-#[cfg(all(feature = "openxr", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "openxr", not(target_family = "wasm")))]
 pub fn make_backend() -> Result<Box<dyn XrRuntimeBackend>, VrError> {
     Ok(Box::new(OpenXrRuntime::new()))
 }
 
-#[cfg(any(not(feature = "openxr"), target_arch = "wasm32"))]
+#[cfg(any(not(feature = "openxr"), target_family = "wasm"))]
 pub fn make_backend() -> Result<Box<dyn XrRuntimeBackend>, VrError> {
     Err(VrError::OpenXrFeatureDisabled)
 }
@@ -100,7 +286,7 @@ pub fn make_backend() -> Result<Box<dyn XrRuntimeBackend>, VrError> {
 // Real backend (feature `openxr`)
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "openxr", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "openxr", not(target_family = "wasm")))]
 mod real {
     use super::*;
     use crate::pose::Pose;
@@ -232,17 +418,34 @@ mod real {
                 Ok((instance, system)) => {
                     let props = match instance.properties() {
                         Ok(p) => p,
-                        Err(e) => return RuntimeInfo::unavailable(format!("could not read runtime properties: {e:?}")),
+                        Err(e) => {
+                            return RuntimeInfo::unavailable(format!(
+                                "could not read runtime properties: {e:?}"
+                            ))
+                        }
                     };
                     let sys_props = match instance.system_properties(system) {
                         Ok(p) => p,
-                        Err(e) => return RuntimeInfo::unavailable(format!("could not read system properties: {e:?}")),
+                        Err(e) => {
+                            return RuntimeInfo::unavailable(format!(
+                                "could not read system properties: {e:?}"
+                            ))
+                        }
                     };
                     let views = instance
-                        .enumerate_view_configuration_views(system, xr::ViewConfigurationType::PRIMARY_STEREO)
+                        .enumerate_view_configuration_views(
+                            system,
+                            xr::ViewConfigurationType::PRIMARY_STEREO,
+                        )
                         .unwrap_or_default();
                     let (view_size, fov_deg) = views.first().map_or(((0, 0), 0.0), |v| {
-                        ((v.recommended_image_rect_width, v.recommended_image_rect_height), 0.0)
+                        (
+                            (
+                                v.recommended_image_rect_width,
+                                v.recommended_image_rect_height,
+                            ),
+                            0.0,
+                        )
                     });
                     let tracking = if sys_props.tracking_properties.position_tracking {
                         "position + orientation tracking"
@@ -267,7 +470,9 @@ mod real {
             if self.live.is_some() {
                 return Err(VrError::AlreadyRunning);
             }
-            let handles = self.vulkan_handles.ok_or(VrError::GraphicsBindingRequired)?;
+            let handles = self
+                .vulkan_handles
+                .ok_or(VrError::GraphicsBindingRequired)?;
             let (instance, system) = self.ensure_instance()?;
             // The runtime must accept the engine's Vulkan device.
             let _reqs = instance
@@ -278,8 +483,9 @@ mod real {
             // refuses the session otherwise. The physical device the
             // renderer created its VkDevice from must be the one the
             // runtime picks for this system.
-            let runtime_device = unsafe { instance.vulkan_graphics_device(system, handles.instance) }
-                .map_err(|e| VrError::OpenXr(format!("Vulkan graphics device: {e:?}")))?;
+            let runtime_device =
+                unsafe { instance.vulkan_graphics_device(system, handles.instance) }
+                    .map_err(|e| VrError::OpenXr(format!("Vulkan graphics device: {e:?}")))?;
             if runtime_device != handles.physical_device {
                 return Err(VrError::OpenXr(
                     "the renderer's VkPhysicalDevice is not the one the runtime picked for this system — create the VkDevice from instance.vulkan_graphics_device() instead".into(),
@@ -308,19 +514,31 @@ mod real {
             // Swapchain: one swapchain, two array layers (one per
             // eye), runtime-recommended size scaled by render_scale.
             let views = instance
-                .enumerate_view_configuration_views(system, xr::ViewConfigurationType::PRIMARY_STEREO)
+                .enumerate_view_configuration_views(
+                    system,
+                    xr::ViewConfigurationType::PRIMARY_STEREO,
+                )
                 .map_err(|e| VrError::OpenXr(format!("enumerate view configuration: {e:?}")))?;
-            let recommended = views.first().ok_or_else(|| VrError::OpenXr("runtime reported no stereo views".into()))?;
-            let width = ((recommended.recommended_image_rect_width as f32 * config.render_scale) as u32).max(64);
-            let height = ((recommended.recommended_image_rect_height as f32 * config.render_scale) as u32).max(64);
+            let recommended = views
+                .first()
+                .ok_or_else(|| VrError::OpenXr("runtime reported no stereo views".into()))?;
+            let width = ((recommended.recommended_image_rect_width as f32 * config.render_scale)
+                as u32)
+                .max(64);
+            let height = ((recommended.recommended_image_rect_height as f32 * config.render_scale)
+                as u32)
+                .max(64);
             let formats = session
                 .enumerate_swapchain_formats()
                 .map_err(|e| VrError::OpenXr(format!("enumerate swapchain formats: {e:?}")))?;
-            let format = *formats.first().ok_or_else(|| VrError::OpenXr("runtime offered no swapchain formats".into()))?;
+            let format = *formats
+                .first()
+                .ok_or_else(|| VrError::OpenXr("runtime offered no swapchain formats".into()))?;
             let swapchain = session
                 .create_swapchain(&xr::SwapchainCreateInfo {
                     create_flags: xr::SwapchainCreateFlags::EMPTY,
-                    usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED,
+                    usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+                        | xr::SwapchainUsageFlags::SAMPLED,
                     format,
                     sample_count: recommended.recommended_swapchain_sample_count,
                     width,
@@ -347,7 +565,9 @@ mod real {
                             break;
                         }
                         if state == xr::SessionState::EXITING {
-                            return Err(VrError::OpenXr(format!("runtime session state {state:?} before READY")));
+                            return Err(VrError::OpenXr(format!(
+                                "runtime session state {state:?} before READY"
+                            )));
                         }
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
@@ -356,9 +576,13 @@ mod real {
                 }
             }
             if !ready {
-                return Err(VrError::OpenXr("runtime did not reach READY state within 6 s".into()));
+                return Err(VrError::OpenXr(
+                    "runtime did not reach READY state within 6 s".into(),
+                ));
             }
-            session.begin(xr::ViewConfigurationType::PRIMARY_STEREO).map_err(|e| VrError::OpenXr(format!("begin session: {e:?}")))?;
+            session
+                .begin(xr::ViewConfigurationType::PRIMARY_STEREO)
+                .map_err(|e| VrError::OpenXr(format!("begin session: {e:?}")))?;
             self.live = Some(LiveSession {
                 _instance: instance,
                 session,
@@ -389,7 +613,9 @@ mod real {
                 let mut stopping = false;
                 for _ in 0..600 {
                     match live._instance.poll_event(&mut buffer) {
-                        Ok(Some(xr::Event::SessionStateChanged(ev))) if ev.state() == xr::SessionState::STOPPING => {
+                        Ok(Some(xr::Event::SessionStateChanged(ev)))
+                            if ev.state() == xr::SessionState::STOPPING =>
+                        {
                             stopping = true;
                             break;
                         }
@@ -432,27 +658,66 @@ mod real {
             }
             if let Some(state) = ended_state {
                 self.end_session();
-                return Err(VrError::OpenXr(format!("runtime session ended ({state:?})")));
+                return Err(VrError::OpenXr(format!(
+                    "runtime session ended ({state:?})"
+                )));
             }
             let Some(live) = self.live.as_mut() else {
                 return Err(VrError::NotRunning);
             };
-            let state = live.frame_waiter.wait().map_err(|e| VrError::OpenXr(format!("wait frame: {e:?}")))?;
-            let image_index = live
-                .swapchain
-                .acquire_image()
-                .map_err(|e| VrError::OpenXr(format!("acquire swapchain image: {e:?}")))?;
-            live.swapchain
-                .wait_image(xr::Duration::INFINITE)
-                .map_err(|e| VrError::OpenXr(format!("wait swapchain image: {e:?}")))?;
-            live.frame_stream.begin().map_err(|e| VrError::OpenXr(format!("begin frame: {e:?}")))?;
+            let mut predicted_display_time = None;
+            let (state, image_index) = start_frame_with_image(|command| match command {
+                FrameImageCommand::WaitFrame => {
+                    let state = live
+                        .frame_waiter
+                        .wait()
+                        .map_err(|e| VrError::OpenXr(format!("wait frame: {e:?}")))?;
+                    predicted_display_time = Some(state.predicted_display_time);
+                    Ok(FrameImageValue::State(state))
+                }
+                FrameImageCommand::BeginFrame => live
+                    .frame_stream
+                    .begin()
+                    .map(|_| FrameImageValue::Unit)
+                    .map_err(|e| VrError::OpenXr(format!("begin frame: {e:?}"))),
+                FrameImageCommand::AcquireImage => live
+                    .swapchain
+                    .acquire_image()
+                    .map(FrameImageValue::Image)
+                    .map_err(|e| VrError::OpenXr(format!("acquire swapchain image: {e:?}"))),
+                FrameImageCommand::WaitImage => live
+                    .swapchain
+                    .wait_image(xr::Duration::INFINITE)
+                    .map(|_| FrameImageValue::Unit)
+                    .map_err(|e| VrError::OpenXr(format!("wait swapchain image: {e:?}"))),
+                FrameImageCommand::ReleaseImage => live
+                    .swapchain
+                    .release_image()
+                    .map(|_| FrameImageValue::Unit)
+                    .map_err(|e| VrError::OpenXr(format!("release swapchain image: {e:?}"))),
+                FrameImageCommand::EndWithoutLayers => {
+                    if let Some(time) = predicted_display_time {
+                        let _ = live
+                            .frame_stream
+                            .end(time, xr::EnvironmentBlendMode::OPAQUE, &[]);
+                    }
+                    Ok(FrameImageValue::Unit)
+                }
+            })?;
             let outcome: Result<StereoFrame, VrError> = (|| {
                 let (flags, views) = live
                     .session
-                    .locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, state.predicted_display_time, &live.space)
+                    .locate_views(
+                        xr::ViewConfigurationType::PRIMARY_STEREO,
+                        state.predicted_display_time,
+                        &live.space,
+                    )
                     .map_err(|e| VrError::OpenXr(format!("locate views: {e:?}")))?;
                 if views.len() < 2 {
-                    return Err(VrError::OpenXr(format!("runtime located {} views, expected 2", views.len())));
+                    return Err(VrError::OpenXr(format!(
+                        "runtime located {} views, expected 2",
+                        views.len()
+                    )));
                 }
                 let head_tracking = if flags.contains(xr::ViewStateFlags::POSITION_VALID)
                     && flags.contains(xr::ViewStateFlags::ORIENTATION_VALID)
@@ -463,10 +728,17 @@ mod real {
                 } else {
                     TrackingState::Lost
                 };
-                let to_pose = |v: &xr::View| Pose::new(
-                    [v.pose.position.x, v.pose.position.y, v.pose.position.z],
-                    [v.pose.orientation.x, v.pose.orientation.y, v.pose.orientation.z, v.pose.orientation.w],
-                );
+                let to_pose = |v: &xr::View| {
+                    Pose::new(
+                        [v.pose.position.x, v.pose.position.y, v.pose.position.z],
+                        [
+                            v.pose.orientation.x,
+                            v.pose.orientation.y,
+                            v.pose.orientation.z,
+                            v.pose.orientation.w,
+                        ],
+                    )
+                };
                 let to_fov = |v: &xr::View| Fov {
                     left: v.fov.angle_left,
                     right: v.fov.angle_right,
@@ -499,7 +771,9 @@ mod real {
                 // Draw each eye (renderer) or skip drawing when no
                 // submitter is installed — the frame still ends,
                 // with no layers, so poses keep flowing.
-                if let Some(submitter) = self.submitter.as_mut() {
+                let policy = frame_render_policy(state.should_render, self.submitter.is_some());
+                if policy.draw_eyes {
+                    let submitter = self.submitter.as_mut().unwrap();
                     let vk_image = live.swapchain_images[image_index as usize] as *const c_void;
                     submitter.draw_eye(Eye::Left, &left, vk_image, image_index)?;
                     submitter.draw_eye(Eye::Right, &right, vk_image, image_index)?;
@@ -540,12 +814,24 @@ mod real {
                     // end it with no layers rather than wedging
                     // the runtime.
                     let _ = live.swapchain.release_image();
-                    let _ = live.frame_stream.end(state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[]);
+                    let _ = live.frame_stream.end(
+                        state.predicted_display_time,
+                        xr::EnvironmentBlendMode::OPAQUE,
+                        &[],
+                    );
                     return Err(e);
                 }
             };
-            live.swapchain.release_image().map_err(|e| VrError::OpenXr(format!("release swapchain image: {e:?}")))?;
-            if self.submitter.is_some() {
+            if let Err(e) = live.swapchain.release_image() {
+                let _ = live.frame_stream.end(
+                    state.predicted_display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &[],
+                );
+                return Err(VrError::OpenXr(format!("release swapchain image: {e:?}")));
+            }
+            if frame_render_policy(state.should_render, self.submitter.is_some()).submit_projection
+            {
                 // The layer borrows the per-eye views, so the
                 // views must live in named bindings, not in a
                 // temporary array.
@@ -558,7 +844,10 @@ mod real {
                             .image_array_index(0)
                             .image_rect(xr::Rect2Di {
                                 offset: xr::Offset2Di { x: 0, y: 0 },
-                                extent: xr::Extent2Di { width: live.view_size.0 as i32, height: live.view_size.1 as i32 },
+                                extent: xr::Extent2Di {
+                                    width: live.view_size.0 as i32,
+                                    height: live.view_size.1 as i32,
+                                },
                             }),
                     );
                 let right_view = xr::CompositionLayerProjectionView::new()
@@ -570,17 +859,30 @@ mod real {
                             .image_array_index(1)
                             .image_rect(xr::Rect2Di {
                                 offset: xr::Offset2Di { x: 0, y: 0 },
-                                extent: xr::Extent2Di { width: live.view_size.0 as i32, height: live.view_size.1 as i32 },
+                                extent: xr::Extent2Di {
+                                    width: live.view_size.0 as i32,
+                                    height: live.view_size.1 as i32,
+                                },
                             }),
                     );
                 let view_list = [left_view, right_view];
-                let layer = xr::CompositionLayerProjection::new().space(&live.space).views(&view_list);
+                let layer = xr::CompositionLayerProjection::new()
+                    .space(&live.space)
+                    .views(&view_list);
                 live.frame_stream
-                    .end(state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[&layer])
+                    .end(
+                        state.predicted_display_time,
+                        xr::EnvironmentBlendMode::OPAQUE,
+                        &[&layer],
+                    )
                     .map_err(|e| VrError::OpenXr(format!("end frame: {e:?}")))?;
             } else {
                 live.frame_stream
-                    .end(state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[])
+                    .end(
+                        state.predicted_display_time,
+                        xr::EnvironmentBlendMode::OPAQUE,
+                        &[],
+                    )
                     .map_err(|e| VrError::OpenXr(format!("end frame: {e:?}")))?;
             }
             self.frame_index += 1;
@@ -596,8 +898,17 @@ mod real {
     impl IntoXrPose for Pose {
         fn into_xr(self) -> xr::Posef {
             xr::Posef {
-                orientation: xr::Quaternionf { x: self.orientation[0], y: self.orientation[1], z: self.orientation[2], w: self.orientation[3] },
-                position: xr::Vector3f { x: self.position[0], y: self.position[1], z: self.position[2] },
+                orientation: xr::Quaternionf {
+                    x: self.orientation[0],
+                    y: self.orientation[1],
+                    z: self.orientation[2],
+                    w: self.orientation[3],
+                },
+                position: xr::Vector3f {
+                    x: self.position[0],
+                    y: self.position[1],
+                    z: self.position[2],
+                },
             }
         }
     }
@@ -606,10 +917,15 @@ mod real {
     }
     impl IntoXrFov for Fov {
         fn into_xr(self) -> xr::Fovf {
-            xr::Fovf { angle_left: self.left, angle_right: self.right, angle_up: self.up, angle_down: self.down }
+            xr::Fovf {
+                angle_left: self.left,
+                angle_right: self.right,
+                angle_up: self.up,
+                angle_down: self.down,
+            }
         }
     }
 }
 
-#[cfg(all(feature = "openxr", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "openxr", not(target_family = "wasm")))]
 pub use real::OpenXrRuntime;

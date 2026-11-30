@@ -1,13 +1,11 @@
 //! Tracking data into the scene: head pose → camera object,
 //! controller poses → controller objects.
 //!
-//! The VR layer does NOT own a second scene graph. It writes
-//! poses into the engine's own `Scene`, so the renderer (which
-//! already renders from the camera object), the automatic
-//! lighting and the physics all see the VR player as just
-//! another moving camera + two moving objects. Scripts read the
-//! controller objects with the existing `get_object` calls —
-//! that is the scripting seam, no new Lua globals needed.
+//! The VR layer does NOT own a second scene graph. It writes poses
+//! into the engine's own `Scene`; scripts read controller objects
+//! with the existing `get_object` calls. Standard scene rendering can
+//! resolve an explicitly active camera, but OpenXR still has no stereo
+//! submitter to render and compose per-eye views.
 
 use crate::pose::Pose;
 use crate::runtime::{ControllerState, Hand, TrackingState};
@@ -29,8 +27,10 @@ pub fn head_pose_to_camera_euler(head: &Pose) -> (Vec3, Vec3) {
 
 /// Drive the scene camera from the head pose.
 ///
-/// - If the scene already has a `Camera` object, the first one
-///   is moved (its id is returned).
+/// - If the scene already has a `Camera` object, the first one in
+///   object order is moved (its id is returned). This is only the
+///   VR tracking target; it does not set `Scene.active_camera_id` or
+///   submit OpenXR per-eye views to the renderer.
 /// - Otherwise a `vr_head_camera` object is created and moved.
 /// - An invalid pose (NaN, non-unit quaternion) is refused and
 ///   the camera is left where it was — a bad pose must never
@@ -40,7 +40,11 @@ pub fn apply_head_pose_to_scene(scene: &mut Scene, head: &Pose) -> Option<String
         return None;
     }
     let (position, rotation) = head_pose_to_camera_euler(head);
-    if let Some(cam) = scene.objects.iter_mut().find(|o| o.kind == ObjectKind::Camera) {
+    if let Some(cam) = scene
+        .objects
+        .iter_mut()
+        .find(|o| o.kind == ObjectKind::Camera)
+    {
         cam.position = position;
         cam.rotation = rotation;
         return Some(cam.id.clone());
@@ -57,6 +61,7 @@ pub fn apply_head_pose_to_scene(scene: &mut Scene, head: &Pose) -> Option<String
         physics: Default::default(),
         behaviours: Default::default(),
         light: None,
+        camera_settings: Some(Default::default()),
         material: Default::default(),
         auto_collider: Default::default(),
     };
@@ -74,7 +79,10 @@ pub fn apply_head_pose_to_scene(scene: &mut Scene, head: &Pose) -> Option<String
 /// moved to a stale pose; `Limited` still updates (a shaky pose
 /// beats a frozen one for hands, unlike the head).
 /// Returns the ids that were created or updated.
-pub fn sync_controllers_to_scene(scene: &mut Scene, controllers: &[ControllerState; 2]) -> Vec<String> {
+pub fn sync_controllers_to_scene(
+    scene: &mut Scene,
+    controllers: &[ControllerState; 2],
+) -> Vec<String> {
     let mut touched = Vec::new();
     for controller in controllers {
         let (id, name) = match controller.hand {
@@ -111,6 +119,7 @@ pub fn sync_controllers_to_scene(scene: &mut Scene, controllers: &[ControllerSta
                     physics: Default::default(),
                     behaviours: Default::default(),
                     light: None,
+                    camera_settings: None,
                     material: Default::default(),
                     auto_collider: Default::default(),
                 };
@@ -132,6 +141,7 @@ mod tests {
             name: "test".into(),
             objects: vec![],
             events: vec![],
+            active_camera_id: None,
             background: [0.0; 3],
             lighting_quality: Default::default(),
             frame_gen: Default::default(),
@@ -151,6 +161,7 @@ mod tests {
             physics: Default::default(),
             behaviours: Default::default(),
             light: None,
+            camera_settings: Some(Default::default()),
             material: Default::default(),
             auto_collider: Default::default(),
         }
@@ -187,7 +198,10 @@ mod tests {
     fn invalid_head_pose_is_refused() {
         let mut scene = empty_scene();
         scene.objects.push(camera_object("cam"));
-        let bad = Pose { position: [f32::NAN, 0.0, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] };
+        let bad = Pose {
+            position: [f32::NAN, 0.0, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
         assert_eq!(apply_head_pose_to_scene(&mut scene, &bad), None);
         assert_eq!(scene.objects[0].position, Vec3::zero());
     }
@@ -204,19 +218,33 @@ mod tests {
             thumbstick: [0.0, 0.0],
             buttons: 0,
         };
-        let both = [mk(Hand::Left, TrackingState::Valid), mk(Hand::Right, TrackingState::Valid)];
+        let both = [
+            mk(Hand::Left, TrackingState::Valid),
+            mk(Hand::Right, TrackingState::Valid),
+        ];
         sync_controllers_to_scene(&mut scene, &both);
         assert_eq!(scene.objects.len(), 2);
         assert!(scene.objects.iter().all(|o| o.visible));
         // Move the left controller; lose the right one.
-        let moved = [mk(Hand::Left, TrackingState::Valid), mk(Hand::Right, TrackingState::Lost)];
+        let moved = [
+            mk(Hand::Left, TrackingState::Valid),
+            mk(Hand::Right, TrackingState::Lost),
+        ];
         let mut moved_left = moved;
         moved_left[0].pose = Pose::from_position_euler([0.9, 1.1, -0.3], 0.0, 0.0, 0.0);
         sync_controllers_to_scene(&mut scene, &moved_left);
         assert_eq!(scene.objects.len(), 2, "still no duplicates");
-        let left = scene.objects.iter().find(|o| o.id == VR_CONTROLLER_LEFT_ID).unwrap();
+        let left = scene
+            .objects
+            .iter()
+            .find(|o| o.id == VR_CONTROLLER_LEFT_ID)
+            .unwrap();
         assert!((left.position.x - 0.9).abs() < 1e-6);
-        let right = scene.objects.iter().find(|o| o.id == VR_CONTROLLER_RIGHT_ID).unwrap();
+        let right = scene
+            .objects
+            .iter()
+            .find(|o| o.id == VR_CONTROLLER_RIGHT_ID)
+            .unwrap();
         assert!(!right.visible, "lost controller is hidden, not moved");
     }
 }

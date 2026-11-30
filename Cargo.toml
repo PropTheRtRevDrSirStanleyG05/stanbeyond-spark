@@ -91,15 +91,15 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
 # NOTE: tokio is intentionally NOT a workspace dependency: its
 # feature set must differ by target (see below), and a single
 # workspace entry cannot express that. Each tokio consumer declares
-# its own target-specific tokio (native: rt-multi-thread; wasm32:
-# current-thread rt only — tokio refuses rt-multi-thread on wasm).
+# its own target-specific tokio (native: rt-multi-thread; the wasm
+# family: current-thread rt only — tokio refuses rt-multi-thread there).
 
 # xattr 0.2.3 assumes libc::ENOATTR exists on Linux; it does not
 # (ENOATTR is macOS/BSD — the Linux errno is ENODATA). The vendored

@@ -65,8 +65,11 @@ impl SpriteAnimation {
     }
 
     /// Total duration of one loop, in milliseconds.
-    pub fn total_duration_ms(&self) -> u32 {
-        self.frames.iter().map(|f| f.duration_ms).sum()
+    pub fn total_duration_ms(&self) -> u64 {
+        self.frames
+            .iter()
+            .map(|f| f.duration_ms.max(1) as u64)
+            .sum()
     }
 
     pub fn add_frame(&mut self, frame: Frame) {
@@ -79,12 +82,15 @@ impl SpriteAnimation {
         if self.frames.len() <= 1 || index >= self.frames.len() {
             return false;
         }
+        let previous_current = self.current;
         self.frames.remove(index);
-        if self.current >= self.frames.len() {
+        if previous_current == index {
+            self.current = index.min(self.frames.len() - 1);
+            self.elapsed_ms = 0;
+        } else if previous_current > index {
+            self.current = previous_current - 1;
+        } else if previous_current >= self.frames.len() {
             self.current = self.frames.len() - 1;
-        }
-        if self.current > index {
-            self.current -= 1;
         }
         true
     }
@@ -122,24 +128,43 @@ impl SpriteAnimation {
     /// according to their own durations; at the end it loops (when
     /// `looping`) or stops on the last frame.
     pub fn advance(&mut self, dt_ms: u32) {
-        if self.frames.is_empty() {
+        if self.frames.is_empty() || self.current >= self.frames.len() {
             return;
         }
-        self.elapsed_ms += dt_ms;
-        loop {
-            let dur = self.frames[self.current].duration_ms;
-            if self.elapsed_ms < dur {
-                break;
+        let dur = self.frames[self.current].duration_ms.max(1);
+        self.elapsed_ms = self.elapsed_ms.min(dur);
+        if !self.looping {
+            if self.current + 1 == self.frames.len() && self.elapsed_ms == dur {
+                return;
             }
-            self.elapsed_ms -= dur;
-            if self.current + 1 < self.frames.len() {
+            let mut remaining = self.elapsed_ms as u64 + dt_ms as u64;
+            while remaining >= self.frames[self.current].duration_ms.max(1) as u64 {
+                let frame_duration = self.frames[self.current].duration_ms.max(1) as u64;
+                remaining -= frame_duration;
+                if self.current + 1 == self.frames.len() {
+                    self.elapsed_ms = frame_duration as u32;
+                    return;
+                }
                 self.current += 1;
-            } else if self.looping {
-                self.current = 0;
-            } else {
-                self.elapsed_ms = dur; // pin at end of last frame
-                break;
             }
+            self.elapsed_ms = remaining as u32;
+            return;
+        }
+        let total = self.total_duration_ms();
+        let before: u64 = self.frames[..self.current]
+            .iter()
+            .map(|frame| frame.duration_ms.max(1) as u64)
+            .sum();
+        let position = (before + self.elapsed_ms as u64 + dt_ms as u64) % total;
+        let mut position = position;
+        for (index, frame) in self.frames.iter().enumerate() {
+            let frame_duration = frame.duration_ms.max(1) as u64;
+            if position < frame_duration {
+                self.current = index;
+                self.elapsed_ms = position as u32;
+                return;
+            }
+            position -= frame_duration;
         }
     }
 
@@ -150,12 +175,12 @@ impl SpriteAnimation {
         if total == 0 || self.frames.is_empty() {
             return 0;
         }
-        let mut t = t_ms % total;
+        let mut t = t_ms as u64 % total;
         for (i, f) in self.frames.iter().enumerate() {
-            if t < f.duration_ms {
+            if t < f.duration_ms.max(1) as u64 {
                 return i;
             }
-            t -= f.duration_ms;
+            t -= f.duration_ms.max(1) as u64;
         }
         self.frames.len() - 1
     }
@@ -212,6 +237,69 @@ mod tests {
     }
 
     #[test]
+    fn removing_before_current_at_last_index_keeps_same_surviving_frame() {
+        let mut anim = SpriteAnimation::new("walk", frame_with(Rgba::BLACK, 100));
+        for colour in [Rgba::WHITE, Rgba::rgb(255, 0, 0), Rgba::rgb(0, 255, 0)] {
+            anim.add_frame(frame_with(colour, 100));
+        }
+        anim.current = 3;
+
+        assert!(anim.remove_frame(0));
+
+        assert_eq!(anim.current, 2);
+        assert_eq!(
+            anim.current_frame().unwrap().canvas.get(0, 0),
+            Some(Rgba::rgb(0, 255, 0))
+        );
+    }
+
+    #[test]
+    fn removing_current_selects_next_frame_or_previous_at_end() {
+        let mut anim = SpriteAnimation::new("walk", frame_with(Rgba::BLACK, 100));
+        anim.add_frame(frame_with(Rgba::WHITE, 100));
+        anim.add_frame(frame_with(Rgba::rgb(255, 0, 0), 100));
+        anim.current = 1;
+
+        assert!(anim.remove_frame(1));
+        assert_eq!(anim.current, 1);
+        assert_eq!(
+            anim.current_frame().unwrap().canvas.get(0, 0),
+            Some(Rgba::rgb(255, 0, 0))
+        );
+
+        assert!(anim.remove_frame(1));
+        assert_eq!(anim.current, 0);
+        assert_eq!(
+            anim.current_frame().unwrap().canvas.get(0, 0),
+            Some(Rgba::BLACK)
+        );
+    }
+
+    #[test]
+    fn removing_current_resets_elapsed_before_short_replacement() {
+        let mut anim = SpriteAnimation::new("walk", frame_with(Rgba::BLACK, 100));
+        anim.add_frame(frame_with(Rgba::WHITE, 20));
+        anim.add_frame(frame_with(Rgba::rgb(255, 0, 0), 100));
+        anim.current = 0;
+        anim.elapsed_ms = 80;
+
+        assert!(anim.remove_frame(0));
+        assert_eq!(anim.current, 0);
+        assert_eq!(anim.elapsed_ms, 0);
+
+        anim.advance(1);
+        assert_eq!(anim.current, 0, "replacement gets its full duration");
+        anim.advance(18);
+        assert_eq!(anim.current, 0, "still inside the replacement frame");
+        anim.advance(1);
+        assert_eq!(
+            anim.current, 1,
+            "replacement advances only at its own duration"
+        );
+        assert_eq!(anim.elapsed_ms, 0);
+    }
+
+    #[test]
     fn advance_respects_per_frame_durations_and_loops() {
         let mut anim = SpriteAnimation::new("walk", frame_with(Rgba::rgb(255, 0, 0), 100));
         anim.add_frame(frame_with(Rgba::rgb(0, 255, 0), 200));
@@ -239,6 +327,24 @@ mod tests {
         assert_eq!(anim.current, 1);
         anim.advance(1000);
         assert_eq!(anim.current, 1, "pinned on the last frame");
+    }
+
+    #[test]
+    fn deserialized_zero_durations_and_large_durations_advance_safely() {
+        let mut anim = SpriteAnimation::from_json(
+            r#"{"name":"zero","frames":[{"canvas":{"width":1,"height":1,"pixels":[{"r":0,"g":0,"b":0,"a":0}]},"duration_ms":0,"onion_skin":false}],"current":0,"elapsed_ms":0,"looping":true}"#,
+        )
+        .unwrap();
+        anim.advance(1);
+        assert_eq!(anim.elapsed_ms, 0);
+
+        let frame = frame_with(Rgba::BLACK, u32::MAX);
+        let mut large = SpriteAnimation::new("large", frame.clone());
+        large.add_frame(frame);
+        assert_eq!(large.total_duration_ms(), 2 * u32::MAX as u64);
+        large.advance(u32::MAX);
+        assert_eq!(large.current, 1);
+        assert_eq!(large.elapsed_ms, 0);
     }
 
     #[test]

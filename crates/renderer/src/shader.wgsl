@@ -1,7 +1,7 @@
 // STANBEYOND Spark — renderer shader (v0.1).
 //
-// One vertex/fragment shader serves both pipelines (2D quads and 3D
-// cube placeholders). Automatic lighting: the fragment shader
+// One vertex/fragment shader serves 2D quads, imported 3D meshes and
+// cube placeholders. Automatic lighting: the fragment shader
 // evaluates every scene light (up to 8) against the fragment's
 // material — the (light type x material kind) dispatch from
 // lighting.rs selects the branch per fragment.
@@ -50,21 +50,41 @@ var<uniform> shadow_uniforms: ShadowUniforms;
 var shadow_map: texture_depth_2d;
 @group(0) @binding(3)
 var shadow_sampler: sampler_comparison;
+@group(1) @binding(0)
+var base_color_texture: texture_2d<f32>;
+@group(1) @binding(1)
+var base_color_sampler: sampler;
+@group(1) @binding(2)
+var metallic_roughness_texture: texture_2d<f32>;
+@group(1) @binding(3)
+var metallic_roughness_sampler: sampler;
+@group(1) @binding(4)
+var normal_texture: texture_2d<f32>;
+@group(1) @binding(5)
+var normal_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) shade: f32,
+    @location(3) material_tex_coords: vec4<f32>,
+    @location(4) normal_tex_coords: vec2<f32>,
+    @location(5) tangent: vec4<f32>,
 }
 
 struct InstanceInput {
-    @location(3) m0: vec4<f32>,
-    @location(4) m1: vec4<f32>,
-    @location(5) m2: vec4<f32>,
-    @location(6) m3: vec4<f32>,
-    @location(7) colour: vec4<f32>,
+    @location(6) m0: vec4<f32>,
+    @location(7) m1: vec4<f32>,
+    @location(8) m2: vec4<f32>,
+    @location(9) m3: vec4<f32>,
+    @location(10) n0: vec4<f32>,
+    @location(11) n1: vec4<f32>,
+    @location(12) n2: vec4<f32>,
+    @location(13) colour: vec4<f32>,
     // x = metallic, y = roughness, z = emissive strength, w = material kind
-    @location(8) material: vec4<f32>,
+    @location(14) material: vec4<f32>,
+    // x = alpha mode, y = alpha cutoff, z = normal scale, w = use normal map
+    @location(15) render_params: vec4<f32>,
 }
 
 struct VertexOutput {
@@ -74,15 +94,25 @@ struct VertexOutput {
     @location(2) albedo: vec3<f32>,
     @location(3) shade: f32,
     @location(4) material: vec4<f32>,
+    @location(5) tex_coords: vec2<f32>,
+    @location(6) render_params: vec4<f32>,
+    @location(7) albedo_alpha: f32,
+    @location(8) metallic_roughness_tex_coords: vec2<f32>,
+    @location(9) normal_tex_coords: vec2<f32>,
+    @location(10) world_tangent: vec4<f32>,
 }
 
 @vertex
 fn vs_main(v: VertexInput, i: InstanceInput) -> VertexOutput {
     let model = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
     let world = model * vec4<f32>(v.position, 1.0);
-    // Normal matrix: rotation part only (uniform scale in v0.1, so no
-    // inverse-transpose needed).
-    let n = normalize((model * vec4<f32>(v.normal, 0.0)).xyz);
+    // Normals use the inverse-transpose of the model matrix so
+    // non-uniform object scale preserves perpendicularity to surfaces.
+    let normal_matrix = mat3x3<f32>(i.n0.xyz, i.n1.xyz, i.n2.xyz);
+    let n = normalize(normal_matrix * v.normal);
+    let model_linear = mat3x3<f32>(i.m0.xyz, i.m1.xyz, i.m2.xyz);
+    let tangent = normalize(model_linear * v.tangent.xyz);
+    let orientation = select(1.0, -1.0, dot(i.m0.xyz, cross(i.m1.xyz, i.m2.xyz)) < 0.0);
     var out: VertexOutput;
     out.position = uniforms.view_proj * world;
     out.world_pos = world.xyz;
@@ -90,28 +120,60 @@ fn vs_main(v: VertexInput, i: InstanceInput) -> VertexOutput {
     out.albedo = i.colour.rgb;
     out.shade = v.shade;
     out.material = i.material;
+    out.tex_coords = v.material_tex_coords.xy;
+    out.render_params = i.render_params;
+    out.albedo_alpha = i.colour.a;
+    out.metallic_roughness_tex_coords = v.material_tex_coords.zw;
+    out.normal_tex_coords = v.normal_tex_coords;
+    out.world_tangent = vec4<f32>(tangent, v.tangent.w * orientation);
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let albedo = in.albedo * in.shade;
-    let metallic = in.material.x;
-    let roughness = clamp(in.material.y, 0.05, 1.0);
+    let texel = textureSample(base_color_texture, base_color_sampler, in.tex_coords);
+    let albedo = in.albedo * in.shade * texel.rgb;
+    let alpha = in.albedo_alpha * texel.a;
+    if (in.render_params.x > 0.5 && in.render_params.x < 1.5 && alpha < in.render_params.y) {
+        discard;
+    }
+    let output_alpha = select(1.0, alpha, in.render_params.x > 1.5);
+    let metallic_roughness = textureSample(
+        metallic_roughness_texture,
+        metallic_roughness_sampler,
+        in.metallic_roughness_tex_coords,
+    );
+    let metallic = in.material.x * metallic_roughness.b;
+    let roughness = clamp(in.material.y * metallic_roughness.g, 0.05, 1.0);
     let emissive_strength = in.material.z;
     let mat_kind = in.material.w;
 
     // Unlit: albedo only, lights ignored.
     if (mat_kind > 0.5 && mat_kind < 1.5) {
-        return vec4<f32>(albedo, 1.0);
+        return vec4<f32>(albedo, output_alpha);
     }
     // Emissive: glows from its own strength, lights ignored.
     if (mat_kind > 1.5) {
-        return vec4<f32>(albedo * (1.0 + emissive_strength), 1.0);
+        return vec4<f32>(albedo * (1.0 + emissive_strength), output_alpha);
     }
 
     // PBR path.
-    let n = normalize(in.world_normal);
+    var n = normalize(in.world_normal);
+    if (in.render_params.w > 0.5) {
+        let tangent = normalize(in.world_tangent.xyz - n * dot(n, in.world_tangent.xyz));
+        let bitangent = normalize(cross(n, tangent)) * in.world_tangent.w;
+        let sampled_normal = textureSample(normal_texture, normal_sampler, in.normal_tex_coords).xyz
+            * 2.0 - vec3<f32>(1.0);
+        let tangent_normal = normalize(vec3<f32>(
+            sampled_normal.xy * in.render_params.z,
+            sampled_normal.z,
+        ));
+        n = normalize(
+            tangent * tangent_normal.x
+                + bitangent * tangent_normal.y
+                + n * tangent_normal.z,
+        );
+    }
     let v = normalize(uniforms.camera_pos - in.world_pos);
     // Small baseline so PBR objects are never pitch black.
     var colour = albedo * 0.03;
@@ -192,5 +254,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         colour = colour + (albedo * diffuse + vec3<f32>(specular)) * light_colour * attenuation * shadow_factor;
     }
 
-    return vec4<f32>(clamp(colour, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return vec4<f32>(clamp(colour, vec3<f32>(0.0), vec3<f32>(1.0)), output_alpha);
+}
+
+@fragment
+fn fs_shadow(in: VertexOutput) {
+    if (in.render_params.x > 0.5 && in.render_params.x < 1.5) {
+        let alpha = in.albedo_alpha * textureSample(base_color_texture, base_color_sampler, in.tex_coords).a;
+        if (alpha < in.render_params.y) {
+            discard;
+        }
+    }
 }

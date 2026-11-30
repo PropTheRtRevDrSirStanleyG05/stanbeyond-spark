@@ -1,8 +1,9 @@
 # VR/XR via OpenXR — STANBEYOND Spark, launch item 36
 
-The engine's VR/XR layer: an OpenXR session that renders the
-current scene stereoscopically and feeds head + hand tracking
-poses into the scene. Own crate (`crates/vr-xr/`), wired into
+The engine's VR/XR layer: OpenXR session management, stereo view
+computation, and head + hand tracking poses fed into the scene.
+Stereo scene rendering/composition is not implemented yet. Own
+crate (`crates/vr-xr/`), wired into
 the editor as a VR panel (`crates/editor/src/vr_panel.rs` —
 mode dropdown + enable checkbox + IPD, off by default).
 
@@ -18,10 +19,12 @@ mode dropdown + enable checkbox + IPD, off by default).
   asymmetric FOV and OpenXR-spec projection matrix in Vulkan
   clip space (depth 0..1) — what the wgpu renderer expects.
 - **Head → camera** (`scene.rs`): the head pose drives the
-  scene's `Camera` object (a `vr_head_camera` object is created
-  when the scene has none), so the existing renderer, automatic
-  lighting and physics render the VR view with no second scene
-  graph. Invalid poses are refused, never applied.
+  first scene `Camera` object's transform (a `vr_head_camera`
+  object is created when the scene has none). Standard scene rendering
+  can resolve an explicitly active camera for single-view rendering,
+  but this helper does not set `Scene.active_camera_id`, and OpenXR
+  per-eye matrices are not submitted. Invalid poses are refused, never
+  applied.
 - **Hands → scene + scripts** (`scene.rs`): controller poses
   keep `vr_controller_left` / `vr_controller_right` objects in
   sync; Lua/Basic scripts read them with the existing
@@ -34,7 +37,10 @@ mode dropdown + enable checkbox + IPD, off by default).
   chosen silently), `OpenXrRuntime` (the real `openxr` 0.19
   binding: loader → instance → HMD system → stereo view
   config → Vulkan session → swapchain → frame loop with
-  `locate_views`).
+  `locate_views`). The frame lifecycle follows OpenXR order:
+  wait frame → begin frame → acquire/wait swapchain image →
+  render/release image → end frame. Failures after begin end the
+  frame without layers, releasing an acquired image when needed.
 - **Graceful degradation**: no runtime ⇒ probe reports
   unavailable, `start()` refuses, the editor runs normally.
   The `openxr` crate loads the loader dynamically, so no
@@ -56,11 +62,10 @@ mode dropdown + enable checkbox + IPD, off by default).
   actions) are the follow-up; the `ControllerState` shape they
   must fill already exists and the mock proves the consumer
   side.
-- **No session has ever run against a real runtime in this
-  repo** (see "Proof" below). The Vulkan session creation,
-  swapchain and frame-loop code is real OpenXR API usage that
-  compiles, but it is **compile-checked only** until a runtime
-  run proves it.
+- **No real-headset session has run yet** (see "Proof" below for
+  the Monado Simulated HMD run). The OpenXR session, swapchain and
+  frame-loop code have been exercised with that runtime, but the
+  hardware path and headset image composition remain unverified.
 
 ## Proof
 
@@ -80,8 +85,10 @@ Run in this VM (2026-11-28):
   VkDevice via `XR_KHR_vulkan_enable2`, session started,
   **5 stereo frames** with `tracking=Valid`, head poses
   drifting a few mm/frame, per-eye FOV 85.0° × 89.2°,
-  clean session end — and the runtime head pose drove a
-  real scene camera object (`pos=(0.0097,-0.0037,-0.0005)`).
+  clean session end — and the runtime head pose updated a real
+  scene camera object's transform (`pos=(0.0097,-0.0037,-0.0005)`).
+  Standard single-view scene rendering supports active cameras, but
+  OpenXR does not yet submit per-eye views for headset composition.
   Full detail: `VR-WORKSPACE-NOTE.md` at the repo root.
 
 ## Still needs real hardware

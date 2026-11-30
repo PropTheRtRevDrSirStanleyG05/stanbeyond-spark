@@ -26,9 +26,7 @@ pub mod types;
 
 pub use builder::{NavmeshBuilder, NavmeshConfig};
 pub use follower::PathFollower;
-pub use types::{
-    AgentRadiusPreset, AreaKind, NavMesh, NavmeshError, Rect, Triangle, Vec2,
-};
+pub use types::{AgentRadiusPreset, AreaKind, NavMesh, NavmeshError, Rect, Triangle, Vec2};
 
 /// Find a smoothed waypoint path across a navmesh.
 ///

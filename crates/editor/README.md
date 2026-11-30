@@ -22,14 +22,29 @@ one editor window:
   `draggable`, `physics`, `tween`, `pathfinding`), physics
   checkboxes + values + shape dropdown, light controls, material
   controls, lighting-quality + frame-gen dropdowns (scene-level),
-  auto-collider checkbox + collider override dropdown.
+  auto-collider checkbox + collider override dropdown, and camera
+  active/projection selectors plus numeric controls for the selected
+  Camera's current projection.
 - **Event sheet** — linear When / If / Do rows (`EventRow`):
   `add_event_row` / `edit_event_row` / `remove_event_row` /
   `move_event_row_up|down` / `set_event_row_enabled`. Every field
   must be in the option catalogs or the call fails. **No node
   graph, no wires, ever.**
-- **Scene view** — placeholder in v0.1 (the renderer crate draws
-  the scene offscreen; the GPUI shell embeds it later).
+- **Play scene viewport** — while native desktop Play is active, a
+  dedicated panel renders the live `PlaySession.scene` with the
+  existing renderer into a clipped 320×180 image. It refreshes every
+  four Play ticks on a background worker; script-drawing shapes stay
+  in a separate preview. The image follows the editor's 3D orbit/dolly
+  controls and aims at the world origin; scene Camera objects are not
+  selected. Asset support or placeholders follow the existing renderer.
+  Running-window visual behavior has not been verified.
+- **Video preview** — the desktop GPUI 2D/3D viewport includes a
+  native preview panel with path entry, open, play/pause, stop,
+  relative seek, direct seek in seconds, and the current decoded frame.
+  `VideoPreviewController<D>` exposes the latest PTS-selected frame;
+  native preview uses system `ffmpeg` + `ffprobe`, which are not
+  bundled. Decode and seek are synchronous and can briefly block the
+  editor. Timeline rows, audio, and Android/Web decoding remain open.
 - **GLB tab** — placeholder state in v0.1 (`GlbTabState`: query +
   selected asset, `search_available: false`). The real
   asset-library search + RAG code-gen live in the `glb-tab`
@@ -38,6 +53,22 @@ one editor window:
 - **Chat panel** — see below.
 - **Bindings menu** — see below.
 - **Script panel** — see below.
+
+## Scene camera inspector
+
+The selected Camera can be activated for standard scene rendering and switched
+between perspective and orthographic projection. The inspector edits the value
+used by the current mode while preserving the inactive value: perspective
+vertical FOV is bounded to **0.1–179.9 degrees**, and orthographic vertical
+height to **0.001–1,000,000 world units**. The shared
+`set_selected_camera_projection_value` API rejects non-finite or out-of-range
+values before mutation. Desktop buttons step FOV by 5 degrees or orthographic
+height by 1 world unit; Android shows the current value and provides separate
+minus/plus touch targets of at least 44dp. Switching projection modes does not
+reset either numeric value.
+
+The desktop Play scene image remains an explicit orbit/dolly preview; it does
+not automatically use the selected scene Camera.
 
 ## Dropdown option catalogs (`src/catalog.rs`)
 
@@ -184,6 +215,18 @@ this module; only the rendering differs).
   transpiler + `ScriptEngine`) → results back into the chat →
   final answer. The `byok` client has no native function-calling,
   so the fenced-JSON convention is the v0.1 tool-call protocol.
+- **Android wiring.** The NativeActivity app loop owns the same
+  `ChatSession`, synchronizes both AI gates, attaches the app's real
+  physics stepper, opens the software keyboard for chat input, and
+  routes Send through `ChatSession::send`. The Android chat panel
+  renders recent messages and readable status text.
+- **Android balance review.** `run_ai_balance` suggestions are shown
+  as unchecked rows with stat, before/after values and rationale.
+  Taps change selection on `ChatSession`; Apply checked calls its
+  gated `apply_accepted_balance_suggestions` method. The live AI
+  gates are rechecked when applying, and per-row apply outcomes are
+  displayed. Suggestions are never applied just because they were
+  generated.
 - **Confirmation gates are never auto-confirmed.** Destructive
   MCP tools refuse without `"confirm": true`; a refused call
   becomes a `PendingConfirmation` the UI surfaces, and only an
@@ -326,8 +369,9 @@ The GPUI shell is **built** (`src/shell.rs`, feature `gpui`,
 launched by the app binary): object list, inspector (incl.
 light / material / quality / frame-gen / collider controls),
 linear When/If/Do event sheet (dropdowns only, no node graph),
-scene view (text list in v0.1 — rendered viewport is renderer
-work), GLB tab placeholder, chat panel (auto-started in-process
+scene/object list for editing, plus a native Play scene viewport
+that renders the live `PlaySession.scene` offscreen, GLB tab
+placeholder, chat panel (auto-started in-process
 MCP with the live physics stepper; BYOK only when
 `STANBEYOND_BYOK_BASE_URL` is set), script panel (list / open /
 run / save; chat-generated code lands as unsaved buffers),
@@ -338,6 +382,63 @@ and multi-line script editing (single-line chat input only in
 v0.1). Smoke run: `cargo run -p stanbeyond-engine -- --smoke-secs 5`
 (auto-quits, prints `STANBEYOND Spark editor: window closed, exiting cleanly`).
 
+### Native Play with Lua or STANBEYOND Basic
+
+The native desktop app injects its app-owned `PlaySession` into the
+editor Play control through a small adapter, avoiding an editor-to-app
+crate dependency. Play uses the currently open Lua or STANBEYOND Basic
+buffer verbatim, including unsaved edits. With no open script it keeps
+the existing physics-only path. A script must define `on_start()` and
+`on_update(dt)`; a startup/compile error is shown as **Play failed** and
+does not silently fall back to physics-only Play. This persistent
+scripted path is currently native desktop only, not Android or Web/WASM.
+
+Startup runs `on_start()` once before the initial `PhysicsWorld` is
+built, so safe startup scene setup is part of the simulated starting
+state. Each desktop Play-loop pass (about every 16 ms) advances exactly
+one fixed physics tick (`dt = 1/60` s, four Rapier substeps), syncs
+physics positions into the scene, then calls `on_update(dt)` on the same
+Lua VM (Basic is transpiled into that same runtime). The editor loop
+does not catch up missed wall-clock time; direct `PlaySession` callers
+can instead use its fixed-step `step_seconds` accumulator.
+
+During `on_update`, the session rejects changes that could desynchronize
+live physics: physics-capable objects' kind, transform, physics/collider
+state; adding a physics-capable object; or removing a body currently in
+the world. On a callback error or rejected change, that callback's scene
+and draw-command output are rolled back, the script runtime is disabled
+for the rest of Play, and physics continues. VM globals and internal
+diagnostics are not transactional. An error in `on_start()` prevents the
+session from starting. During scripted desktop Play, the adapter drains
+startup output and each tick's latest successful callback output into the
+existing clipped 320×160-pixel GPUI shapes preview. It displays at most
+128 commands per callback and keeps their emission order; a later callback
+replaces the prior Play preview rather than accumulating output. A failed
+callback or rejected physics edit clears that Play output as the session
+rolls it back and disables the script runtime. Play output is stored
+separately from manual script-run output: stopping Play restores the manual
+preview, and physics-only Play leaves it unchanged. This is a shapes-only
+preview, separate from the Play scene image. The scene image is rendered by
+`renderer::Renderer::render_to_image_with_camera` from the current
+`PlaySession.scene` at 320×180 pixels, clipped to the panel. It refreshes every
+four Play ticks on a background worker with one replaceable pending snapshot;
+stale generations are discarded after Play stops or restarts. It is an
+offscreen image driven by the editor's 3D orbit/dolly state and aimed at
+the world origin. Scene Camera objects are intentionally not selected for
+this Play preview, which passes an explicit perspective `RenderCamera`.
+Standard scene rendering separately honors `Scene.active_camera_id` and
+supports perspective and orthographic projections. The camera inspector
+can switch projection modes and edit the current FOV or orthographic height
+with validated step controls. Asset support
+and placeholders are inherited from the renderer.
+
+Validation: the GPUI-enabled editor library suite passed **185 tests**. The
+app library suite passed **18 tests with default features** and **18 with
+`--no-default-features`**. Focused viewport tests verify that changing the
+scene or editor orbit camera changes the rendered image, stopping Play clears
+it, and stale generations are discarded. These tests do not verify visual
+behavior in a running desktop window.
+
 The probe app is behind the optional `gpui` feature:
 
 ```sh
@@ -346,6 +447,26 @@ CARGO_BUILD_JOBS=1 cargo run -p editor --example gpui_probe --features gpui
 
 `examples/gpui_probe.rs` is the minimal probe app (one window,
 one label, auto-quits after ~2 s).
+
+The video preview panel is available from either viewport tab. Enter an
+absolute path or a path relative to the folder containing the current project
+file, then choose **Open**. Playback advances on a roughly 30 Hz shell timer;
+the timer invokes the synchronous FFmpeg-backed controller, so large clips or
+long forward seeks may stall the UI. The preview shows decoded frames but does
+not yet bind to timeline rows or carry audio. Run the focused native shell
+tests and feature build with:
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test -p editor --features gpui video_preview_shell_tests
+CARGO_BUILD_JOBS=1 cargo check -p editor --features gpui
+```
+
+The GPUI editor test target has since compiled successfully with
+`CARGO_BUILD_JOBS=1 cargo test -p editor --features gpui --lib
+script_draw_overlay_tests --no-fail-fast` (4 passed). This verifies the editor
+feature compiles, but the focused tests do not verify video output or a running
+window. The video panel still needs visual/runtime validation; the earlier
+disk-full attempts did not complete the video-specific tests or feature check.
 
 ## Android wgpu UI (`src/android_ui.rs`)
 
@@ -360,20 +481,21 @@ v0.1 coverage:
 
 | Feature | Status in v0.1 |
 |---|---|
-| Bottom tab bar: Scene / Objects / Inspector / Events / Mods / GLB / Chat / Bindings / Scripts (9 tabs) | Real — tap switches panels (tested). The bar wraps to **two rows** (5 + 4) on narrow phones so every tab stays >= 44dp; wide screens keep one row |
+| Bottom tab bar: 2D / 3D / Objects / Inspector / Events / Mods / Modeling / Chat / Bindings / Scripts (10 tabs) | Real — labeled tabs switch panels (tested). The bar wraps to **two rows** (5 + 5) on narrow phones so every tab stays >= 44dp; wide screens keep one row |
 | Object list (tap row to select) | Real (tested) |
 | Inspector: visibility/behaviour/physics checkboxes, kind/light-type/material-kind dropdowns, auto-collider checkbox + collider override, lighting-quality + frame-gen dropdowns | Real — tap toggles checkbox, tap cycles dropdown (tested) |
 | Event sheet: When/If/Do cells + enabled checkbox | Real — tap cycles field, tap toggles row (tested) |
 | Mods panel: tap row to toggle; native mods return the trust-warning confirmation flow | Real (tested) |
-| Chat panel: message rows + input + Send | Real layout + tap dispatch (Send returns `ChatSendRequested`; the shell owns the input text + `ChatSession`) |
+| Chat panel: messages + input + Send + keyboard | Real — Android app owns `ChatSession`; taps show/hide the soft keyboard, key input edits the draft, Enter/Send calls `ChatSession::send` |
+| Chat balance review: suggestion rows + checkboxes + Apply checked | Real — Android touch dispatch toggles shared-session suggestions and applies only selected rows through the live-gated API; labels and outcomes are rendered |
 | Bindings menu: action rows, tap-select / tap-again-to-remap / tap-chip-to-capture | Real via `handle_tap_with_bindings` (tested) |
 | Scripts panel: script list, tap row to open, Run / Save / Close buttons | Real via `handle_tap_with_scripts` (tested — open, run with real scene effect, save, close) |
 | Scene view: wgpu-rendered scene behind the panels | Real — `render_android_frame` renders scene + chrome rects headlessly (tested) |
 | GLB tab | Placeholder rect (search lands with `glb-tab`) |
 | Scene tap-to-pick objects | Not in v0.1 (tap = no-op) |
 | Dropdown option-list sheet (vs tap-to-cycle) | Not in v0.1 (tap cycles options) |
-| Text / glyph rendering in the frame | Not in v0.1 (rects only; layout reserves text space) |
-| Script text editing on Android | Shell's job (keyboard); the panel reserves the editor area + Run/Save/Close |
+| Text / glyph rendering in the frame | Chat-only 3×5 bitmap glyphs render messages, labels, values, rationale and status; other panels remain rect-only |
+| Script text editing on Android | Still not implemented; the panel reserves the editor area + Run/Save/Close |
 | Live `notify` file watcher for mods | Polling rescan (`ModWatcher::poll`) — see Mods panel |
 | Native DLL / `.so` mods on Android | Desktop-only (trusted code; no native loading on Android) |
 
@@ -430,19 +552,28 @@ no changes between platforms; only the UI layer differs.
 
 ## Tests
 
-`CARGO_BUILD_JOBS=1 cargo test -p editor` — **84 tests, all
-headless, 0 failed** (2026-11-27). Feature runs: **85** with
-`--features android-ui` (adds the GPU frame render test),
-**86** with `--features gilrs` (adds the 2 gilrs detector tests).
+The current focused GPUI preview test target compiled and passed
+`CARGO_BUILD_JOBS=1 cargo test -p editor --features gpui --lib
+script_draw_overlay_tests --no-fail-fast` (**4/4**). The app library tests
+passed **18/18** with `--no-default-features` and **18/18** with default
+GPUI features; these cover app-session draw forwarding, Lua/Basic parity,
+physics-only output, callback rollback and Play lifecycle behavior. The GPUI
+tests cover separation of manual and Play buffers, the 128-command bound,
+emission order, coordinate translation and path construction. No running
+editor window or rendered pixels were verified, and the full editor test suite
+was not rerun in this continuation. Historical editor baseline: **84 tests,
+all headless, 0 failed** (2026-11-27). Historical feature runs: **85** with
+`--features android-ui` (adds the GPU frame render test), **86** with
+`--features gilrs` (adds the 2 gilrs detector tests).
 
 | Module | Tests | What they cover |
 |---|---|---|
-| `android_ui` | 19 | 44dp minimums at 4 screen sizes + densities, 9-tab wrap (2 rows narrow / 1 row wide), tab switching, object select, inspector checkbox/dropdown taps (incl. auto-collider + quality + frame-gen), event cells, mods toggle + native confirmation, chat send, bindings select/remap/capture, scripts open/run/save/close, script buttons >= 44dp, overlay rects. +1 frame test with `android-ui` |
+| `android_ui` | 26 | 44dp minimums at 4 screen sizes + densities, tab wrap/switching, object select, inspector checkbox/dropdown taps, event cells, mods toggle + native confirmation, chat input/send, balance review selection + gated apply, readable tab/chat glyphs, bindings, scripts and overlay rects. +1 frame test with `android-ui` |
 | `bindings` | 7 | defaults (8 actions), remap/capture, alternate bindings, last-binding protection, profiles, reset-to-defaults, action dispatch. +2 gilrs tests with `gilrs` |
 | `catalog` | 3 | catalogs non-empty + unique, example-scene event values in catalogs, unknown values rejected |
 | `chat` | 11 | system prompt (full Basic reference + GLB context + no-auto-confirm rule), tool-call + Basic/Lua block extraction, mock-BYOK proof tests (Basic creates+moves object, MCP tool creates object), confirmation gate + decline, no-BYOK error, transpile error |
 | `mods_panel` | 11 | scan (all three folders, Lua/Basic/WASM, packs, bad packs), invalid manifests, bare native ignored, native confirmation flow, JSON toggle, rescan preserves toggles, pack install, watcher poll, two-root merge |
-| `script_panel` | 18 | scan (recursive Lua/Basic/WASM, load order), missing dir = empty, enable toggle + disabled run, open/edit/save round-trip, save-new appears in list, Lua run creates object + logs, Basic run creates+moves object, Lua syntax error carries line number, Lua runtime error readable + atomic, Basic error readable, chat handoff (unsaved + non-colliding name), `.basic` opens as Basic, Wasm open rejected, Lua + Basic highlighting, run-all order + disabled report, hot reload runs only changed, refresh reports added/removed/modified |
+| `script_panel` | 19 | scan (recursive Lua/Basic/WASM, load order), missing dir = empty, enable toggle + disabled run, open/edit/save round-trip, save-new appears in list, Lua run creates object + logs, Basic run creates+moves object, Lua syntax error carries line number, Lua runtime error readable + atomic, Basic error readable, chat handoff (unsaved + non-colliding name), `.basic` opens as Basic, Wasm open rejected, Lua + Basic highlighting, run-all order + disabled report, hot reload runs only changed, refresh reports added/removed/modified, Play source selection returns the open unsaved Lua or Basic buffer and no source for physics-only Play (new test not yet validated) |
 | `state` | 15 | object add/select/remove, inspector edits, behaviour + physics checkboxes, edits-require-selection, event-row CRUD with validation, background validation, light attach/edit, material edits, light + material JSON round-trip, lighting-quality + frame-gen setters + project round-trip, auto-collider placement hook + override, GLB tab placeholder, project JSON round-trip |
 
 Separate counts for the report: lighting 16 renderer tests
@@ -469,12 +600,15 @@ gilrs 2.
   numbers + print tracing + step-through debugger, being built in
   the v0.1 finish phase), highlighting, chat
   handoff (`open_generated`).
-- `src/android_ui.rs` — Android wgpu UI: touch layout (9 tabs,
-  2-row wrap), hit-testing, tap dispatch (incl. bindings +
+- `src/android_ui.rs` — Android wgpu UI: touch layout (10 tabs,
+  2-row wrap), hit-testing, tap dispatch (incl. chat, bindings +
   scripts variants), overlay rects, feature-gated GPU frame
   render. No GPUI anywhere in this file.
+- `src/android_chat_ui.rs` — Chat-specific Android layout, touch
+  dispatch into the shared `ChatSession`, balance review/apply rows,
+  and compact readable text rendering.
 - `src/shell.rs` — GPUI desktop shell (feature `gpui` only):
-  object list, inspector, event sheet, scene view, chat panel
+  object list, inspector, event sheet, Play scene viewport, chat panel
   (auto-started MCP + live physics stepper), script panel, GLB
   tab placeholder, mods panel; Play with real physics; project
   save/load. Launched by the app binary (`launch_editor`).

@@ -60,6 +60,7 @@ impl DockPosition {
 
 /// One editor panel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "PanelRaw")]
 pub struct Panel {
     pub id: String,
     pub title: String,
@@ -76,13 +77,53 @@ pub struct Panel {
     pub visible: bool,
 }
 
+#[derive(Deserialize)]
+struct PanelRaw {
+    id: String,
+    title: String,
+    dock: DockPosition,
+    #[serde(default)]
+    detached: bool,
+    #[serde(default)]
+    docked_at: Option<DockPosition>,
+    width_dp: f32,
+    height_dp: f32,
+    visible: bool,
+}
+
+impl From<PanelRaw> for Panel {
+    fn from(raw: PanelRaw) -> Self {
+        let detached = raw.detached || raw.dock == DockPosition::Floating;
+        let (dock, docked_at) = if detached {
+            let restore_to = raw
+                .docked_at
+                .filter(|dock| *dock != DockPosition::Floating)
+                .or_else(|| (raw.dock != DockPosition::Floating).then_some(raw.dock));
+            (DockPosition::Floating, restore_to)
+        } else {
+            (raw.dock, None)
+        };
+        Self {
+            id: raw.id,
+            title: raw.title,
+            dock,
+            detached,
+            docked_at,
+            width_dp: raw.width_dp,
+            height_dp: raw.height_dp,
+            visible: raw.visible,
+        }
+    }
+}
+
 impl Panel {
     pub fn new(id: &str, title: &str, dock: DockPosition, width_dp: f32, height_dp: f32) -> Self {
+        let detached = dock == DockPosition::Floating;
         Self {
             id: id.to_string(),
             title: title.to_string(),
             dock,
-            detached: false,
+            detached,
             docked_at: None,
             width_dp: width_dp.max(0.0),
             height_dp: height_dp.max(0.0),
@@ -114,8 +155,9 @@ impl Panel {
     }
 
     /// Re-attach to an explicit dock position.
+    /// `Floating` is not a valid attached destination; use `detach` instead.
     pub fn attach_to(&mut self, dock: DockPosition) -> bool {
-        if !self.detached {
+        if !self.detached || dock == DockPosition::Floating {
             return false;
         }
         self.dock = dock;
@@ -186,7 +228,13 @@ pub fn default_panels_for(tab: EditorTab) -> Vec<Panel> {
         ],
         EditorTab::Modeling3d => vec![
             Panel::new("scene", "Scene", DockPosition::Center, 800.0, 600.0),
-            Panel::new("glb-search", "GLB Library", DockPosition::Left, 320.0, 600.0),
+            Panel::new(
+                "glb-search",
+                "GLB Library",
+                DockPosition::Left,
+                320.0,
+                600.0,
+            ),
             Panel::new("rag", "RAG Code-Gen", DockPosition::Right, 320.0, 600.0),
             Panel::new("chat", "Chat", DockPosition::Bottom, 800.0, 200.0),
         ],
@@ -228,9 +276,7 @@ impl LayoutRegistry {
     }
 
     pub fn active(&self) -> Option<&Layout> {
-        self.active_name
-            .as_ref()
-            .and_then(|n| self.layouts.get(n))
+        self.active_name.as_ref().and_then(|n| self.layouts.get(n))
     }
 
     pub fn delete(&mut self, name: &str) -> bool {
@@ -281,7 +327,7 @@ pub enum TweakError {
 ///    must be restored to: the ORIGINAL value, unless
 ///    `keep_on_stop` (the "keep" checkbox) was ticked, in which
 ///    case the live value is kept and returned as the new value.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TweakSession {
     pub target: String,
     pub property: String,
@@ -296,6 +342,40 @@ pub struct TweakSession {
     playing: bool,
     #[serde(default)]
     stopped: bool,
+}
+
+#[derive(Deserialize)]
+struct TweakSessionRaw {
+    target: String,
+    property: String,
+    original_value: serde_json::Value,
+    live_value: serde_json::Value,
+    keep_on_stop: bool,
+    #[serde(default)]
+    locked_properties: HashSet<String>,
+    #[serde(default)]
+    playing: bool,
+    #[serde(default)]
+    stopped: bool,
+}
+
+impl<'de> Deserialize<'de> for TweakSession {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = TweakSessionRaw::deserialize(deserializer)?;
+        Ok(Self {
+            target: raw.target,
+            property: raw.property,
+            original_value: raw.original_value,
+            live_value: raw.live_value,
+            keep_on_stop: raw.keep_on_stop,
+            locked_properties: raw.locked_properties,
+            playing: raw.playing && !raw.stopped,
+            stopped: raw.stopped,
+        })
+    }
 }
 
 impl TweakSession {
@@ -336,8 +416,10 @@ impl TweakSession {
     }
 
     pub fn begin_play(&mut self) {
+        if self.stopped {
+            return;
+        }
         self.playing = true;
-        self.stopped = false;
     }
 
     /// Apply a live value. Only while playing; after stop the
@@ -413,9 +495,15 @@ mod tests {
     fn registry_serde_round_trips() {
         let mut reg = LayoutRegistry::new();
         reg.save(sample_layout());
-        reg.save(Layout::new("Wide", default_panels_for(EditorTab::Viewport3d)));
+        reg.save(Layout::new(
+            "Wide",
+            default_panels_for(EditorTab::Viewport3d),
+        ));
         let back = LayoutRegistry::from_json(&reg.to_json().unwrap()).unwrap();
-        assert_eq!(back.names(), vec!["Default".to_string(), "Wide".to_string()]);
+        assert_eq!(
+            back.names(),
+            vec!["Default".to_string(), "Wide".to_string()]
+        );
         assert_eq!(back.active().unwrap().name, "Wide");
     }
 
@@ -430,8 +518,27 @@ mod tests {
         let p = layout.panel_mut("inspector").unwrap();
         assert!(p.attach());
         assert!(!p.detached);
-        assert_eq!(p.dock, DockPosition::Right, "re-attach restores the previous dock");
-        assert!(!layout.panel_mut("inspector").unwrap().attach(), "attaching a docked panel is a no-op");
+        assert_eq!(
+            p.dock,
+            DockPosition::Right,
+            "re-attach restores the previous dock"
+        );
+        assert!(
+            !layout.panel_mut("inspector").unwrap().attach(),
+            "attaching a docked panel is a no-op"
+        );
+    }
+
+    #[test]
+    fn panel_new_floating_starts_detached_and_can_attach() {
+        let mut p = Panel::new("chat", "Chat", DockPosition::Floating, 300.0, 400.0);
+        assert!(p.detached);
+        assert_eq!(p.dock, DockPosition::Floating);
+        assert_eq!(p.docked_at, None);
+        assert!(p.attach());
+        assert!(!p.detached);
+        assert_eq!(p.dock, DockPosition::Left);
+        assert_eq!(p.docked_at, None);
     }
 
     #[test]
@@ -441,6 +548,18 @@ mod tests {
         assert!(p.attach_to(DockPosition::Bottom));
         assert_eq!(p.dock, DockPosition::Bottom);
         assert!(!p.detached);
+    }
+
+    #[test]
+    fn panel_cannot_attach_to_floating_dock() {
+        let mut p = Panel::new("chat", "Chat", DockPosition::Right, 300.0, 400.0);
+        assert!(p.detach());
+        assert!(!p.attach_to(DockPosition::Floating));
+        assert!(p.detached);
+        assert_eq!(p.dock, DockPosition::Floating);
+        assert_eq!(p.docked_at, Some(DockPosition::Right));
+        assert!(p.attach());
+        assert_eq!(p.dock, DockPosition::Right);
     }
 
     #[test]
@@ -485,6 +604,14 @@ mod tests {
             s.set_live(json!(7.0)),
             Err(TweakError::Stopped { .. })
         ));
+        s.begin_play();
+        assert!(s.is_stopped());
+        assert!(!s.is_playing());
+        assert!(matches!(
+            s.set_live(json!(8.0)),
+            Err(TweakError::Stopped { .. })
+        ));
+        assert_eq!(s.current_value(), &json!(5.0));
     }
 
     #[test]
@@ -526,5 +653,42 @@ mod tests {
         assert_eq!(back.target, "player");
         assert_eq!(back.live_value, json!(9.0));
         assert_eq!(back.original_value, json!(5.0));
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+
+    #[test]
+    fn legacy_floating_panel_is_canonicalized_as_detached() {
+        let json = r#"{
+            "name":"Legacy",
+            "panels":[{
+                "id":"chat","title":"Chat","dock":"floating",
+                "detached":false,"docked_at":null,
+                "width_dp":300.0,"height_dp":400.0,"visible":true
+            }]
+        }"#;
+        let mut layout = Layout::from_json(json).unwrap();
+        let panel = layout.panel_mut("chat").unwrap();
+        assert!(panel.detached);
+        assert_eq!(panel.dock, DockPosition::Floating);
+        assert!(panel.attach());
+        assert_eq!(panel.dock, DockPosition::Left);
+        assert!(!panel.detached);
+    }
+
+    #[test]
+    fn deserialized_stopped_tweak_session_is_not_playing() {
+        let json = r#"{
+            "target":"player","property":"speed",
+            "original_value":5,"live_value":9,"keep_on_stop":false,
+            "locked_properties":[],"playing":true,"stopped":true
+        }"#;
+        let session: TweakSession = serde_json::from_str(json).unwrap();
+        assert!(session.is_stopped());
+        assert!(!session.is_playing());
+        assert_eq!(session.current_value(), &serde_json::json!(5));
     }
 }

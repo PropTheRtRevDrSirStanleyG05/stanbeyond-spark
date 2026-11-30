@@ -157,6 +157,44 @@ impl Light {
     }
 }
 
+/// Projection used by a scene camera object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraProjection {
+    #[default]
+    Perspective,
+    Orthographic,
+}
+
+/// Projection settings attached to a scene camera object. Camera objects
+/// without an explicit component use these defaults when selected.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraSettings {
+    /// Perspective or orthographic projection.
+    pub projection: CameraProjection,
+    /// Perspective vertical field of view in degrees.
+    pub vertical_fov_degrees: f32,
+    /// Vertical span of the orthographic view in world units.
+    pub orthographic_height: f32,
+    /// Positive near clipping distance in world units.
+    pub near_plane: f32,
+    /// Far clipping distance in world units; must exceed `near_plane`.
+    pub far_plane: f32,
+}
+
+impl Default for CameraSettings {
+    fn default() -> Self {
+        Self {
+            projection: CameraProjection::Perspective,
+            vertical_fov_degrees: 55.0,
+            orthographic_height: 10.0,
+            near_plane: 0.1,
+            far_plane: 100.0,
+        }
+    }
+}
+
 /// Material / surface type. The lighting dispatch key is
 /// (LightType, MaterialKind) — see `lighting_dispatch_key`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -198,10 +236,7 @@ impl Default for Material {
 /// The renderer registers one shading handler per pair in a
 /// `DispatchRegistry`, exactly like physics collision pairs.
 pub fn lighting_dispatch_key(light: LightType, material: MaterialKind) -> (String, String) {
-    (
-        format!("{:?}", light),
-        format!("{:?}", material),
-    )
+    (format!("{:?}", light), format!("{:?}", material))
 }
 
 /// Lighting quality override — a dropdown in the editor inspector.
@@ -492,6 +527,10 @@ pub struct GameObject {
     /// Some for Light objects; None for everything else.
     #[serde(default)]
     pub light: Option<Light>,
+    /// Projection settings for Camera objects. Missing values on older project
+    /// files remain valid and use `CameraSettings::default`.
+    #[serde(default)]
+    pub camera_settings: Option<CameraSettings>,
     #[serde(default)]
     pub material: Material,
     /// Automatic collision setup for this object (default on).
@@ -513,6 +552,7 @@ impl GameObject {
             physics: PhysicsProps::default(),
             behaviours: Behaviours::default(),
             light: None,
+            camera_settings: None,
             material: Material::default(),
             auto_collider: AutoCollider::default(),
         }
@@ -531,6 +571,7 @@ impl GameObject {
             physics: PhysicsProps::default(),
             behaviours: Behaviours::default(),
             light: None,
+            camera_settings: None,
             material: Material::default(),
             auto_collider: AutoCollider::default(),
         }
@@ -549,6 +590,25 @@ impl GameObject {
             physics: PhysicsProps::default(),
             behaviours: Behaviours::default(),
             light: Some(light),
+            camera_settings: None,
+            material: Material::default(),
+            auto_collider: AutoCollider::default(),
+        }
+    }
+    pub fn camera_object(id: &str, name: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: ObjectKind::Camera,
+            asset: None,
+            position: Vec3::zero(),
+            rotation: Vec3::zero(),
+            scale: Vec3::new(1.0, 1.0, 1.0),
+            visible: true,
+            physics: PhysicsProps::default(),
+            behaviours: Behaviours::default(),
+            light: None,
+            camera_settings: Some(CameraSettings::default()),
             material: Material::default(),
             auto_collider: AutoCollider::default(),
         }
@@ -592,6 +652,10 @@ pub struct Scene {
     pub name: String,
     pub objects: Vec<GameObject>,
     pub events: Vec<EventRow>,
+    /// Explicitly selected 3D camera object. `None` preserves the renderer's
+    /// legacy default view; a selected id must match exactly one Camera.
+    #[serde(default)]
+    pub active_camera_id: Option<String>,
     /// Background colour as [r, g, b] 0.0-1.0.
     pub background: [f32; 3],
     /// Lighting quality override (dropdown). Auto = engine picks the
@@ -629,13 +693,21 @@ impl<T> DispatchRegistry<T> {
     }
 
     pub fn register(&mut self, a: &str, b: &str, handler: T) {
-        self.handlers.insert((a.to_string(), b.to_string()), handler);
+        let key = if a <= b {
+            (a.to_string(), b.to_string())
+        } else {
+            (b.to_string(), a.to_string())
+        };
+        self.handlers.insert(key, handler);
     }
 
     pub fn dispatch(&self, a: &str, b: &str) -> Option<&T> {
-        self.handlers
-            .get(&(a.to_string(), b.to_string()))
-            .or_else(|| self.handlers.get(&(b.to_string(), a.to_string())))
+        let key = if a <= b {
+            (a.to_string(), b.to_string())
+        } else {
+            (b.to_string(), a.to_string())
+        };
+        self.handlers.get(&key)
     }
 
     pub fn len(&self) -> usize {
@@ -686,6 +758,7 @@ impl Project {
                 name: "Main".to_string(),
                 objects: vec![],
                 events: vec![],
+                active_camera_id: None,
                 background: [0.1, 0.12, 0.18],
                 lighting_quality: QualityMode::Auto,
                 frame_gen: FrameGenMode::Auto,
@@ -713,6 +786,7 @@ pub fn example_scene() -> Scene {
         name: "Main".to_string(),
         objects: vec![],
         events: vec![],
+        active_camera_id: None,
         background: [0.1, 0.12, 0.18],
         lighting_quality: QualityMode::Auto,
         frame_gen: FrameGenMode::Auto,
@@ -728,11 +802,9 @@ pub fn example_scene() -> Scene {
     tree.physics.is_static = true;
     tree.physics.shape = Shape::Mesh;
     scene.objects.push(tree);
-    scene.events.push(EventRow::new(
-        "on_collision",
-        "is_visible",
-        "add_score",
-    ));
+    scene
+        .events
+        .push(EventRow::new("on_collision", "is_visible", "add_score"));
     scene
 }
 
@@ -747,6 +819,16 @@ mod tests {
         assert_eq!(reg.dispatch("Sphere", "Box"), Some(&"sphere_box"));
         assert_eq!(reg.dispatch("Box", "Sphere"), Some(&"sphere_box"));
         assert_eq!(reg.dispatch("Sphere", "Mesh"), None);
+        assert_eq!(reg.len(), 1);
+    }
+
+    #[test]
+    fn dispatch_pair_registration_canonicalizes_reverse_orientation() {
+        let mut reg: DispatchRegistry<&str> = DispatchRegistry::new();
+        reg.register("Sphere", "Box", "first");
+        reg.register("Box", "Sphere", "second");
+        assert_eq!(reg.dispatch("Sphere", "Box"), Some(&"second"));
+        assert_eq!(reg.dispatch("Box", "Sphere"), Some(&"second"));
         assert_eq!(reg.len(), 1);
     }
 
@@ -779,6 +861,68 @@ mod tests {
         assert_eq!(l.light_type, LightType::Directional);
         assert!((l.intensity - 1.5).abs() < f32::EPSILON);
         assert!(l.shadows);
+    }
+
+    #[test]
+    fn selected_camera_settings_round_trip_and_legacy_json_defaults() {
+        let mut project = Project::new("Camera Test");
+        let mut camera = GameObject::camera_object("main-camera", "Main Camera");
+        camera.camera_settings = Some(CameraSettings {
+            projection: CameraProjection::Orthographic,
+            vertical_fov_degrees: 68.0,
+            orthographic_height: 24.0,
+            near_plane: 0.2,
+            far_plane: 250.0,
+        });
+        project.scenes[0].active_camera_id = Some(camera.id.clone());
+        project.scenes[0].objects.push(camera);
+
+        let round_trip = Project::from_json(&project.to_json().unwrap()).unwrap();
+        assert_eq!(
+            round_trip.scenes[0].active_camera_id.as_deref(),
+            Some("main-camera")
+        );
+        assert_eq!(
+            round_trip.scenes[0].objects[0].camera_settings,
+            Some(CameraSettings {
+                projection: CameraProjection::Orthographic,
+                vertical_fov_degrees: 68.0,
+                orthographic_height: 24.0,
+                near_plane: 0.2,
+                far_plane: 250.0,
+            })
+        );
+
+        let mut old_json = serde_json::to_value(project).unwrap();
+        let scene = old_json["scenes"][0].as_object_mut().unwrap();
+        scene.remove("active_camera_id");
+        scene["objects"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("camera_settings");
+        let old_project = Project::from_json(&old_json.to_string()).unwrap();
+        assert_eq!(old_project.scenes[0].active_camera_id, None);
+        assert_eq!(old_project.scenes[0].objects[0].camera_settings, None);
+
+        let mut older_camera_json =
+            serde_json::to_value(GameObject::camera_object("legacy-camera", "Legacy Camera"))
+                .unwrap();
+        older_camera_json["camera_settings"] = serde_json::json!({
+            "vertical_fov_degrees": 60.0,
+            "near_plane": 0.5,
+            "far_plane": 500.0
+        });
+        let legacy_camera: GameObject = serde_json::from_value(older_camera_json).unwrap();
+        assert_eq!(
+            legacy_camera.camera_settings,
+            Some(CameraSettings {
+                projection: CameraProjection::Perspective,
+                vertical_fov_degrees: 60.0,
+                orthographic_height: 10.0,
+                near_plane: 0.5,
+                far_plane: 500.0,
+            })
+        );
     }
 
     #[test]
@@ -932,8 +1076,11 @@ mod tests {
             MaterialKind::Pbr,
             LightingTier::RasterPbr,
         );
-        assert_eq!((a.as_str(), b.as_str(), c.as_str()), ("Point", "Pbr", "RasterPbr"));
-        let (a, b, c) = lighting_dispatch_key_for_tier(
+        assert_eq!(
+            (a.as_str(), b.as_str(), c.as_str()),
+            ("Point", "Pbr", "RasterPbr")
+        );
+        let (_, _, c) = lighting_dispatch_key_for_tier(
             LightType::Point,
             MaterialKind::Pbr,
             LightingTier::FullPathTracing,

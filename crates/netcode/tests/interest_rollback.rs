@@ -15,15 +15,15 @@
 
 use netcode::interest::OutgoingPacket;
 use netcode::{
-    BandwidthStats, InterestFilter, PlayerInput, RollbackSession, RollbackSim, TrackedEntity,
-    BUTTON_JUMP, DeterministicSim,
+    BandwidthStats, DeterministicSim, InterestFilter, PlayerInput, RollbackSession, RollbackSim,
+    TrackedEntity, BUTTON_JUMP,
 };
 
 /// Same scripted inputs as the rollback core tests: player 1 is
 /// non-trivial from tick 0, so predictions of NONE are wrong from
 /// the start and late packets must roll back.
-fn scripted(tick: u32, player: usize) -> PlayerInput {
-    let phase = (tick / 15 + player as u32 * 2) % 4;
+fn scripted(tick: u64, player: usize) -> PlayerInput {
+    let phase = (tick / 15 + player as u64 * 2) % 4;
     let move_x = match phase {
         0 => 127,
         1 => 0,
@@ -31,7 +31,7 @@ fn scripted(tick: u32, player: usize) -> PlayerInput {
         _ => 64,
     };
     let mut buttons = 0;
-    if tick % 37 == (player as u32 * 11) % 37 {
+    if tick % 37 == (player as u64 * 11) % 37 {
         buttons |= BUTTON_JUMP;
     }
     PlayerInput {
@@ -78,7 +78,7 @@ fn entities_for(sim: &DeterministicSim) -> Vec<TrackedEntity> {
 }
 
 /// The no-mispredict reference run: all inputs on time, no filter.
-fn reference_run(ticks: u32) -> Vec<(u32, u64)> {
+fn reference_run(ticks: u64) -> Vec<(u64, u64)> {
     let mut session = RollbackSession::new(DeterministicSim::new(), 0);
     for t in 0..ticks {
         session.queue_local_input(t, scripted(t, 0));
@@ -126,8 +126,13 @@ fn two_player_rollback_with_interest_filtering_converges() {
         }
         for packet in &out.packets {
             match packet {
-                OutgoingPacket::Snapshot { entity_id, .. } if *entity_id < 2 => {
-                    saw_player_snapshot = true
+                OutgoingPacket::Snapshot {
+                    entity_id,
+                    sequence,
+                    ..
+                } if *entity_id < 2 => {
+                    saw_player_snapshot = true;
+                    assert!(filter.acknowledge_snapshot(0, *entity_id, *sequence));
                 }
                 OutgoingPacket::Delta { entity_id, .. } if *entity_id < 2 => {
                     saw_player_delta = true
@@ -163,19 +168,24 @@ fn two_player_rollback_with_interest_filtering_converges() {
     assert!(!session.desynced());
 
     // Bandwidth accounting for the run: the far NPC contributed 0
-    // bytes, so the average must be exactly the two players' traffic
-    // — snapshots on tick 0, then deltas. 2 players x (9 + 17) bytes
-    // on tick 0, then 2 x (9 + 8) per tick after.
+    // bytes, so the average is exactly the two players' traffic —
+    // entry snapshots, a 60-tick keyframe, then acknowledged deltas.
     let stats: BandwidthStats = filter.bandwidth(0);
     assert_eq!(stats.ticks, ticks as u64);
-    assert_eq!(stats.suppressed_total, ticks as u64, "one suppression per tick");
-    assert_eq!(stats.snapshots_sent, 2, "both players snapshot on tick 0");
-    assert_eq!(stats.deltas_sent, 2 * (ticks as u64 - 1));
-    let expected_total = 2 * (9 + 17) + 2 * (ticks as u64 - 1) * (9 + 8);
+    assert_eq!(
+        stats.suppressed_total, ticks as u64,
+        "one suppression per tick"
+    );
+    assert_eq!(stats.snapshots_sent, 4, "entry and 60-tick keyframes");
+    assert_eq!(stats.deltas_sent, 2 * (ticks as u64 - 2));
+    let expected_total = 4 * (17 + 17) + 2 * (ticks as u64 - 2) * (17 + 8);
     assert_eq!(stats.bytes_sent_total, expected_total);
     assert!(stats.bytes_per_tick_avg() > 0.0);
-    assert!(stats.bytes_per_tick_avg() < 60.0, "avg must be near the delta rate, not the snapshot rate");
-    assert_eq!(stats.peak_bytes_per_tick, 2 * (9 + 17));
+    assert!(
+        stats.bytes_per_tick_avg() < 60.0,
+        "avg must be near the delta rate, not the snapshot rate"
+    );
+    assert_eq!(stats.peak_bytes_per_tick, 2 * (17 + 17));
 }
 
 #[test]
@@ -205,11 +215,24 @@ fn both_sides_filtering_agree_with_each_other() {
                 !out.packets.iter().any(|p| p.entity_id() == 2),
                 "slot {local} tick {t}: far NPC leaked through the filter"
             );
+            for packet in &out.packets {
+                if let OutgoingPacket::Snapshot {
+                    entity_id,
+                    sequence,
+                    ..
+                } = packet
+                {
+                    assert!(filter.acknowledge_snapshot(local, *entity_id, *sequence));
+                }
+            }
         }
         for t in (ticks - 5)..ticks {
             session.queue_remote_input(t, scripted(t, 1 - local));
         }
-        assert!(session.rollback_count() > 0, "slot {local} must have rolled back");
+        assert!(
+            session.rollback_count() > 0,
+            "slot {local} must have rolled back"
+        );
         assert!(!session.desynced(), "slot {local} must not desync");
         assert_eq!(
             session.checksum_history(),

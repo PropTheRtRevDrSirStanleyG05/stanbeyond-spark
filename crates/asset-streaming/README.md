@@ -24,7 +24,11 @@ placeholder. Pure data + state machines; no GPU work in this crate.
   budget is enforced headlessly with a fake loader in tests:
   each page load costs declared work units. `budget_units_for
   (Duration, units_per_ms)` converts a wall-clock frame budget
-  (e.g. 2 ms) into work units for the renderer.
+  (e.g. 2 ms) into work units for the renderer. Use
+  `run_frame_with_request` when one scheduler serves several
+  textures: its loader receives both the texture id and page id.
+  The older `run_frame` returns `TextureIdentityRequired` rather
+  than ambiguously loading pages when several textures are queued.
 - **`ShaderCompiler`** — async-shader-compilation model. Jobs
   queue in the background; state machine `Queued -> Compiling ->
   Ready / Failed`, with a compile-slot limit and a per-job step
@@ -40,9 +44,11 @@ placeholder. Pure data + state machines; no GPU work in this crate.
 
 - **Textures:** per frame, update each visible page's
   `screen_coverage` / `visible` / `last_used_frame` from the
-  camera, call `request_texture` for textures that need pages,
-  then `run_frame(budget, &mut real_uploader)` where the real
-  uploader uploads one page and returns whether it finished.
+  camera, call `request_texture` for textures that need pages
+  (it refreshes queued order/costs and drops pages no longer Evicted),
+  then `run_frame_with_request(budget, &mut real_uploader)` where
+  the real uploader receives the texture id and page id, uploads
+  that page, and returns whether it finished.
   Mark pages `Loading` when queued, `Resident` when the upload
   completes, `Evicted` when you evict from the front of
   `eviction_order`. When a page is Evicted, sample the coarsest
@@ -90,7 +96,7 @@ placeholder. Pure data + state machines; no GPU work in this crate.
   never-blocks contract, not that a real wgpu compile takes
   N ms on any device.
 
-## Tests (10, all passing)
+## Tests (14, all passing)
 
 Page priority orders visible pages first (invisible last,
 finer mip wins); eviction drops the stale low-coverage page
@@ -98,7 +104,8 @@ first, hero page last; budget enforcement (6 pages x cost 4
 at budget 10 = 2/frame, 3 frames, rest deferred; front page
 blocks, no queue jumping); zero budget + duplicate requests
 rejected, failed loader attempts spend budget and can be
-re-requested; duration-to-units conversion; shader jobs
+re-requested; texture requests refresh priority/cost/residency from
+current frame state; duration-to-units conversion; shader jobs
 complete without blocking (1000 ready-checks in < 100 ms,
 polls resolve in order); slot limit serialises compiles;
 failed compile falls back to the placeholder and stays failed;

@@ -660,12 +660,14 @@ mod tests {
         let state = desktop_state();
         let space = input::InputEvent {
             code: InputCode::Key("Space".into()),
+            device_id: None,
             pressed: true,
             value: 1.0,
         };
         assert!(state.action_triggered("jump", &space));
         let key_q = input::InputEvent {
             code: InputCode::Key("Q".into()),
+            device_id: None,
             pressed: true,
             value: 1.0,
         };

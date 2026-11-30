@@ -20,9 +20,8 @@
 //! - `Shape::Mesh` has no mesh data in [`GameObject`](engine_core::GameObject)
 //!   (only an asset path), so it is approximated by its scale box. Real
 //!   trimesh colliders need mesh data from the importers crate (roadmap).
-//! - Rotation is synced back to the scene for 2D bodies only (as
-//!   `rotation.z`); 3D rotation stays as authored until a quaternion->
-//!   Euler conversion lands.
+//! - Rotation is synced back to the scene for 2D bodies as
+//!   `rotation.z` and for 3D bodies as Euler XYZ angles.
 //!
 //! Automatic collision setup (see [`auto_collider_for`],
 //! [`PhysicsWorld::from_scene_auto`], [`PhysicsWorld::add_object_auto`]):
@@ -46,16 +45,20 @@
 //! shape, not just the recorded pick.
 
 use engine_core::{
-    pick_collider, ColliderKind, DispatchRegistry, GameObject, MeshInfo, ObjectKind, Scene,
-    Shape, Vec3,
+    pick_collider, ColliderKind, DispatchRegistry, GameObject, MeshInfo, ObjectKind, Scene, Shape,
+    Vec3,
 };
-use std::collections::HashMap;
-use std::sync::mpsc;
-
 /// Rapier 2D prelude (aliased so the 2D and 3D types never collide).
 use rapier2d::prelude as r2;
 /// Rapier 3D prelude.
 use rapier3d::prelude as r3;
+use serde::{Deserialize, Serialize};
+use softbody::{
+    Constraint, DeformedSurfaceMesh, FemStepParams, NeoHookeanMaterial, Particle, SolverParams,
+    TetrahedralBody,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::mpsc;
 // NOTE on Rapier 0.36 math: parry 0.31 moved from nalgebra to glam
 // (`glamx`). `r2::Vector` is a glam `Vec2`, `r3::Vector` a glam `Vec3`,
 // so vectors are built with `Vector::new(...)` — never the nalgebra
@@ -78,6 +81,8 @@ pub const DEFAULT_GRAVITY: Vec3 = Vec3 {
 /// Hard cap on fixed ticks consumed by a single [`PhysicsWorld::step`] call,
 /// so a long frame hiatus can never spiral into unbounded catch-up work.
 pub const MAX_TICKS_PER_STEP: usize = 600;
+/// Guard against accidental runaway work from the public `substeps` field.
+pub const MAX_SUBSTEPS_PER_TICK: usize = 256;
 
 /// Lower-case name of a shape, used as the dispatch-registry key.
 pub fn shape_name(shape: Shape) -> &'static str {
@@ -295,6 +300,10 @@ fn box_corners_2d(hx: f32, hy: f32) -> Vec<r2::Vector> {
     ]
 }
 
+fn half_extent(scale: f32) -> f32 {
+    (scale.abs() / 2.0).max(0.001)
+}
+
 /// Build a 3D Rapier collider for an auto-picked [`ColliderKind`].
 ///
 /// Real Rapier shapes vs approximations (see README.md for the table):
@@ -318,16 +327,16 @@ fn box_corners_2d(hx: f32, hy: f32) -> Vec<r2::Vector> {
 fn collider_builder_3d_auto(kind: ColliderKind, obj: &GameObject) -> r3::ColliderBuilder {
     let p = &obj.physics;
     let s = obj.scale;
-    let hx = (s.x / 2.0).max(0.001);
-    let hy = (s.y / 2.0).max(0.001);
-    let hz = (s.z / 2.0).max(0.001);
+    let hx = half_extent(s.x);
+    let hy = half_extent(s.y);
+    let hz = half_extent(s.z);
     let density = density_for(p.mass_kg, shape_volume_3d(kind.to_shape(), s));
     let builder = match kind {
         ColliderKind::Sphere | ColliderKind::Circle2d => {
-            r3::ColliderBuilder::ball((s.x.max(s.y).max(s.z) / 2.0).max(0.001))
+            r3::ColliderBuilder::ball(half_extent(s.x.abs().max(s.y.abs()).max(s.z.abs())))
         }
         ColliderKind::Capsule => {
-            let radius = (s.x.max(s.z) / 2.0).max(0.001);
+            let radius = half_extent(s.x.abs().max(s.z.abs()));
             let half_height = (hy - radius).max(0.0);
             r3::ColliderBuilder::capsule_y(half_height, radius)
         }
@@ -344,9 +353,10 @@ fn collider_builder_3d_auto(kind: ColliderKind, obj: &GameObject) -> r3::Collide
             }
         }
         // Heightfield: scale-box approximation (see doc comment above).
-        ColliderKind::Heightfield | ColliderKind::Box | ColliderKind::Box2d | ColliderKind::Auto => {
-            r3::ColliderBuilder::cuboid(hx, hy, hz)
-        }
+        ColliderKind::Heightfield
+        | ColliderKind::Box
+        | ColliderKind::Box2d
+        | ColliderKind::Auto => r3::ColliderBuilder::cuboid(hx, hy, hz),
     };
     builder
         .friction(p.friction)
@@ -364,24 +374,22 @@ fn collider_builder_3d_auto(kind: ColliderKind, obj: &GameObject) -> r3::Collide
 fn collider_builder_2d_auto(kind: ColliderKind, obj: &GameObject) -> r2::ColliderBuilder {
     let p = &obj.physics;
     let s = obj.scale;
-    let hx = (s.x / 2.0).max(0.001);
-    let hy = (s.y / 2.0).max(0.001);
+    let hx = half_extent(s.x);
+    let hy = half_extent(s.y);
     let density = density_for(p.mass_kg, shape_volume_2d(kind.to_shape(), s));
     let builder = match kind {
         ColliderKind::Sphere | ColliderKind::Circle2d => {
-            r2::ColliderBuilder::ball((s.x.max(s.y) / 2.0).max(0.001))
+            r2::ColliderBuilder::ball(half_extent(s.x.abs().max(s.y.abs())))
         }
         ColliderKind::Capsule => {
-            let radius = (s.x / 2.0).max(0.001);
+            let radius = half_extent(s.x);
             let half_height = (hy - radius).max(0.0);
             r2::ColliderBuilder::capsule_y(half_height, radius)
         }
-        ColliderKind::ConvexHull => {
-            match r2::SharedShape::convex_hull(&box_corners_2d(hx, hy)) {
-                Some(shape) => r2::ColliderBuilder::new(shape),
-                None => r2::ColliderBuilder::cuboid(hx, hy),
-            }
-        }
+        ColliderKind::ConvexHull => match r2::SharedShape::convex_hull(&box_corners_2d(hx, hy)) {
+            Some(shape) => r2::ColliderBuilder::new(shape),
+            None => r2::ColliderBuilder::cuboid(hx, hy),
+        },
         ColliderKind::Trimesh => {
             let corners = box_corners_2d(hx, hy);
             match r2::SharedShape::trimesh(corners, vec![[0, 1, 2], [0, 2, 3]]) {
@@ -390,9 +398,10 @@ fn collider_builder_2d_auto(kind: ColliderKind, obj: &GameObject) -> r2::Collide
             }
         }
         // Heightfield: scale-rect approximation (see 3D doc comment).
-        ColliderKind::Heightfield | ColliderKind::Box | ColliderKind::Box2d | ColliderKind::Auto => {
-            r2::ColliderBuilder::cuboid(hx, hy)
-        }
+        ColliderKind::Heightfield
+        | ColliderKind::Box
+        | ColliderKind::Box2d
+        | ColliderKind::Auto => r2::ColliderBuilder::cuboid(hx, hy),
     };
     builder
         .friction(p.friction)
@@ -474,6 +483,7 @@ pub struct CollisionEventInfo {
 struct BodyRecord {
     object_id: String,
     shape: Shape,
+    snapshot_identity: SnapshotBodyIdentity,
     /// The auto-collider pick that built this body, if it came through
     /// the auto path (`add_object_auto` / `from_scene_auto*`). `None`
     /// for bodies built by the legacy `add_object` / `from_scene` path,
@@ -498,6 +508,81 @@ struct BodyRecordRef {
     body3d: Option<r3::RigidBodyHandle>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SnapshotBodyIdentity {
+    object_id: String,
+    shape: Shape,
+    collider_kind: Option<ColliderKind>,
+    is_2d: bool,
+    is_static: bool,
+    authored_position_bits: [u32; 3],
+    authored_rotation_bits: [u32; 3],
+    authored_scale_bits: [u32; 3],
+    physics_config_bits: [u32; 4],
+    ccd: bool,
+}
+
+#[derive(Serialize)]
+struct PhysicsSnapshotRef<'a> {
+    version: u8,
+    topology: Vec<SnapshotBodyIdentity>,
+    world2d: &'a r2::PhysicsWorld,
+    world3d: &'a r3::PhysicsWorld,
+    soft_bodies: &'a BTreeMap<String, TetrahedralBody>,
+    soft_body_proxies: &'a BTreeMap<String, r3::SoftBodyHandle>,
+}
+
+#[derive(Deserialize)]
+struct PhysicsSnapshotOwned {
+    version: u8,
+    topology: Vec<SnapshotBodyIdentity>,
+    world2d: r2::PhysicsWorld,
+    world3d: r3::PhysicsWorld,
+    #[serde(default)]
+    soft_bodies: BTreeMap<String, TetrahedralBody>,
+    #[serde(default)]
+    soft_body_proxies: BTreeMap<String, r3::SoftBodyHandle>,
+}
+
+fn snapshot_body_identity(
+    object: &GameObject,
+    shape: Shape,
+    collider_kind: Option<ColliderKind>,
+    is_2d: bool,
+    is_static: bool,
+) -> SnapshotBodyIdentity {
+    let p = &object.physics;
+    SnapshotBodyIdentity {
+        object_id: object.id.clone(),
+        shape,
+        collider_kind,
+        is_2d,
+        is_static,
+        authored_position_bits: [
+            object.position.x.to_bits(),
+            object.position.y.to_bits(),
+            object.position.z.to_bits(),
+        ],
+        authored_rotation_bits: [
+            object.rotation.x.to_bits(),
+            object.rotation.y.to_bits(),
+            object.rotation.z.to_bits(),
+        ],
+        authored_scale_bits: [
+            object.scale.x.to_bits(),
+            object.scale.y.to_bits(),
+            object.scale.z.to_bits(),
+        ],
+        physics_config_bits: [
+            p.mass_kg.to_bits(),
+            p.friction.to_bits(),
+            p.restitution.to_bits(),
+            p.gravity_scale.to_bits(),
+        ],
+        ccd: p.ccd,
+    }
+}
+
 /// The physics simulation: a Rapier 2D world and a Rapier 3D world driven
 /// from an [`engine_core::Scene`].
 ///
@@ -515,15 +600,23 @@ pub struct PhysicsWorld {
     /// Gravity applied to both worlds. Default Earth `(0, -9.81, 0)`.
     /// Change via [`PhysicsWorld::set_gravity`].
     pub gravity: Vec3,
-    /// Fixed tick length in seconds. Default [`DEFAULT_TIMESTEP`] (1/60).
+    /// Fixed tick length in seconds. Default [`DEFAULT_TIMESTEP`] (1/60);
+    /// stepping accepts finite values in `(0, 1]`.
     pub timestep: f32,
     /// Rapier substeps per fixed tick. Default [`DEFAULT_SUBSTEPS`] (4),
-    /// so each Rapier substep is `timestep / 4` seconds.
+    /// so each Rapier substep is `timestep / 4` seconds. Valid range:
+    /// `1..=MAX_SUBSTEPS_PER_TICK`.
     pub substeps: usize,
     world2d: r2::PhysicsWorld,
     world3d: r3::PhysicsWorld,
     bodies: Vec<BodyRecord>,
     by_id: HashMap<String, usize>,
+    /// FEM bodies keyed in stable order for deterministic rollback snapshots.
+    soft_bodies: BTreeMap<String, TetrahedralBody>,
+    /// Rapier native deformable proxies used only for two-way contact solving.
+    soft_body_proxies: BTreeMap<String, r3::SoftBodyHandle>,
+    /// Last transactional-step failure for each FEM body, cleared on success.
+    soft_body_errors: HashMap<String, String>,
     accumulator: f32,
     collision_events: Vec<CollisionEventInfo>,
     dispatch: DispatchRegistry<String>,
@@ -535,14 +628,117 @@ impl Default for PhysicsWorld {
     }
 }
 
+fn finite_vec3(value: Vec3) -> bool {
+    value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+}
+
+/// Pending impulses and their predicted velocity change while a batch of
+/// Verlet contacts is solved against the same rigid-body state.
+struct PendingVerletBodyImpulses {
+    body: r3::RigidBodyHandle,
+    linear_velocity_delta: r3::Vector,
+    angular_velocity_delta: r3::Vector,
+    impulses: Vec<(r3::Vector, r3::Vector)>,
+}
+
+/// Build Rapier's native deformable contact representation for a custom FEM
+/// body. Rapier owns collision detection and contact impulses only; its
+/// elasticity, gravity, and damping are disabled so the Neo-Hookean solver
+/// remains the sole source of soft-body motion.
+fn rapier_contact_proxy(body: &TetrahedralBody) -> Result<r3::SoftBodyBuilder, String> {
+    if body.nodes.len() > u32::MAX as usize {
+        return Err("FEM body has too many nodes for Rapier contact topology".into());
+    }
+    let masses = body
+        .nodal_masses()
+        .map_err(|error| format!("could not build FEM contact masses: {error}"))?;
+    let masses: Vec<f32> = masses.into_iter().map(|mass| mass as f32).collect();
+    if masses.iter().any(|mass| !mass.is_finite() || *mass <= 0.0) {
+        return Err("FEM nodal masses must be representable as positive Rapier f32 masses".into());
+    }
+    let total_mass: f64 = masses.iter().map(|mass| f64::from(*mass)).sum();
+    if !total_mass.is_finite() || total_mass <= 0.0 || total_mass > f64::from(f32::MAX) {
+        return Err("FEM total mass is outside Rapier's supported range".into());
+    }
+    for axis in 0..3 {
+        let weighted_extent: f64 = body
+            .nodes
+            .iter()
+            .zip(&masses)
+            .map(|(node, mass)| f64::from(node.position[axis]).abs() * f64::from(*mass))
+            .sum();
+        if !weighted_extent.is_finite() || weighted_extent > f64::from(f32::MAX) {
+            return Err("FEM mass-weighted position is outside Rapier's supported range".into());
+        }
+    }
+    let positions = body
+        .nodes
+        .iter()
+        .map(|node| r3::Vector::new(node.position[0], node.position[1], node.position[2]))
+        .collect();
+    let cells = body
+        .tetrahedra
+        .iter()
+        .map(|tetrahedron| {
+            Ok([
+                u32::try_from(tetrahedron[0])
+                    .map_err(|_| "FEM node index exceeds Rapier u32 range")?,
+                u32::try_from(tetrahedron[1])
+                    .map_err(|_| "FEM node index exceeds Rapier u32 range")?,
+                u32::try_from(tetrahedron[2])
+                    .map_err(|_| "FEM node index exceeds Rapier u32 range")?,
+                u32::try_from(tetrahedron[3])
+                    .map_err(|_| "FEM node index exceeds Rapier u32 range")?,
+            ])
+        })
+        .collect::<Result<Vec<_>, &str>>()?;
+    let pinned = body
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| node.pinned.then_some(index as u32));
+    let material = r3::SoftBodyMaterial {
+        young_modulus: 0.0,
+        elastic_damping_ratio: 0.0,
+        ..r3::SoftBodyMaterial::default()
+    };
+    let particle_settings = r3::SoftBodyParticleSettings {
+        gravity_scale: 0.0,
+        linear_damping: 0.0,
+        can_sleep: false,
+        ..r3::SoftBodyParticleSettings::default()
+    };
+    Ok(r3::SoftBodyBuilder::new(positions)
+        .cells(cells)
+        .masses(masses)
+        .pinned_particles(pinned)
+        .cell_model(r3::SoftBodyCellModel::Corotational)
+        .material(material)
+        .particle_settings(particle_settings)
+        .particle_radius(0.0)
+        .shape_matching(false)
+        .volume_preservation(false))
+}
+
+fn valid_authored_object(obj: &GameObject, mesh: Option<&MeshInfo>) -> bool {
+    let p = &obj.physics;
+    finite_vec3(obj.position)
+        && finite_vec3(obj.rotation)
+        && finite_vec3(obj.scale)
+        && p.mass_kg.is_finite()
+        && p.friction.is_finite()
+        && p.restitution.is_finite()
+        && p.gravity_scale.is_finite()
+        && mesh.is_none_or(|m| m.extents.iter().all(|v| v.is_finite()))
+}
+
 impl PhysicsWorld {
     /// Empty world: Earth gravity, 1/60 s fixed timestep, 4 substeps.
     pub fn new() -> Self {
         let mut world2d = r2::PhysicsWorld::new();
         let mut world3d = r3::PhysicsWorld::new();
         world2d.gravity = r2::Vector::new(DEFAULT_GRAVITY.x, DEFAULT_GRAVITY.y);
-        world3d.gravity =
-            r3::Vector::new(DEFAULT_GRAVITY.x, DEFAULT_GRAVITY.y, DEFAULT_GRAVITY.z);
+        world3d.gravity = r3::Vector::new(DEFAULT_GRAVITY.x, DEFAULT_GRAVITY.y, DEFAULT_GRAVITY.z);
         Self {
             gravity: DEFAULT_GRAVITY,
             timestep: DEFAULT_TIMESTEP,
@@ -551,6 +747,9 @@ impl PhysicsWorld {
             world3d,
             bodies: Vec::new(),
             by_id: HashMap::new(),
+            soft_bodies: BTreeMap::new(),
+            soft_body_proxies: BTreeMap::new(),
+            soft_body_errors: HashMap::new(),
             accumulator: 0.0,
             collision_events: Vec::new(),
             dispatch: default_collision_registry(),
@@ -609,10 +808,15 @@ impl PhysicsWorld {
     }
 
     /// Change gravity for both worlds (takes effect on the next step).
-    pub fn set_gravity(&mut self, gravity: Vec3) {
+    /// Returns `false` without changing gravity when any component is non-finite.
+    pub fn set_gravity(&mut self, gravity: Vec3) -> bool {
+        if !finite_vec3(gravity) {
+            return false;
+        }
         self.gravity = gravity;
         self.world2d.gravity = r2::Vector::new(gravity.x, gravity.y);
         self.world3d.gravity = r3::Vector::new(gravity.x, gravity.y, gravity.z);
+        true
     }
 
     /// The multiple-dispatch collision registry backing this world.
@@ -642,6 +846,392 @@ impl PhysicsWorld {
     /// Total number of bodies.
     pub fn body_count(&self) -> usize {
         self.bodies.len()
+    }
+
+    /// Number of owned tetrahedral finite-element bodies.
+    pub fn tetrahedral_body_count(&self) -> usize {
+        self.soft_bodies.len()
+    }
+
+    /// Automatically tetrahedralize a closed convex triangle surface and add
+    /// the resulting FEM body with Rapier contact coupling. Non-convex input
+    /// is rejected explicitly rather than filled with overlapping tetrahedra.
+    pub fn add_tetrahedral_surface(
+        &mut self,
+        id: impl Into<String>,
+        surface_positions: Vec<[f32; 3]>,
+        surface_triangles: Vec<[usize; 3]>,
+        material: NeoHookeanMaterial,
+    ) -> Result<(), String> {
+        let body =
+            TetrahedralBody::from_convex_surface(surface_positions, surface_triangles, material)
+                .map_err(|error| error.to_string())?;
+        self.add_tetrahedral_body(id, body)
+    }
+
+    /// Tetrahedralize a closed genus-zero surface that is star-shaped with
+    /// respect to `interior_point`, then add the FEM body with Rapier contact
+    /// coupling. Each input surface triangle remains an exact FEM boundary
+    /// facet. Concave surfaces are accepted only when the supplied point is
+    /// strictly visible from every boundary face; non-star-shaped or invalid
+    /// surfaces are rejected instead of being approximated.
+    pub fn add_star_shaped_tetrahedral_surface(
+        &mut self,
+        id: impl Into<String>,
+        surface_positions: Vec<[f32; 3]>,
+        surface_triangles: Vec<[usize; 3]>,
+        interior_point: [f32; 3],
+        material: NeoHookeanMaterial,
+    ) -> Result<(), String> {
+        let body = TetrahedralBody::from_star_shaped_surface(
+            surface_positions,
+            surface_triangles,
+            interior_point,
+            material,
+        )
+        .map_err(|error| error.to_string())?;
+        self.add_tetrahedral_body(id, body)
+    }
+
+    /// Add a validated FEM body to this world. It is advanced with this
+    /// world's gravity and timestep using stable CFL substeps, and coupled
+    /// to Rapier's native contact solver through a zero-elasticity proxy with
+    /// the same nodes, masses, pins, and tetrahedral boundary. IDs are shared
+    /// with rigid bodies so renderer handoff by scene-object id stays unique.
+    pub fn add_tetrahedral_body(
+        &mut self,
+        id: impl Into<String>,
+        body: TetrahedralBody,
+    ) -> Result<(), String> {
+        let id = id.into();
+        if id.trim().is_empty() {
+            return Err("tetrahedral body id must not be empty".into());
+        }
+        if self.by_id.contains_key(&id) || self.soft_bodies.contains_key(&id) {
+            return Err(format!("physics body id '{id}' is already in use"));
+        }
+        body.validate().map_err(|error| error.to_string())?;
+        let proxy_builder = rapier_contact_proxy(&body)?;
+        let proxy_handle = self.world3d.insert_soft_body(proxy_builder);
+        if let Some(proxy) = self.world3d.soft_bodies.get_mut(proxy_handle) {
+            for (index, node) in body.nodes.iter().enumerate() {
+                proxy.set_particle_velocity(
+                    index,
+                    r3::Vector::new(node.velocity[0], node.velocity[1], node.velocity[2]),
+                );
+            }
+        } else {
+            self.world3d.remove_soft_body(proxy_handle);
+            return Err("Rapier failed to create the FEM contact proxy".into());
+        }
+        self.soft_body_errors.remove(&id);
+        self.soft_body_proxies.insert(id.clone(), proxy_handle);
+        self.soft_bodies.insert(id, body);
+        Ok(())
+    }
+
+    /// Remove and return an owned tetrahedral body, if present.
+    pub fn remove_tetrahedral_body(&mut self, id: &str) -> Option<TetrahedralBody> {
+        self.soft_body_errors.remove(id);
+        if let Some(handle) = self.soft_body_proxies.remove(id) {
+            self.world3d.remove_soft_body(handle);
+        }
+        self.soft_bodies.remove(id)
+    }
+
+    /// Borrow an owned tetrahedral body by its scene-object id.
+    pub fn tetrahedral_body(&self, id: &str) -> Option<&TetrahedralBody> {
+        self.soft_bodies.get(id)
+    }
+
+    /// Mutably borrow an owned tetrahedral body. State is validated by the
+    /// FEM solver before its next step, which will leave it unchanged and
+    /// expose the failure through [`tetrahedral_body_step_error`](Self::tetrahedral_body_step_error).
+    pub fn tetrahedral_body_mut(&mut self, id: &str) -> Option<&mut TetrahedralBody> {
+        self.soft_bodies.get_mut(id)
+    }
+
+    /// Extract the body's current compact exterior for the renderer.
+    /// Returns `Ok(None)` when the id is not an FEM body.
+    pub fn deformed_surface_mesh(&self, id: &str) -> Result<Option<DeformedSurfaceMesh>, String> {
+        self.soft_bodies
+            .get(id)
+            .map(|body| {
+                body.deformed_surface_mesh()
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()
+    }
+
+    /// Last FEM integration error for this id, if its most recent world
+    /// tick could not be committed transactionally.
+    pub fn tetrahedral_body_step_error(&self, id: &str) -> Option<&str> {
+        self.soft_body_errors.get(id).map(String::as_str)
+    }
+
+    /// Advance a Verlet particle system and project its nodes out of solid
+    /// Rapier 3D colliders. This compatibility path is one-way: Rapier supplies
+    /// scene geometry, while the Verlet solver retains ownership of particle
+    /// motion and does not push impulses back into rigid bodies. Call after
+    /// stepping this world so Rapier's broad phase reflects current collider
+    /// positions. `particle_radius` is the contact sphere radius in meters.
+    pub fn step_verlet_with_contacts(
+        &self,
+        particles: &mut [Particle],
+        constraints: &[Constraint],
+        params: &SolverParams,
+        particle_radius: f32,
+    ) -> Result<usize, String> {
+        let (candidate, contacted, _) =
+            self.verlet_contact_candidate(particles, constraints, params, particle_radius, None)?;
+        particles.clone_from_slice(&candidate);
+        Ok(contacted)
+    }
+
+    /// Advance Verlet particles with reciprocal contact impulses against
+    /// Rapier 3D colliders. Each particle has the mass at the same index in
+    /// `particle_masses`; masses are in kilograms and must be finite and
+    /// positive. Pinned particles remain immovable and do not exchange
+    /// impulses. Contacts use zero restitution (matching
+    /// [`step_verlet_with_contacts`](Self::step_verlet_with_contacts)) and are
+    /// frictionless; impulses are applied at the projected surface point, so
+    /// off-center impacts also affect a dynamic body's angular velocity.
+    ///
+    /// Call after stepping this world so Rapier's broad phase reflects current
+    /// collider positions. The Verlet state and rigid bodies are only changed
+    /// after input and computed contact state have passed validation.
+    pub fn step_verlet_with_two_way_contacts(
+        &mut self,
+        particles: &mut [Particle],
+        constraints: &[Constraint],
+        params: &SolverParams,
+        particle_radius: f32,
+        particle_masses: &[f32],
+    ) -> Result<usize, String> {
+        let (candidate, contacted, pending_impulses) = self.verlet_contact_candidate(
+            particles,
+            constraints,
+            params,
+            particle_radius,
+            Some(particle_masses),
+        )?;
+
+        for pending in pending_impulses {
+            if let Some(body) = self.world3d.bodies.get_mut(pending.body) {
+                for (impulse, point) in pending.impulses {
+                    body.apply_impulse_at_point(impulse, point, true);
+                }
+            }
+        }
+        particles.clone_from_slice(&candidate);
+        Ok(contacted)
+    }
+
+    fn verlet_contact_candidate(
+        &self,
+        particles: &[Particle],
+        constraints: &[Constraint],
+        params: &SolverParams,
+        particle_radius: f32,
+        particle_masses: Option<&[f32]>,
+    ) -> Result<(Vec<Particle>, usize, Vec<PendingVerletBodyImpulses>), String> {
+        if !particle_radius.is_finite() || particle_radius <= 0.0 {
+            return Err("Verlet contact particle radius must be finite and positive".into());
+        }
+        if let Some(masses) = particle_masses {
+            if masses.len() != particles.len() {
+                return Err("Verlet contact needs one mass for each particle".into());
+            }
+            if masses
+                .iter()
+                .any(|mass| !mass.is_finite() || *mass <= 0.0 || !(1.0 / *mass).is_finite())
+            {
+                return Err(
+                    "Verlet contact particle masses must be positive with finite inverse masses"
+                        .into(),
+                );
+            }
+        }
+        let mut candidate = particles.to_vec();
+        softbody::step(&mut candidate, constraints, params).map_err(|error| error.to_string())?;
+        let query = self.world3d.broad_phase.as_query_pipeline(
+            self.world3d.narrow_phase.query_dispatcher(),
+            &self.world3d.bodies,
+            &self.world3d.colliders,
+            r3::QueryFilter::default().exclude_sensors(),
+        );
+        let mut contacted = 0;
+        let mut pending_impulses: Vec<PendingVerletBodyImpulses> = Vec::new();
+        for (particle_index, particle) in candidate.iter_mut().enumerate() {
+            if particle.pinned {
+                continue;
+            }
+            let particle_mass = particle_masses.map(|masses| masses[particle_index]);
+            let mut velocity = [
+                (particle.position[0] - particle.prev_position[0]) / params.dt,
+                (particle.position[1] - particle.prev_position[1]) / params.dt,
+                (particle.position[2] - particle.prev_position[2]) / params.dt,
+            ];
+            let mut touched = false;
+            for _ in 0..4 {
+                let point = r3::Vector::new(
+                    particle.position[0],
+                    particle.position[1],
+                    particle.position[2],
+                );
+                let Some((collider_handle, projection)) =
+                    query.project_point(point, f32::MAX, false)
+                else {
+                    break;
+                };
+                let to_surface = projection.point - point;
+                let distance = to_surface.length();
+                let penetration = if projection.is_inside {
+                    distance + particle_radius
+                } else {
+                    particle_radius - distance
+                };
+                if penetration <= 0.0 {
+                    break;
+                }
+                let direction = if projection.is_inside {
+                    to_surface
+                } else {
+                    -to_surface
+                };
+                let direction_length = direction.length();
+                if !direction_length.is_finite() || direction_length <= 1.0e-7 {
+                    break;
+                }
+                let normal = direction / direction_length;
+                let corrected = point + normal * penetration;
+                particle.position = [corrected.x, corrected.y, corrected.z];
+
+                let particle_velocity = r3::Vector::new(velocity[0], velocity[1], velocity[2]);
+                let mut contact_velocity = r3::Vector::ZERO;
+                let mut dynamic_body = None;
+                if let Some(collider) = self.world3d.colliders.get(collider_handle) {
+                    if let Some(body_handle) = collider.parent() {
+                        if let Some(body) = self.world3d.bodies.get(body_handle) {
+                            contact_velocity = body.velocity_at_point(projection.point);
+                            if body.is_dynamic() {
+                                let mass_properties = body.mass_properties();
+                                let center_of_mass = mass_properties.world_com;
+                                let arm = projection.point - center_of_mass;
+                                let angular_normal = arm.cross(normal);
+                                let angular_response =
+                                    mass_properties.effective_world_inv_inertia * angular_normal;
+                                let effective_inverse_mass =
+                                    mass_properties.effective_inv_mass.dot(normal)
+                                        + angular_normal.dot(angular_response);
+                                dynamic_body = Some((
+                                    body_handle,
+                                    center_of_mass,
+                                    mass_properties.effective_inv_mass,
+                                    mass_properties.effective_world_inv_inertia,
+                                    effective_inverse_mass.max(0.0),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if let Some(mass) = particle_mass {
+                    if let Some((body_handle, center_of_mass, _, _, _)) = dynamic_body {
+                        if let Some(pending) = pending_impulses
+                            .iter()
+                            .find(|pending| pending.body == body_handle)
+                        {
+                            let arm = projection.point - center_of_mass;
+                            contact_velocity += pending.linear_velocity_delta
+                                + pending.angular_velocity_delta.cross(arm);
+                        }
+                    }
+
+                    let relative_normal_speed = (particle_velocity - contact_velocity).dot(normal);
+                    if relative_normal_speed < 0.0 {
+                        let inverse_particle_mass = 1.0 / mass;
+                        let body_inverse_mass = dynamic_body
+                            .map(|(_, _, _, _, inverse_mass)| inverse_mass)
+                            .unwrap_or(0.0);
+                        let inverse_effective_mass = inverse_particle_mass + body_inverse_mass;
+                        if inverse_effective_mass.is_finite() && inverse_effective_mass > 0.0 {
+                            let impulse_magnitude = -relative_normal_speed / inverse_effective_mass;
+                            let particle_impulse = normal * impulse_magnitude;
+                            let updated_velocity =
+                                particle_velocity + particle_impulse * inverse_particle_mass;
+                            velocity = [updated_velocity.x, updated_velocity.y, updated_velocity.z];
+
+                            if let Some((
+                                body_handle,
+                                center_of_mass,
+                                inverse_mass,
+                                inverse_inertia,
+                                _,
+                            )) = dynamic_body
+                            {
+                                let arm = projection.point - center_of_mass;
+                                let body_impulse = -particle_impulse;
+                                let torque_impulse = arm.cross(body_impulse);
+                                let linear_velocity_delta = body_impulse * inverse_mass;
+                                let angular_velocity_delta = inverse_inertia * torque_impulse;
+                                if !impulse_magnitude.is_finite()
+                                    || !linear_velocity_delta.is_finite()
+                                    || !angular_velocity_delta.is_finite()
+                                {
+                                    return Err(
+                                        "Verlet contact produced a non-finite rigid-body impulse"
+                                            .into(),
+                                    );
+                                }
+
+                                let pending = if let Some(index) = pending_impulses
+                                    .iter()
+                                    .position(|pending| pending.body == body_handle)
+                                {
+                                    &mut pending_impulses[index]
+                                } else {
+                                    pending_impulses.push(PendingVerletBodyImpulses {
+                                        body: body_handle,
+                                        linear_velocity_delta: r3::Vector::ZERO,
+                                        angular_velocity_delta: r3::Vector::ZERO,
+                                        impulses: Vec::new(),
+                                    });
+                                    pending_impulses.last_mut().expect("just inserted")
+                                };
+                                pending.linear_velocity_delta += linear_velocity_delta;
+                                pending.angular_velocity_delta += angular_velocity_delta;
+                                pending.impulses.push((body_impulse, projection.point));
+                            }
+                        }
+                    }
+                } else {
+                    let normal_speed = particle_velocity.dot(normal);
+                    let inward_speed = normal_speed.min(0.0);
+                    let updated_velocity = particle_velocity - normal * inward_speed;
+                    velocity = [updated_velocity.x, updated_velocity.y, updated_velocity.z];
+                }
+                particle.prev_position = [
+                    particle.position[0] - velocity[0] * params.dt,
+                    particle.position[1] - velocity[1] * params.dt,
+                    particle.position[2] - velocity[2] * params.dt,
+                ];
+                touched = true;
+            }
+            if touched {
+                contacted += 1;
+            }
+        }
+        if candidate.iter().any(|particle| {
+            particle
+                .position
+                .iter()
+                .chain(particle.prev_position.iter())
+                .any(|value| !value.is_finite())
+        }) {
+            return Err("Rapier contact projection produced non-finite Verlet state".into());
+        }
+        Ok((candidate, contacted, pending_impulses))
     }
 
     /// Current simulated position of an object, if it has a body.
@@ -695,9 +1285,12 @@ impl PhysicsWorld {
     /// character controllers drive bodies through this, and the
     /// [`controllers`](https://docs.rs/) crate's `PhysicsWorldSink`
     /// calls it once per frame with the controller's desired velocity.
-    /// Returns `false` — and changes nothing — when the id has no body
-    /// or the body is static (a fixed body has no velocity to set).
+    /// Returns `false` — and changes nothing — when the id has no body,
+    /// the body is static, or the velocity contains a non-finite component.
     pub fn set_linear_velocity(&mut self, id: &str, velocity: Vec3) -> bool {
+        if !finite_vec3(velocity) {
+            return false;
+        }
         let Some(rec) = self.record_for(id) else {
             return false;
         };
@@ -724,8 +1317,11 @@ impl PhysicsWorld {
     /// [`angular_velocity_of`](Self::angular_velocity_of); the netcode
     /// crate restores spin from snapshots through this. Returns
     /// `false` — and changes nothing — when the id has no body or the
-    /// body is static.
+    /// body is static or the velocity contains a non-finite component.
     pub fn set_angular_velocity(&mut self, id: &str, velocity: Vec3) -> bool {
+        if !finite_vec3(velocity) {
+            return false;
+        }
         let Some(rec) = self.record_for(id) else {
             return false;
         };
@@ -755,9 +1351,12 @@ impl PhysicsWorld {
     /// force once per frame must therefore reset first (the
     /// controllers crate's `PhysicsWorldSink` does exactly that), or
     /// the same force accumulates without bound. Returns `false` —
-    /// and changes nothing — when the id has no body or the body is
-    /// static.
+    /// and changes nothing — when the id has no body, the body is
+    /// static, or the force contains a non-finite component.
     pub fn apply_force(&mut self, id: &str, force: Vec3) -> bool {
+        if !finite_vec3(force) {
+            return false;
+        }
         let Some(rec) = self.record_for(id) else {
             return false;
         };
@@ -781,9 +1380,12 @@ impl PhysicsWorld {
     /// Apply an instantaneous impulse (N·s) to a dynamic body, waking
     /// it up: the velocity changes **now** by `impulse / mass`, with no
     /// step needed and nothing persisting afterwards. Returns `false`
-    /// — and changes nothing — when the id has no body or the body is
-    /// static.
+    /// — and changes nothing — when the id has no body, the body is
+    /// static, or the impulse contains a non-finite component.
     pub fn apply_impulse(&mut self, id: &str, impulse: Vec3) -> bool {
+        if !finite_vec3(impulse) {
+            return false;
+        }
         let Some(rec) = self.record_for(id) else {
             return false;
         };
@@ -994,10 +1596,15 @@ impl PhysicsWorld {
     }
 
     /// Insert one scene object into the matching Rapier world.
-    /// Returns `false` when the object has physics disabled, has an
-    /// unphysical kind (Light/Camera/Text), or its id is already present.
+    /// Returns `false` when physics is disabled, the kind is unphysical
+    /// (Light/Camera/Text), the id is already present, or authored numeric
+    /// physics data contains a non-finite value.
     pub fn add_object(&mut self, obj: &GameObject) -> bool {
-        if !obj.physics.enabled || self.by_id.contains_key(&obj.id) {
+        if !obj.physics.enabled
+            || self.by_id.contains_key(&obj.id)
+            || self.soft_bodies.contains_key(&obj.id)
+            || !valid_authored_object(obj, None)
+        {
             return false;
         }
         let is_2d = match obj.kind {
@@ -1014,6 +1621,16 @@ impl PhysicsWorld {
         }
     }
 
+    fn rotation_3d(obj: &GameObject) -> r3::Vector {
+        r3::Rotation::from_euler(
+            r3::glamx::EulerRot::XYZ,
+            obj.rotation.x,
+            obj.rotation.y,
+            obj.rotation.z,
+        )
+        .to_scaled_axis()
+    }
+
     /// Place one object with automatic collision setup (the viewport
     /// drop path): pick its collider via [`auto_collider_for`] from
     /// `mesh` when supplied, else from kind + scale, write the pick
@@ -1022,9 +1639,14 @@ impl PhysicsWorld {
     /// and insert the body with the refined Rapier shape.
     /// Returns `false` — and touches nothing — when
     /// `auto_collider.enabled` is false, the kind is unphysical
-    /// (Light/Camera/Text), or the id is already present.
+    /// (Light/Camera/Text), the id is already present, or authored/mesh
+    /// numeric input contains a non-finite value.
     pub fn add_object_auto(&mut self, obj: &mut GameObject, mesh: Option<&MeshInfo>) -> bool {
-        if !obj.auto_collider.enabled || self.by_id.contains_key(&obj.id) {
+        if !obj.auto_collider.enabled
+            || self.by_id.contains_key(&obj.id)
+            || self.soft_bodies.contains_key(&obj.id)
+            || !valid_authored_object(obj, mesh)
+        {
             return false;
         }
         let is_2d = match obj.kind {
@@ -1044,7 +1666,12 @@ impl PhysicsWorld {
         }
     }
 
-    fn add_object_2d_auto(&mut self, obj: &GameObject, kind: ColliderKind, is_static: bool) -> bool {
+    fn add_object_2d_auto(
+        &mut self,
+        obj: &GameObject,
+        kind: ColliderKind,
+        is_static: bool,
+    ) -> bool {
         let p = &obj.physics;
         let collider = collider_builder_2d_auto(kind, obj);
         let body = if is_static {
@@ -1060,6 +1687,7 @@ impl PhysicsWorld {
         self.record(BodyRecord {
             object_id: obj.id.clone(),
             shape: p.shape,
+            snapshot_identity: snapshot_body_identity(obj, p.shape, Some(kind), true, is_static),
             collider_kind: Some(kind),
             is_2d: true,
             is_static,
@@ -1071,7 +1699,12 @@ impl PhysicsWorld {
         true
     }
 
-    fn add_object_3d_auto(&mut self, obj: &GameObject, kind: ColliderKind, is_static: bool) -> bool {
+    fn add_object_3d_auto(
+        &mut self,
+        obj: &GameObject,
+        kind: ColliderKind,
+        is_static: bool,
+    ) -> bool {
         let p = &obj.physics;
         let collider = collider_builder_3d_auto(kind, obj);
         let body = if is_static {
@@ -1085,11 +1718,13 @@ impl PhysicsWorld {
             obj.position.x,
             obj.position.y,
             obj.position.z,
-        ));
+        ))
+        .rotation(Self::rotation_3d(obj));
         let (body_handle, collider_handle) = self.world3d.insert(body, collider);
         self.record(BodyRecord {
             object_id: obj.id.clone(),
             shape: p.shape,
+            snapshot_identity: snapshot_body_identity(obj, p.shape, Some(kind), false, is_static),
             collider_kind: Some(kind),
             is_2d: false,
             is_static,
@@ -1104,23 +1739,24 @@ impl PhysicsWorld {
     fn add_object_2d(&mut self, obj: &GameObject, is_static: bool) -> bool {
         let p = &obj.physics;
         let s = obj.scale;
-        let hx = (s.x / 2.0).max(0.001);
-        let hy = (s.y / 2.0).max(0.001);
-        let radius = (s.x.max(s.y) / 2.0).max(0.001);
+        let hx = half_extent(s.x);
+        let hy = half_extent(s.y);
+        let radius = half_extent(s.x.abs().max(s.y.abs()));
         let density = density_for(p.mass_kg, shape_volume_2d(p.shape, s));
         let collider = match p.shape {
             Shape::Sphere => r2::ColliderBuilder::ball(radius),
             Shape::Box => r2::ColliderBuilder::cuboid(hx, hy),
             Shape::Capsule => {
-                let half_height = (hy - radius).max(0.0);
-                r2::ColliderBuilder::capsule_y(half_height, radius)
+                let capsule_radius = half_extent(s.x);
+                let half_height = (hy - capsule_radius).max(0.0);
+                r2::ColliderBuilder::capsule_y(half_height, capsule_radius)
             }
             // No mesh data on a GameObject (only an asset path): use the
             // scale box until the importers crate supplies trimesh data.
             Shape::Mesh => r2::ColliderBuilder::cuboid(hx, hy),
-            Shape::Plane => r2::ColliderBuilder::new(r2::SharedShape::halfspace(
-                r2::Vector::new(0.0, 1.0),
-            )),
+            Shape::Plane => {
+                r2::ColliderBuilder::new(r2::SharedShape::halfspace(r2::Vector::new(0.0, 1.0)))
+            }
         }
         .friction(p.friction)
         .restitution(p.restitution)
@@ -1139,6 +1775,7 @@ impl PhysicsWorld {
         self.record(BodyRecord {
             object_id: obj.id.clone(),
             shape: p.shape,
+            snapshot_identity: snapshot_body_identity(obj, p.shape, None, true, is_static),
             collider_kind: None,
             is_2d: true,
             is_static,
@@ -1153,23 +1790,24 @@ impl PhysicsWorld {
     fn add_object_3d(&mut self, obj: &GameObject, is_static: bool) -> bool {
         let p = &obj.physics;
         let s = obj.scale;
-        let hx = (s.x / 2.0).max(0.001);
-        let hy = (s.y / 2.0).max(0.001);
-        let hz = (s.z / 2.0).max(0.001);
-        let radius = (s.x.max(s.y).max(s.z) / 2.0).max(0.001);
+        let hx = half_extent(s.x);
+        let hy = half_extent(s.y);
+        let hz = half_extent(s.z);
+        let radius = half_extent(s.x.abs().max(s.y.abs()).max(s.z.abs()));
         let density = density_for(p.mass_kg, shape_volume_3d(p.shape, s));
         let collider = match p.shape {
             Shape::Sphere => r3::ColliderBuilder::ball(radius),
             Shape::Box => r3::ColliderBuilder::cuboid(hx, hy, hz),
             Shape::Capsule => {
-                let half_height = (hy - radius).max(0.0);
-                r3::ColliderBuilder::capsule_y(half_height, radius)
+                let capsule_radius = half_extent(s.x.abs().max(s.z.abs()));
+                let half_height = (hy - capsule_radius).max(0.0);
+                r3::ColliderBuilder::capsule_y(half_height, capsule_radius)
             }
             // See 2D note: Mesh is a scale-box approximation in v0.1.
             Shape::Mesh => r3::ColliderBuilder::cuboid(hx, hy, hz),
-            Shape::Plane => r3::ColliderBuilder::new(r3::SharedShape::halfspace(
-                r3::Vector::new(0.0, 1.0, 0.0),
-            )),
+            Shape::Plane => {
+                r3::ColliderBuilder::new(r3::SharedShape::halfspace(r3::Vector::new(0.0, 1.0, 0.0)))
+            }
         }
         .friction(p.friction)
         .restitution(p.restitution)
@@ -1186,11 +1824,13 @@ impl PhysicsWorld {
             obj.position.x,
             obj.position.y,
             obj.position.z,
-        ));
+        ))
+        .rotation(Self::rotation_3d(obj));
         let (body_handle, collider_handle) = self.world3d.insert(body, collider);
         self.record(BodyRecord {
             object_id: obj.id.clone(),
             shape: p.shape,
+            snapshot_identity: snapshot_body_identity(obj, p.shape, None, false, is_static),
             collider_kind: None,
             is_2d: false,
             is_static,
@@ -1210,29 +1850,50 @@ impl PhysicsWorld {
     /// Advance the simulation by `dt` seconds of game time, using the
     /// fixed timestep: `dt` accumulates and whole `timestep` ticks run,
     /// each split into `substeps` Rapier substeps. A leftover fraction
-    /// smaller than one tick waits for the next call.
-    pub fn step(&mut self, dt: f32) {
-        if dt <= 0.0 || !dt.is_finite() {
-            return;
+    /// smaller than one tick waits for the next call. Returns the number
+    /// of fixed ticks actually executed (after the per-call catch-up cap).
+    /// Returns zero without advancing if `dt` or the public timing
+    /// configuration is invalid.
+    pub fn step(&mut self, dt: f32) -> u64 {
+        if !self.step_configuration_valid() || dt <= 0.0 || !dt.is_finite() {
+            return 0;
         }
         self.accumulator += dt;
-        let mut ticks = 0;
-        while self.accumulator >= self.timestep && ticks < MAX_TICKS_PER_STEP {
-            self.accumulator -= self.timestep;
+        if !self.accumulator.is_finite() {
+            self.accumulator = 0.0;
+            return 0;
+        }
+        let tick_ratio = self.accumulator as f64 / self.timestep as f64;
+        let ticks = if tick_ratio >= MAX_TICKS_PER_STEP as f64 {
+            MAX_TICKS_PER_STEP
+        } else {
+            let nearest_tick = tick_ratio.round();
+            let rounding_tolerance = tick_ratio.abs().max(1.0) * f32::EPSILON as f64 * 2.0;
+            if (tick_ratio - nearest_tick).abs() <= rounding_tolerance {
+                nearest_tick as usize
+            } else {
+                tick_ratio.floor() as usize
+            }
+        };
+        for _ in 0..ticks {
+            self.accumulator = (self.accumulator - self.timestep).max(0.0);
             self.step_tick();
-            ticks += 1;
         }
         // If the caller stalled for far longer than the cap, drop the
         // backlog instead of spiral-of-death catch-up.
         if self.accumulator >= self.timestep {
             self.accumulator = 0.0;
         }
+        ticks as u64
     }
 
     /// Advance exactly one fixed tick (`timestep` seconds), split into
     /// `substeps` Rapier substeps of `timestep / substeps` each.
     pub fn step_tick(&mut self) {
-        let substeps = self.substeps.max(1);
+        if !self.step_configuration_valid() {
+            return;
+        }
+        let substeps = self.substeps;
         let sub_dt = self.timestep / substeps as f32;
         for _ in 0..substeps {
             // 2D substep, collecting its collision events.
@@ -1249,8 +1910,160 @@ impl PhysicsWorld {
             let (tear_tx, _tear_rx) = mpsc::channel();
             let collector = r3::ChannelEventCollector::new(collision_tx, force_tx, tear_tx);
             self.world3d.integration_parameters.dt = sub_dt;
+            self.sync_tetrahedral_contact_proxies();
             self.world3d.step_with_events(&(), &collector);
             self.drain_3d_events(&collision_rx);
+            self.step_tetrahedral_bodies(sub_dt);
+        }
+    }
+
+    /// Push custom FEM state into Rapier immediately before a 3D substep so
+    /// its deformable contact colliders follow the current mesh.
+    fn sync_tetrahedral_contact_proxies(&mut self) {
+        let mut errors = Vec::new();
+        for (id, body) in &self.soft_bodies {
+            let Some(handle) = self.soft_body_proxies.get(id).copied() else {
+                errors.push((
+                    id.clone(),
+                    "Rapier FEM contact proxy is missing".to_string(),
+                ));
+                continue;
+            };
+            let Some(proxy) = self.world3d.soft_bodies.get_mut(handle) else {
+                errors.push((
+                    id.clone(),
+                    "Rapier FEM contact proxy handle is invalid".to_string(),
+                ));
+                continue;
+            };
+            if proxy.num_particles() != body.nodes.len() {
+                errors.push((
+                    id.clone(),
+                    "Rapier FEM contact proxy node count changed".to_string(),
+                ));
+                continue;
+            }
+            for (index, node) in body.nodes.iter().enumerate() {
+                proxy.set_particle_position(
+                    index,
+                    r3::Vector::new(node.position[0], node.position[1], node.position[2]),
+                );
+                proxy.set_particle_velocity(
+                    index,
+                    r3::Vector::new(node.velocity[0], node.velocity[1], node.velocity[2]),
+                );
+            }
+        }
+        for (id, error) in errors {
+            self.soft_body_errors.insert(id, error);
+        }
+    }
+
+    /// Advance the custom Neo-Hookean solver for one coupled Rapier substep.
+    /// The zero-elasticity proxy contributes contact-induced node deltas;
+    /// the custom solver remains the sole source of elasticity and gravity.
+    fn step_tetrahedral_bodies(&mut self, dt: f32) {
+        if self.soft_bodies.is_empty() {
+            return;
+        }
+        let gravity = [self.gravity.x, self.gravity.y, self.gravity.z];
+        let ids: Vec<String> = self.soft_bodies.keys().cloned().collect();
+        for id in ids {
+            let Some(body) = self.soft_bodies.get(&id) else {
+                continue;
+            };
+            let Some(handle) = self.soft_body_proxies.get(&id).copied() else {
+                self.soft_body_errors
+                    .insert(id, "Rapier FEM contact proxy is missing".into());
+                continue;
+            };
+            let Some(proxy) = self.world3d.soft_bodies.get(handle) else {
+                self.soft_body_errors
+                    .insert(id, "Rapier FEM contact proxy handle is invalid".into());
+                continue;
+            };
+            if proxy.num_particles() != body.nodes.len() {
+                self.soft_body_errors
+                    .insert(id, "Rapier FEM contact proxy node count changed".into());
+                continue;
+            }
+            let contact_deltas: Vec<([f32; 3], [f32; 3])> = body
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(index, node)| {
+                    let position = proxy.particle_position(index);
+                    let velocity = proxy.particle_velocity(index);
+                    let predicted = [
+                        node.position[0] + node.velocity[0] * dt,
+                        node.position[1] + node.velocity[1] * dt,
+                        node.position[2] + node.velocity[2] * dt,
+                    ];
+                    (
+                        [
+                            position.x - predicted[0],
+                            position.y - predicted[1],
+                            position.z - predicted[2],
+                        ],
+                        [
+                            velocity.x - node.velocity[0],
+                            velocity.y - node.velocity[1],
+                            velocity.z - node.velocity[2],
+                        ],
+                    )
+                })
+                .collect();
+            let mut candidate = body.clone();
+            let chunk_count = (dt / 0.1).ceil().max(1.0) as usize;
+            let chunk_dt = dt / chunk_count as f32;
+            let params = FemStepParams {
+                gravity,
+                dt: chunk_dt,
+                ..FemStepParams::default()
+            };
+            if let Err(error) = (0..chunk_count).try_for_each(|_| candidate.step(&params)) {
+                self.soft_body_errors.insert(id, error.to_string());
+                continue;
+            }
+            let mut corrected_positions: Vec<[f32; 3]> =
+                candidate.nodes.iter().map(|node| node.position).collect();
+            let mut contact_error = None;
+            for (index, (position_delta, velocity_delta)) in contact_deltas.iter().enumerate() {
+                if candidate.nodes[index].pinned {
+                    continue;
+                }
+                let node = &candidate.nodes[index];
+                let velocity = [
+                    node.velocity[0] + velocity_delta[0],
+                    node.velocity[1] + velocity_delta[1],
+                    node.velocity[2] + velocity_delta[2],
+                ];
+                if let Err(error) = candidate.set_velocity(index, velocity) {
+                    contact_error = Some(error.to_string());
+                    break;
+                }
+                for axis in 0..3 {
+                    corrected_positions[index][axis] += position_delta[axis];
+                }
+            }
+            if contact_error.is_none() {
+                if let Err(error) = candidate.set_positions(&corrected_positions) {
+                    contact_error = Some(format!("Rapier contact correction rejected: {error}"));
+                }
+            }
+            if contact_error.is_none() {
+                if let Err(error) = candidate.validate() {
+                    contact_error = Some(error.to_string());
+                }
+            }
+            if let Some(error) = contact_error {
+                self.soft_body_errors.insert(id, error);
+                continue;
+            }
+            if let Some(body) = self.soft_bodies.get_mut(&id) {
+                *body = candidate;
+            }
+            self.soft_body_errors.remove(&id);
         }
     }
 
@@ -1321,8 +2134,8 @@ impl PhysicsWorld {
     }
 
     /// Write simulated positions back into the scene objects (matched by
-    /// id). 2D bodies also write their angle into `rotation.z`. 3D
-    /// rotation is left as authored in v0.1 (see module docs).
+    /// id). 2D bodies also write their angle into `rotation.z`; 3D
+    /// bodies write their orientation back as Euler XYZ angles.
     pub fn sync_to_scene(&self, scene: &mut Scene) {
         for obj in &mut scene.objects {
             let Some(&idx) = self.by_id.get(&obj.id) else {
@@ -1342,6 +2155,8 @@ impl PhysicsWorld {
                 let body = &self.world3d.bodies[handle];
                 let t = body.translation();
                 obj.position = Vec3::new(t.x, t.y, t.z);
+                let (rx, ry, rz) = body.rotation().to_euler(r3::glamx::EulerRot::XYZ);
+                obj.rotation = Vec3::new(rx, ry, rz);
             }
         }
     }
@@ -1370,7 +2185,15 @@ impl PhysicsWorld {
     /// explosion — serde_json refuses NaN/infinity). The netcode
     /// adapter falls back to a positions+velocities snapshot then.
     pub fn snapshot_worlds_json(&self) -> Result<String, String> {
-        serde_json::to_string(&(&self.world2d, &self.world3d)).map_err(|e| e.to_string())
+        let snapshot = PhysicsSnapshotRef {
+            version: 2,
+            topology: self.snapshot_topology(),
+            world2d: &self.world2d,
+            world3d: &self.world3d,
+            soft_bodies: &self.soft_bodies,
+            soft_body_proxies: &self.soft_body_proxies,
+        };
+        serde_json::to_string(&snapshot).map_err(|e| e.to_string())
     }
 
     /// Restore both Rapier worlds from [`snapshot_worlds_json`](Self::snapshot_worlds_json).
@@ -1378,16 +2201,163 @@ impl PhysicsWorld {
     /// they are — handles survive the round-trip — but the transient
     /// collision-event queue is cleared (its events belong to the
     /// discarded timeline) and `gravity` is re-read from the restored
-    /// 3D world. The accumulator is untouched (the rollback adapter
-    /// steps with `step_tick`, never the accumulator path).
+    /// 3D world. The snapshot's version, body identities, collider choices,
+    /// and authored physics settings must match this world; mismatch is
+    /// rejected before any state is changed. The accumulator is untouched
+    /// (the rollback adapter steps with `step_tick`, never the accumulator
+    /// path).
     pub fn restore_worlds_json(&mut self, json: &str) -> Result<(), String> {
-        let (world2d, world3d): (r2::PhysicsWorld, r3::PhysicsWorld) =
+        let snapshot: PhysicsSnapshotOwned =
             serde_json::from_str(json).map_err(|e| e.to_string())?;
+        if snapshot.version != 2 {
+            return Err(format!(
+                "unsupported physics snapshot version {}",
+                snapshot.version
+            ));
+        }
+        if snapshot.topology != self.snapshot_topology() {
+            return Err("physics snapshot body topology does not match this world".into());
+        }
+        self.validate_snapshot_worlds(
+            &snapshot.world2d,
+            &snapshot.world3d,
+            &snapshot.soft_body_proxies,
+        )?;
+        self.validate_snapshot_soft_bodies(&snapshot.soft_bodies)?;
+        self.validate_snapshot_soft_body_proxies(
+            &snapshot.soft_bodies,
+            &snapshot.soft_body_proxies,
+            &snapshot.world3d,
+        )?;
+        let world2d = snapshot.world2d;
+        let world3d = snapshot.world3d;
+        let soft_bodies = snapshot.soft_bodies;
+        let soft_body_proxies = snapshot.soft_body_proxies;
         let g = world3d.gravity;
         self.world2d = world2d;
         self.world3d = world3d;
+        self.soft_bodies = soft_bodies;
+        self.soft_body_proxies = soft_body_proxies;
+        self.soft_body_errors.clear();
         self.gravity = Vec3::new(g.x, g.y, g.z);
         self.collision_events.clear();
+        Ok(())
+    }
+
+    fn step_configuration_valid(&self) -> bool {
+        self.timestep.is_finite()
+            && self.timestep > 0.0
+            && self.timestep <= 1.0
+            && self.substeps > 0
+            && self.substeps <= MAX_SUBSTEPS_PER_TICK
+            && (self.timestep / self.substeps as f32).is_finite()
+            && self.timestep / self.substeps as f32 > 0.0
+    }
+
+    fn snapshot_topology(&self) -> Vec<SnapshotBodyIdentity> {
+        self.bodies
+            .iter()
+            .map(|record| record.snapshot_identity.clone())
+            .collect()
+    }
+
+    fn validate_snapshot_worlds(
+        &self,
+        world2d: &r2::PhysicsWorld,
+        world3d: &r3::PhysicsWorld,
+        soft_body_proxies: &BTreeMap<String, r3::SoftBodyHandle>,
+    ) -> Result<(), String> {
+        let count_2d = self.bodies.iter().filter(|record| record.is_2d).count();
+        let count_3d = self.bodies.len() - count_2d;
+        if world2d.bodies.len() != count_2d
+            || world2d.colliders.len() != count_2d
+            || world3d.bodies.len() != count_3d + soft_body_proxies.len()
+            || world3d.colliders.len() != count_3d + soft_body_proxies.len()
+            || world3d.soft_bodies.len() != soft_body_proxies.len()
+        {
+            return Err("physics snapshot body/collider counts do not match this world".into());
+        }
+        for record in &self.bodies {
+            let handles_exist = if record.is_2d {
+                record
+                    .body2d
+                    .is_some_and(|handle| world2d.bodies.get(handle).is_some())
+                    && record
+                        .collider2d
+                        .is_some_and(|handle| world2d.colliders.get(handle).is_some())
+            } else {
+                record
+                    .body3d
+                    .is_some_and(|handle| world3d.bodies.get(handle).is_some())
+                    && record
+                        .collider3d
+                        .is_some_and(|handle| world3d.colliders.get(handle).is_some())
+            };
+            if !handles_exist {
+                return Err("physics snapshot handles do not match this world's records".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_snapshot_soft_body_proxies(
+        &self,
+        snapshot_bodies: &BTreeMap<String, TetrahedralBody>,
+        proxies: &BTreeMap<String, r3::SoftBodyHandle>,
+        world3d: &r3::PhysicsWorld,
+    ) -> Result<(), String> {
+        if proxies.len() != snapshot_bodies.len() || proxies.keys().ne(snapshot_bodies.keys()) {
+            return Err("physics snapshot FEM contact-proxy IDs do not match FEM bodies".into());
+        }
+        let mut handles = HashSet::new();
+        for (id, handle) in proxies {
+            if !handles.insert(*handle) {
+                return Err(format!(
+                    "physics snapshot FEM contact proxy handle for '{id}' is duplicated"
+                ));
+            }
+            let Some(proxy) = world3d.soft_bodies.get(*handle) else {
+                return Err(format!(
+                    "physics snapshot FEM contact proxy for '{id}' is missing from Rapier"
+                ));
+            };
+            let body = &snapshot_bodies[id];
+            if proxy.num_particles() != body.nodes.len()
+                || proxy.cells().len() != body.tetrahedra.len()
+            {
+                return Err(format!(
+                    "physics snapshot FEM contact proxy topology for '{id}' does not match"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_snapshot_soft_bodies(
+        &self,
+        snapshot: &BTreeMap<String, TetrahedralBody>,
+    ) -> Result<(), String> {
+        if snapshot.len() != self.soft_bodies.len() {
+            return Err("physics snapshot FEM body count does not match this world".into());
+        }
+        for (id, snapshot_body) in snapshot {
+            let Some(current) = self.soft_bodies.get(id) else {
+                return Err(format!(
+                    "physics snapshot FEM body '{id}' is not in this world"
+                ));
+            };
+            if current.rest_positions != snapshot_body.rest_positions
+                || current.tetrahedra != snapshot_body.tetrahedra
+                || current.material != snapshot_body.material
+            {
+                return Err(format!(
+                    "physics snapshot FEM topology or material for '{id}' does not match this world"
+                ));
+            }
+            snapshot_body
+                .validate()
+                .map_err(|error| format!("invalid FEM body '{id}' in physics snapshot: {error}"))?;
+        }
         Ok(())
     }
 }
@@ -1403,29 +2373,37 @@ fn density_for(mass_kg: f32, volume: f32) -> f32 {
 }
 
 fn shape_volume_3d(shape: Shape, scale: Vec3) -> f32 {
-    let r = (scale.x.max(scale.y).max(scale.z) / 2.0).max(0.001);
+    let hx = half_extent(scale.x);
+    let hy = half_extent(scale.y);
+    let hz = half_extent(scale.z);
+    let r = half_extent(scale.x.abs().max(scale.y.abs()).max(scale.z.abs()));
     match shape {
         Shape::Sphere => 4.0 / 3.0 * std::f32::consts::PI * r * r * r,
-        Shape::Box | Shape::Mesh | Shape::Plane => {
-            (scale.x.max(0.001)) * (scale.y.max(0.001)) * (scale.z.max(0.001))
-        }
+        Shape::Box | Shape::Mesh | Shape::Plane => 8.0 * hx * hy * hz,
         Shape::Capsule => {
-            let cyl_len = (scale.y - 2.0 * r).max(0.0);
-            std::f32::consts::PI * r * r * cyl_len + 4.0 / 3.0 * std::f32::consts::PI * r * r * r
+            let capsule_radius = half_extent(scale.x.abs().max(scale.z.abs()));
+            let cyl_len = 2.0 * (hy - capsule_radius).max(0.0);
+            std::f32::consts::PI * capsule_radius * capsule_radius * cyl_len
+                + 4.0 / 3.0
+                    * std::f32::consts::PI
+                    * capsule_radius
+                    * capsule_radius
+                    * capsule_radius
         }
     }
 }
 
 fn shape_volume_2d(shape: Shape, scale: Vec3) -> f32 {
-    let r = (scale.x.max(scale.y) / 2.0).max(0.001);
+    let hx = half_extent(scale.x);
+    let hy = half_extent(scale.y);
+    let r = half_extent(scale.x.abs().max(scale.y.abs()));
     match shape {
         Shape::Sphere => std::f32::consts::PI * r * r,
-        Shape::Box | Shape::Mesh | Shape::Plane => {
-            (scale.x.max(0.001)) * (scale.y.max(0.001))
-        }
+        Shape::Box | Shape::Mesh | Shape::Plane => 4.0 * hx * hy,
         Shape::Capsule => {
-            let cyl_len = (scale.y - 2.0 * r).max(0.0);
-            2.0 * r * cyl_len + std::f32::consts::PI * r * r
+            let capsule_radius = half_extent(scale.x);
+            let cyl_len = 2.0 * (hy - capsule_radius).max(0.0);
+            2.0 * capsule_radius * cyl_len + std::f32::consts::PI * capsule_radius * capsule_radius
         }
     }
 }
@@ -1437,6 +2415,7 @@ mod tests {
         ColliderKind, FrameGenMode, GameObject, MeshInfo, ObjectKind, PhysicsProps, QualityMode,
         Scene, Shape, Vec3,
     };
+    use softbody::NeoHookeanMaterial;
     use std::collections::HashMap;
 
     fn scene_with(objects: Vec<GameObject>) -> Scene {
@@ -1444,6 +2423,7 @@ mod tests {
             name: "Test".to_string(),
             objects,
             events: vec![],
+            active_camera_id: None,
             background: [0.0, 0.0, 0.0],
             lighting_quality: QualityMode::Auto,
             frame_gen: FrameGenMode::Auto,
@@ -1512,6 +2492,289 @@ mod tests {
         (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
     }
 
+    fn tetrahedral_body() -> TetrahedralBody {
+        let material = NeoHookeanMaterial::new(1_000.0, 0.25, 1.0).expect("valid material");
+        TetrahedralBody::new(
+            vec![
+                [0.0, 5.0, 0.0],
+                [1.0, 5.0, 0.0],
+                [0.0, 6.0, 0.0],
+                [0.0, 5.0, 1.0],
+            ],
+            vec![[0, 1, 2, 3]],
+            material,
+        )
+        .expect("valid tetrahedron")
+    }
+
+    #[test]
+    fn physics_world_owns_steps_and_exposes_fem_surface_data() {
+        let mut world = PhysicsWorld::new();
+        let body = tetrahedral_body();
+        let initial_positions: Vec<_> = body.nodes.iter().map(|node| node.position).collect();
+        world
+            .add_tetrahedral_body("fem-object", body)
+            .expect("add FEM body");
+
+        assert_eq!(world.tetrahedral_body_count(), 1);
+        assert_eq!(world.body_count(), 0, "FEM is not a Rapier rigid body");
+        let surface = world
+            .deformed_surface_mesh("fem-object")
+            .expect("surface extraction")
+            .expect("known FEM body");
+        assert_eq!(surface.positions.len(), 4);
+        assert_eq!(surface.indices.len(), 12);
+
+        world.step_tick();
+        let body = world.tetrahedral_body("fem-object").expect("owned body");
+        assert!(body
+            .nodes
+            .iter()
+            .zip(initial_positions)
+            .all(|(node, initial)| node.position[1] < initial[1]));
+        assert_eq!(world.tetrahedral_body_step_error("fem-object"), None);
+    }
+
+    #[test]
+    fn convex_surface_fem_uses_rapier_contacts_and_removes_its_proxy() {
+        let mut world = PhysicsWorld::from_scene(&scene_with(vec![ground_3d()]));
+        world.set_gravity(Vec3::zero());
+        let material = NeoHookeanMaterial::new(1_000.0, 0.3, 1.0).expect("valid material");
+        world
+            .add_tetrahedral_surface(
+                "convex-fem",
+                vec![
+                    [0.0, 0.03, 0.0],
+                    [0.5, 0.03, 0.0],
+                    [0.0, 0.03, 0.5],
+                    [0.0, 0.53, 0.0],
+                ],
+                vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+                material,
+            )
+            .expect("convex surface insertion");
+        for node in &mut world.tetrahedral_body_mut("convex-fem").unwrap().nodes {
+            node.velocity = [0.0, -2.0, 0.0];
+        }
+        assert_eq!(world.tetrahedral_body_count(), 1);
+        assert_eq!(world.world3d.soft_bodies.len(), 1);
+        assert_eq!(world.world3d.bodies.len(), 2, "ground plus proxy root");
+        assert_eq!(
+            world.world3d.colliders.len(),
+            2,
+            "ground plus soft boundary"
+        );
+
+        for _ in 0..12 {
+            world.step_tick();
+        }
+        let body = world.tetrahedral_body("convex-fem").unwrap();
+        let minimum_y = body
+            .nodes
+            .iter()
+            .map(|node| node.position[1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            minimum_y > -0.05,
+            "FEM surface passed through ground: {minimum_y}"
+        );
+        assert_eq!(world.tetrahedral_body_step_error("convex-fem"), None);
+
+        assert!(world.remove_tetrahedral_body("convex-fem").is_some());
+        assert_eq!(world.tetrahedral_body_count(), 0);
+        assert!(world.soft_body_proxies.is_empty());
+        assert!(world.world3d.soft_bodies.is_empty());
+        assert_eq!(world.world3d.bodies.len(), 1, "only ground remains");
+        assert_eq!(world.world3d.colliders.len(), 1, "only ground remains");
+    }
+
+    #[test]
+    fn star_shaped_concave_surface_is_owned_and_render_extractable() {
+        let mut world = PhysicsWorld::new();
+        world.set_gravity(Vec3::zero());
+        let material = NeoHookeanMaterial::new(1_000.0, 0.3, 1.0).expect("valid material");
+        world
+            .add_star_shaped_tetrahedral_surface(
+                "concave-fem",
+                vec![
+                    [-1.0, -1.0, 0.0],
+                    [1.0, -1.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                    [-1.0, 1.0, 0.0],
+                    [-1.0, -1.0, 1.0],
+                    [1.0, -1.0, 1.0],
+                    [1.0, 1.0, 1.0],
+                    [-1.0, 1.0, 1.0],
+                    [0.0, 0.0, 0.55],
+                ],
+                vec![
+                    [0, 2, 1],
+                    [0, 3, 2],
+                    [0, 1, 5],
+                    [0, 5, 4],
+                    [1, 2, 6],
+                    [1, 6, 5],
+                    [2, 3, 7],
+                    [2, 7, 6],
+                    [3, 0, 4],
+                    [3, 4, 7],
+                    [4, 5, 8],
+                    [5, 6, 8],
+                    [6, 7, 8],
+                    [7, 4, 8],
+                ],
+                [0.0, 0.0, 0.2],
+                material,
+            )
+            .expect("closed concave star-shaped surface should tetrahedralize");
+
+        let body = world
+            .tetrahedral_body("concave-fem")
+            .expect("owned FEM body");
+        assert_eq!(body.tetrahedra.len(), 14);
+        assert_eq!(
+            world.world3d.soft_bodies.len(),
+            1,
+            "Rapier contact proxy installed"
+        );
+        let surface = world
+            .deformed_surface_mesh("concave-fem")
+            .unwrap()
+            .expect("deformed surface available to renderer");
+        assert_eq!(surface.indices.len(), 14 * 3);
+        world.step_tick();
+        assert_eq!(world.tetrahedral_body_step_error("concave-fem"), None);
+    }
+
+    #[test]
+    fn verlet_particles_project_out_of_rapier_ground_geometry() {
+        let mut world = PhysicsWorld::from_scene(&scene_with(vec![ground_3d()]));
+        world.set_gravity(Vec3::zero());
+        world.step_tick();
+
+        let mut particles = vec![Particle::new([0.0, -0.05, 0.0], false)];
+        particles[0].prev_position[1] = 0.05;
+        let params = SolverParams {
+            gravity: [0.0; 3],
+            wind: [0.0; 3],
+            damping: 0.0,
+            iterations: 4,
+            dt: world.timestep,
+        };
+        let contacts = world
+            .step_verlet_with_contacts(&mut particles, &[], &params, 0.1)
+            .expect("Verlet contact projection");
+        assert_eq!(contacts, 1);
+        assert!(particles[0].position[1] >= 0.099);
+        assert_eq!(particles[0].prev_position, particles[0].position);
+
+        let before = particles.clone();
+        assert!(world
+            .step_verlet_with_contacts(&mut particles, &[], &params, 0.0)
+            .is_err());
+        assert_eq!(
+            particles, before,
+            "invalid contact inputs are transactional"
+        );
+    }
+
+    #[test]
+    fn two_way_verlet_contact_transfers_momentum_and_off_center_angular_impulse() {
+        let mut body = falling_box_3d();
+        body.position = Vec3::zero();
+        body.physics.mass_kg = 2.0;
+        let mut world = PhysicsWorld::from_scene(&scene_with(vec![body]));
+        world.set_gravity(Vec3::zero());
+        world.step_tick();
+
+        let dt = world.timestep;
+        let mut particles = vec![Particle::new([0.25, -0.55, 0.0], false)];
+        particles[0].prev_position[1] -= 2.0 * dt;
+        let params = SolverParams {
+            gravity: [0.0; 3],
+            wind: [0.0; 3],
+            damping: 0.0,
+            iterations: 4,
+            dt,
+        };
+
+        let contacts = world
+            .step_verlet_with_two_way_contacts(&mut particles, &[], &params, 0.1, &[1.0])
+            .expect("two-way Verlet contact");
+        assert_eq!(contacts, 1);
+
+        let particle_velocity_y = (particles[0].position[1] - particles[0].prev_position[1]) / dt;
+        let body_velocity = world.velocity_of("box").expect("dynamic body velocity");
+        let body_angular_velocity = world
+            .angular_velocity_of("box")
+            .expect("dynamic body angular velocity");
+        assert!(
+            body_velocity.y > 0.1,
+            "dynamic body did not receive the reaction impulse: {body_velocity:?}"
+        );
+        assert!(
+            body_angular_velocity.z > 0.0,
+            "off-center impact did not create the expected spin: {body_angular_velocity:?}"
+        );
+        let total_y_momentum = particle_velocity_y + 2.0 * body_velocity.y;
+        assert!(
+            (total_y_momentum - 2.0).abs() < 0.02,
+            "normal momentum was not exchanged consistently: {total_y_momentum}"
+        );
+        assert!(particle_velocity_y < 2.0);
+    }
+
+    #[test]
+    fn two_way_verlet_rejects_invalid_masses_transactionally_and_skips_pinned_nodes() {
+        let mut body = falling_box_3d();
+        body.position = Vec3::zero();
+        let mut world = PhysicsWorld::from_scene(&scene_with(vec![body]));
+        world.set_gravity(Vec3::zero());
+        world.step_tick();
+        let params = SolverParams {
+            gravity: [0.0; 3],
+            wind: [0.0; 3],
+            damping: 0.0,
+            iterations: 4,
+            dt: world.timestep,
+        };
+        let mut particles = vec![Particle::new([0.0, -0.55, 0.0], false)];
+        particles[0].prev_position[1] -= 2.0 * world.timestep;
+        let before = particles.clone();
+        assert!(world
+            .step_verlet_with_two_way_contacts(&mut particles, &[], &params, 0.1, &[0.0])
+            .is_err());
+        assert_eq!(
+            particles, before,
+            "invalid masses must not advance Verlet state"
+        );
+        assert_eq!(world.velocity_of("box"), Some(Vec3::zero()));
+
+        particles[0].pinned = true;
+        assert_eq!(
+            world
+                .step_verlet_with_two_way_contacts(&mut particles, &[], &params, 0.1, &[1.0])
+                .expect("pinned particle step"),
+            0
+        );
+        assert_eq!(world.velocity_of("box"), Some(Vec3::zero()));
+    }
+
+    #[test]
+    fn rigid_and_fem_bodies_share_a_unique_scene_id_namespace() {
+        let mut world = PhysicsWorld::new();
+        world
+            .add_tetrahedral_body("box", tetrahedral_body())
+            .expect("add FEM body");
+        assert!(!world.add_object(&falling_box_3d()));
+
+        let mut world = PhysicsWorld::new();
+        assert!(world.add_object(&falling_box_3d()));
+        assert!(world
+            .add_tetrahedral_body("box", tetrahedral_body())
+            .is_err());
+    }
+
     #[test]
     fn defaults_are_earth_gravity_60hz_4_substeps() {
         let w = PhysicsWorld::new();
@@ -1522,12 +2785,87 @@ mod tests {
     }
 
     #[test]
+    fn accumulator_counts_whole_ticks_without_f32_frame_drift() {
+        let mut world = PhysicsWorld::new();
+        assert_eq!(world.step(0.5), 30);
+
+        let mut world = PhysicsWorld::new();
+        assert_eq!(world.step(DEFAULT_TIMESTEP / 2.0), 0);
+        assert_eq!(world.step(DEFAULT_TIMESTEP / 2.0), 1);
+
+        let mut world = PhysicsWorld::new();
+        assert_eq!(
+            world.step(DEFAULT_TIMESTEP * 1_000.0),
+            MAX_TICKS_PER_STEP as u64
+        );
+    }
+
+    #[test]
+    fn invalid_public_timing_configuration_does_not_advance_world() {
+        let scene = scene_with(vec![falling_box_3d()]);
+        for (timestep, substeps) in [
+            (0.0, DEFAULT_SUBSTEPS),
+            (-0.01, DEFAULT_SUBSTEPS),
+            (f32::NAN, DEFAULT_SUBSTEPS),
+            (f32::INFINITY, DEFAULT_SUBSTEPS),
+            (f32::MAX, DEFAULT_SUBSTEPS),
+            (DEFAULT_TIMESTEP, 0),
+            (DEFAULT_TIMESTEP, MAX_SUBSTEPS_PER_TICK + 1),
+        ] {
+            let mut world = PhysicsWorld::from_scene(&scene);
+            world.timestep = timestep;
+            world.substeps = substeps;
+            let before = world.position_of("box");
+            assert_eq!(world.step(DEFAULT_TIMESTEP), 0);
+            world.step_tick();
+            assert_eq!(world.position_of("box"), before);
+        }
+    }
+
+    #[test]
     fn from_scene_routes_2d_and_3d() {
         let scene = scene_with(vec![falling_box_2d(), falling_box_3d(), ground_3d()]);
         let w = PhysicsWorld::from_scene(&scene);
         assert_eq!(w.body_count_2d(), 1);
         assert_eq!(w.body_count_3d(), 2);
         assert_eq!(w.body_count(), 3);
+    }
+
+    #[test]
+    fn three_d_bodies_start_at_authored_rotation_and_sync_simulated_rotation() {
+        let authored = Vec3::new(0.31, -0.47, 0.82);
+        let mut object = falling_box_3d();
+        object.rotation = authored;
+        let mut world = PhysicsWorld::from_scene(&scene_with(vec![object.clone()]));
+        let record = world
+            .bodies
+            .iter()
+            .find(|r| r.object_id == object.id)
+            .unwrap();
+        let handle = record.body3d.unwrap();
+        let actual = world.world3d.bodies[handle]
+            .rotation()
+            .to_euler(r3::glamx::EulerRot::XYZ);
+        assert!((actual.0 - authored.x).abs() < 1e-5);
+        assert!((actual.1 - authored.y).abs() < 1e-5);
+        assert!((actual.2 - authored.z).abs() < 1e-5);
+
+        let simulated = Vec3::new(-0.22, 0.36, -1.14);
+        world.world3d.bodies[handle].set_rotation(
+            r3::Rotation::from_euler(
+                r3::glamx::EulerRot::XYZ,
+                simulated.x,
+                simulated.y,
+                simulated.z,
+            ),
+            true,
+        );
+        let mut scene = scene_with(vec![object]);
+        world.sync_to_scene(&mut scene);
+        let synced = scene.objects[0].rotation;
+        assert!((synced.x - simulated.x).abs() < 1e-5);
+        assert!((synced.y - simulated.y).abs() < 1e-5);
+        assert!((synced.z - simulated.z).abs() < 1e-5);
     }
 
     #[test]
@@ -1857,7 +3195,10 @@ mod tests {
             "character".to_string(),
             mesh_info([0.6, 1.8, 0.6], true, false),
         );
-        meshes.insert("ball".to_string(), mesh_info([1.0, 1.05, 0.95], true, false));
+        meshes.insert(
+            "ball".to_string(),
+            mesh_info([1.0, 1.05, 0.95], true, false),
+        );
         meshes.insert(
             "concave".to_string(),
             mesh_info([3.0, 1.0, 3.0], false, false),
@@ -1913,7 +3254,15 @@ mod tests {
 
         // The recorded kind matches the world, and physics.shape was
         // mapped through ColliderKind::to_shape().
-        for id in ["sprite", "prop", "character", "ball", "concave", "terrain", "overridden"] {
+        for id in [
+            "sprite",
+            "prop",
+            "character",
+            "ball",
+            "concave",
+            "terrain",
+            "overridden",
+        ] {
             assert_eq!(world.collider_kind_of(id), Some(picked(id)), "{id}");
             let obj = scene.objects.iter().find(|o| o.id == id).unwrap();
             assert_eq!(obj.physics.shape, picked(id).to_shape(), "{id}");
@@ -1950,7 +3299,10 @@ mod tests {
             scene.objects[0].auto_collider.picked,
             Some(ColliderKind::ConvexHull)
         );
-        assert_eq!(world.collider_kind_of("dyn-concave"), Some(ColliderKind::ConvexHull));
+        assert_eq!(
+            world.collider_kind_of("dyn-concave"),
+            Some(ColliderKind::ConvexHull)
+        );
         assert_eq!(
             world.rapier_shape_kind("dyn-concave"),
             Some("convex_polyhedron"),
@@ -2149,6 +3501,83 @@ mod tests {
     }
 
     #[test]
+    fn signed_capsule_scales_match_horizontal_radius_geometry_and_mass_in_both_builders() {
+        let scale = Vec3::new(-2.0, 6.0, -4.0);
+        let expected_3d_volume = 8.0 * std::f32::consts::PI + 32.0 / 3.0 * std::f32::consts::PI;
+        let expected_2d_volume = 8.0 + std::f32::consts::PI;
+        assert!((shape_volume_3d(Shape::Capsule, scale) - expected_3d_volume).abs() < 1e-4);
+        assert!((shape_volume_2d(Shape::Capsule, scale) - expected_2d_volume).abs() < 1e-4);
+
+        let mass = 7.5;
+        let mut legacy_3d = falling_box_3d();
+        legacy_3d.id = "legacy3d".into();
+        legacy_3d.scale = scale;
+        legacy_3d.physics.shape = Shape::Capsule;
+        legacy_3d.physics.mass_kg = mass;
+        let mut legacy_2d = falling_box_2d();
+        legacy_2d.id = "legacy2d".into();
+        legacy_2d.scale = scale;
+        legacy_2d.physics.shape = Shape::Capsule;
+        legacy_2d.physics.mass_kg = mass;
+        let legacy = PhysicsWorld::from_scene(&scene_with(vec![legacy_3d, legacy_2d]));
+
+        let mut auto_3d = model("auto3d", scale, false);
+        auto_3d.physics.mass_kg = mass;
+        auto_3d.auto_collider.enabled = true;
+        auto_3d.auto_collider.manual_override = Some(ColliderKind::Capsule);
+        let mut auto_2d = GameObject::sprite_2d("auto2d", "Auto2d", "sprites/test.png");
+        auto_2d.scale = scale;
+        auto_2d.physics.mass_kg = mass;
+        auto_2d.auto_collider.enabled = true;
+        auto_2d.auto_collider.manual_override = Some(ColliderKind::Capsule);
+        let mut auto_scene = scene_with(vec![auto_3d, auto_2d]);
+        let automatic = PhysicsWorld::from_scene_auto(&mut auto_scene);
+
+        let assert_geometry_and_mass =
+            |world: &PhysicsWorld, id: &str, radius: f32, half_height: f32| {
+                let record = world
+                    .bodies
+                    .iter()
+                    .find(|record| record.object_id == id)
+                    .unwrap();
+                let actual_radius;
+                let actual_half_height;
+                if record.is_2d {
+                    let handle = record.collider2d.unwrap();
+                    let capsule = world.world2d.colliders[handle]
+                        .shape()
+                        .as_capsule()
+                        .expect("built a 2D capsule");
+                    actual_radius = capsule.radius;
+                    actual_half_height = (capsule.segment.b.y - capsule.segment.a.y) / 2.0;
+                } else {
+                    let handle = record.collider3d.unwrap();
+                    let capsule = world.world3d.colliders[handle]
+                        .shape()
+                        .as_capsule()
+                        .expect("built a 3D capsule");
+                    actual_radius = capsule.radius;
+                    actual_half_height = (capsule.segment.b.y - capsule.segment.a.y) / 2.0;
+                }
+                assert!(
+                    (actual_radius - radius).abs() < 1e-5,
+                    "{id} radius={actual_radius}"
+                );
+                assert!(
+                    (actual_half_height - half_height).abs() < 1e-5,
+                    "{id} half-height={actual_half_height}"
+                );
+                let actual_mass = world.mass(id).unwrap();
+                assert!((actual_mass - mass).abs() < 0.01, "{id} mass={actual_mass}");
+            };
+
+        assert_geometry_and_mass(&legacy, "legacy3d", 2.0, 1.0);
+        assert_geometry_and_mass(&legacy, "legacy2d", 1.0, 2.0);
+        assert_geometry_and_mass(&automatic, "auto3d", 2.0, 1.0);
+        assert_geometry_and_mass(&automatic, "auto2d", 1.0, 2.0);
+    }
+
+    #[test]
     fn is_grounded_true_at_rest_false_in_air_2d_and_3d() {
         let scene = scene_with(vec![ground_3d(), falling_box_3d()]);
         let mut w = PhysicsWorld::from_scene(&scene);
@@ -2274,5 +3703,174 @@ mod tests {
         let mut w2 = PhysicsWorld::from_scene(&scene);
         w2.restore_worlds_json(&snap).expect("restore");
         assert_eq!(w2.gravity, Vec3::new(0.0, -3.0, 0.0));
+    }
+
+    #[test]
+    fn snapshot_restore_rejects_unrelated_world_without_mutating_target() {
+        let source = PhysicsWorld::from_scene(&scene_with(vec![falling_box_3d()]));
+        let snapshot = source.snapshot_worlds_json().expect("snapshot");
+
+        let mut unrelated_box = falling_box_3d();
+        unrelated_box.id = "unrelated-box".to_string();
+        let mut target = PhysicsWorld::from_scene(&scene_with(vec![unrelated_box]));
+        target.set_gravity(Vec3::new(0.0, -3.0, 0.0));
+        let before = target.position_of("unrelated-box");
+        let gravity_before = target.gravity;
+
+        assert!(target.restore_worlds_json(&snapshot).is_err());
+        assert_eq!(target.position_of("unrelated-box"), before);
+        assert_eq!(target.gravity, gravity_before);
+
+        let mut resized_box = falling_box_3d();
+        resized_box.scale = Vec3::new(2.0, 2.0, 2.0);
+        let mut resized_target = PhysicsWorld::from_scene(&scene_with(vec![resized_box]));
+        let before = resized_target.position_of("box");
+        assert!(resized_target.restore_worlds_json(&snapshot).is_err());
+        assert_eq!(resized_target.position_of("box"), before);
+    }
+
+    #[test]
+    fn snapshot_restore_round_trips_fem_state_and_rejects_other_topology() {
+        let mut source = PhysicsWorld::new();
+        source
+            .add_tetrahedral_body("fem-object", tetrahedral_body())
+            .expect("add source body");
+        source.step_tick();
+        let snapshot = source.snapshot_worlds_json().expect("FEM snapshot");
+        let expected = source
+            .tetrahedral_body("fem-object")
+            .expect("source body")
+            .nodes
+            .clone();
+
+        let mut target = PhysicsWorld::new();
+        target
+            .add_tetrahedral_body("fem-object", tetrahedral_body())
+            .expect("add target body");
+        target
+            .restore_worlds_json(&snapshot)
+            .expect("restore FEM snapshot");
+        assert_eq!(
+            target
+                .tetrahedral_body("fem-object")
+                .expect("restored body")
+                .nodes,
+            expected
+        );
+        source.step_tick();
+        target.step_tick();
+        assert_eq!(
+            target.tetrahedral_body("fem-object").unwrap().nodes,
+            source.tetrahedral_body("fem-object").unwrap().nodes,
+            "restored FEM body must continue deterministically"
+        );
+
+        let mut mismatched_body = tetrahedral_body();
+        mismatched_body.rest_positions[1][0] = 1.25;
+        let mut mismatched = PhysicsWorld::new();
+        mismatched
+            .add_tetrahedral_body("fem-object", mismatched_body)
+            .expect("add different valid topology");
+        let before = mismatched
+            .tetrahedral_body("fem-object")
+            .unwrap()
+            .nodes
+            .clone();
+        assert!(mismatched.restore_worlds_json(&snapshot).is_err());
+        assert_eq!(
+            mismatched.tetrahedral_body("fem-object").unwrap().nodes,
+            before
+        );
+    }
+
+    #[test]
+    fn rejects_non_finite_mutations_and_keeps_snapshots_valid() {
+        let scene = scene_with(vec![falling_box_3d()]);
+        let mut world = PhysicsWorld::from_scene(&scene);
+        let before = world.velocity_of("box").unwrap();
+        let gravity_before = world.gravity;
+        assert!(!world.set_gravity(Vec3::new(f32::NAN, 0.0, 0.0)));
+        assert_eq!(world.gravity, gravity_before);
+        assert!(!world.set_linear_velocity("box", Vec3::new(f32::INFINITY, 0.0, 0.0)));
+        assert!(!world.set_angular_velocity("box", Vec3::new(0.0, f32::NAN, 0.0)));
+        assert!(!world.apply_force("box", Vec3::new(0.0, 0.0, f32::INFINITY)));
+        assert!(!world.apply_impulse("box", Vec3::new(f32::NAN, 0.0, 0.0)));
+        assert_eq!(world.velocity_of("box"), Some(before));
+        assert!(world.snapshot_worlds_json().is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_authored_objects_without_insertion_or_auto_mutation() {
+        let mut world = PhysicsWorld::new();
+        for mut object in [falling_box_3d(), falling_box_3d()] {
+            object.position.x = f32::NAN;
+            assert!(!world.add_object(&object));
+        }
+        let mut object = falling_box_3d();
+        object.rotation.z = f32::INFINITY;
+        assert!(!world.add_object(&object));
+        let mut object = falling_box_3d();
+        object.scale.y = f32::NAN;
+        assert!(!world.add_object(&object));
+        let mut object = falling_box_3d();
+        object.physics.mass_kg = f32::INFINITY;
+        assert!(!world.add_object(&object));
+        let mut object = falling_box_3d();
+        object.physics.friction = f32::NAN;
+        assert!(!world.add_object(&object));
+        let mut object = falling_box_3d();
+        object.physics.restitution = f32::INFINITY;
+        assert!(!world.add_object(&object));
+        let mut object = falling_box_3d();
+        object.physics.gravity_scale = f32::NAN;
+        assert!(!world.add_object(&object));
+        assert_eq!(world.body_count(), 0);
+
+        let mut auto = falling_box_3d();
+        auto.auto_collider.enabled = true;
+        auto.physics.enabled = false;
+        auto.position.z = f32::INFINITY;
+        let original = auto.clone();
+        assert!(!world.add_object_auto(&mut auto, None));
+        assert_eq!(auto.physics.enabled, original.physics.enabled);
+        assert_eq!(auto.physics.shape, original.physics.shape);
+        assert_eq!(auto.auto_collider.picked, original.auto_collider.picked);
+        let mesh = MeshInfo {
+            vertex_count: 0,
+            triangle_count: 0,
+            is_convex: true,
+            is_terrain: false,
+            extents: [1.0, f32::INFINITY, 1.0],
+        };
+        let mut auto = falling_box_3d();
+        auto.auto_collider.enabled = true;
+        let original = auto.clone();
+        assert!(!world.add_object_auto(&mut auto, Some(&mesh)));
+        assert_eq!(auto.physics.enabled, original.physics.enabled);
+        assert_eq!(auto.physics.shape, original.physics.shape);
+        assert_eq!(auto.auto_collider.picked, original.auto_collider.picked);
+        assert_eq!(world.body_count(), 0);
+        assert!(world.snapshot_worlds_json().is_ok());
+
+        let scene = scene_with(vec![{
+            let mut o = falling_box_3d();
+            o.position.x = f32::NAN;
+            o
+        }]);
+        assert_eq!(PhysicsWorld::from_scene(&scene).body_count(), 0);
+        let mut scene = scene_with(vec![{
+            let mut o = falling_box_3d();
+            o.auto_collider.enabled = true;
+            o.scale.x = f32::INFINITY;
+            o
+        }]);
+        let enabled_before = scene.objects[0].physics.enabled;
+        let shape_before = scene.objects[0].physics.shape;
+        let picked_before = scene.objects[0].auto_collider.picked;
+        assert_eq!(PhysicsWorld::from_scene_auto(&mut scene).body_count(), 0);
+        assert_eq!(scene.objects[0].physics.enabled, enabled_before);
+        assert_eq!(scene.objects[0].physics.shape, shape_before);
+        assert_eq!(scene.objects[0].auto_collider.picked, picked_before);
+        assert!(PhysicsWorld::new().snapshot_worlds_json().is_ok());
     }
 }

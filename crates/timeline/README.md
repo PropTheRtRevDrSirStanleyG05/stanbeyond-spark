@@ -21,17 +21,19 @@ player only. It knows nothing about GPUI, wgpu, or the renderer.
 
 ## Playback
 
-- `Timeline::state_at(t) -> TimelineState` — resolved state at one instant
-  (camera target, dialogue line, fade alpha, music cue, object action).
-  `None` fields mean "no clip of that kind is active — keep the previous
-  value".
+- `Timeline::state_at(t) -> TimelineState` — one winning `TrackOutput` for
+  each active track, in `Timeline::tracks` order. Each output includes its
+  `track_id` and a `TrackOutputState` (camera target, dialogue line, fade
+  alpha, music cue, or object action). Multiple active tracks of the same
+  kind remain separate in `TimelineState::outputs`.
 - `Timeline::active_clips(t)` / `Timeline::winning_clip(track_id, t)` —
   scrub preview.
 - `Player` — `play() / pause() / seek(t) / advance(&timeline, dt) ->
   Vec<PlaybackEvent>`. Events are plain data: `ClipStarted`, `ClipEnded`,
   `CameraTarget`, `DialogueLine`, `FadeAlpha`, `MusicCue`, `ObjectAction`,
-  `Finished`. One-shot events (dialogue / music / object) fire once per
-  activation; camera + fade state is emitted every step while active.
+  `Finished`. Output events include `track_id`; one-shot events (dialogue /
+  music / object) fire once per activation, while camera and fade events
+  are emitted every step for each active track.
 
 ## Overlap rule (deterministic)
 
@@ -45,16 +47,16 @@ yields the same state.
 - Timeline panel: one row per `Track`, one block per `Clip`; track kind
   is a `TrackKind` dropdown, clip params are the `ClipParams` fields.
 - Playback loop: call `player.advance(&timeline, dt)` once per frame and
-  feed the events to the real systems — `CameraTarget` → `camera` crate
+  route each event using its `track_id` — `CameraTarget` → `camera` crate
   (`zoom_target` / follow target), `DialogueLine` → dialogue UI,
   `FadeAlpha` → fullscreen fade overlay, `MusicCue` → `sfx` / audio,
   `ObjectAction` → scripting event or object animation.
 - Scrubber: `player.seek(t)` then `timeline.state_at(t)` for the preview
-  frame; `active_clips(t)` to highlight active blocks.
+  frame (all per-track outputs); `active_clips(t)` to highlight active blocks.
 - Persistence: `Timeline::to_json` / `from_json` — store the JSON in the
   project file (GDevelop-JSON-compatible project owns the field name).
 
-## Tests (9, all passing)
+## Tests
 
 `cargo test -p timeline` — 3-track timeline plays in order (start edges
 `cam1, dlg1, mus1`, dialogue before music, `Finished` at the end);

@@ -36,12 +36,8 @@ impl Pair {
     /// empty project of its own. Fixed peer ids ("alice"/"bob") so
     /// the (lamport, origin) tie-break is readable in assertions.
     fn new() -> Pair {
-        let host = CollabSession::host(
-            CollabDoc::example("alice"),
-            "Alice",
-            "127.0.0.1:0",
-        )
-        .unwrap();
+        let host =
+            CollabSession::host(CollabDoc::example("alice"), "Alice", "127.0.0.1:0").unwrap();
         let host_addr = host.local_addr().unwrap();
         let join = CollabSession::join(
             CollabDoc::new(Project::new("My Own Game"), "bob"),
@@ -231,7 +227,10 @@ fn concurrent_same_field_edits_converge_deterministically() {
             .iter()
             .find(|o| o.id == "obj-coin")
             .unwrap();
-        assert_eq!(coin.name, "Bob Name", "tie-break winner must win everywhere");
+        assert_eq!(
+            coin.name, "Bob Name",
+            "tie-break winner must win everywhere"
+        );
     }
     // The losing op is in the winner's log, with its value —
     // nothing silently lost. (The host applied Bob's winning op;
@@ -286,15 +285,9 @@ fn presence_is_visible_on_both_sides() {
     let host_peers = pair.host.presence().peers();
     assert_eq!(host_peers.len(), 1);
     assert_eq!(host_peers[0].name, "Bob");
-    assert_eq!(
-        host_peers[0].selected_object.as_deref(),
-        Some("obj-tree")
-    );
+    assert_eq!(host_peers[0].selected_object.as_deref(), Some("obj-tree"));
     let join_peers = pair.join.presence().peers();
     assert_eq!(join_peers.len(), 1);
     assert_eq!(join_peers[0].name, "Alice");
-    assert_eq!(
-        join_peers[0].selected_object.as_deref(),
-        Some("obj-coin")
-    );
+    assert_eq!(join_peers[0].selected_object.as_deref(), Some("obj-coin"));
 }

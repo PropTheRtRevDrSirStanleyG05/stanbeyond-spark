@@ -21,6 +21,10 @@ pub struct StepInfo {
 pub struct DriverSnapshot {
     pub tick: u64,
     pub player_pos: Option<[f32; 3]>,
+    /// Cumulative deaths so far in this session, when available.
+    pub deaths: u32,
+    /// Cumulative damage taken so far in this session, when available.
+    pub damage_taken: f32,
     /// Position of the `Goal` / `Exit` object, when one exists.
     pub objective_pos: Option<[f32; 3]>,
     pub object_count: usize,
@@ -44,11 +48,7 @@ pub trait PlayDriver {
 
 /// Call one MCP tool on a shared state and return its parsed result
 /// value. Public so `ai-balance`'s MCP applier can reuse it.
-pub fn mcp_call(
-    state: &mcp_server::SharedState,
-    name: &str,
-    args: Value,
-) -> Result<Value, String> {
+pub fn mcp_call(state: &mcp_server::SharedState, name: &str, args: Value) -> Result<Value, String> {
     let req = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -138,31 +138,29 @@ impl McpDriver {
 impl PlayDriver for McpDriver {
     fn snapshot(&self) -> Result<DriverSnapshot, String> {
         let scene = mcp_call(&self.state, "read_scene", json!({}))?;
-        let tick = scene
-            .get("tick")
-            .and_then(|t| t.as_u64())
-            .unwrap_or(0);
+        let tick = scene.get("tick").and_then(|t| t.as_u64()).unwrap_or(0);
         let objects = scene
             .get("scene")
             .and_then(|s| s.get("objects"))
             .and_then(|o| o.as_array())
             .ok_or_else(|| "read_scene returned no scene.objects".to_string())?;
         let mut player_pos = None;
+        let mut saw_player = false;
         let mut objective_pos = None;
         for obj in objects {
             let name = obj.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let pos = obj
-                .get("position")
-                .and_then(|p| p.as_object())
-                .map(|p| {
-                    [
-                        p.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                        p.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                        p.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                    ]
-                });
+            let pos = obj.get("position").and_then(|p| p.as_object()).map(|p| {
+                [
+                    p.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    p.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    p.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                ]
+            });
             if name.eq_ignore_ascii_case("player") {
-                player_pos = pos;
+                if !saw_player {
+                    player_pos = Some(pos.unwrap_or([0.0, 0.0, 0.0]));
+                    saw_player = true;
+                }
             } else if name.eq_ignore_ascii_case("goal") || name.eq_ignore_ascii_case("exit") {
                 objective_pos = pos;
             }
@@ -170,6 +168,8 @@ impl PlayDriver for McpDriver {
         Ok(DriverSnapshot {
             tick,
             player_pos,
+            deaths: 0,
+            damage_taken: 0.0,
             objective_pos,
             object_count: objects.len(),
             live_physics: false, // read_scene says nothing; step() reports it.
@@ -200,7 +200,10 @@ impl PlayDriver for McpDriver {
     }
 
     fn player_id(&self) -> Option<String> {
-        self.find_named(&["Player"]).ok().flatten().map(|(id, _)| id)
+        self.find_named(&["Player"])
+            .ok()
+            .flatten()
+            .map(|(id, _)| id)
     }
 
     fn errors(&self) -> Result<Vec<String>, String> {
@@ -262,6 +265,30 @@ mod tests {
         driver.move_player([3.0, 4.0, 0.0]).unwrap();
         let snap = driver.snapshot().unwrap();
         assert_eq!(snap.player_pos, Some([3.0, 4.0, 0.0]));
+    }
+
+    #[test]
+    fn duplicate_player_names_use_the_same_first_object_for_snapshot_and_movement() {
+        let state = mcp_server::EngineState::new_shared();
+        mcp_call(
+            &state,
+            "create_object",
+            json!({"id": "obj-player-first", "name": "Player", "kind": "sprite_2d", "position": [1, 0, 0]}),
+        )
+        .unwrap();
+        mcp_call(
+            &state,
+            "create_object",
+            json!({"id": "obj-player-second", "name": "Player", "kind": "sprite_2d", "position": [10, 0, 0]}),
+        )
+        .unwrap();
+        let driver = McpDriver::new(state);
+
+        assert_eq!(driver.player_id().as_deref(), Some("obj-player-first"));
+        assert_eq!(driver.snapshot().unwrap().player_pos, Some([1.0, 0.0, 0.0]));
+
+        driver.move_player([3.0, 0.0, 0.0]).unwrap();
+        assert_eq!(driver.snapshot().unwrap().player_pos, Some([3.0, 0.0, 0.0]));
     }
 
     #[test]

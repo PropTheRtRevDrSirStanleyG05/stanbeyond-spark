@@ -11,6 +11,7 @@ Unreal, Unity, Godot and GDevelop. Licence target: MIT.
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"   # cargo/rustc live here, not default PATH
 CARGO_BUILD_JOBS=2 cargo test          # 7.7 GB RAM in this VM — keep jobs low
+bash scripts/native-first-smoke.sh    # bounded native-first checks; no release packaging
 ```
 
 ## Layout
@@ -88,7 +89,7 @@ Manifest format:
 ```
 
 Rules: `engine_version` major.minor must match the engine
-(`0.1.x` is fine for engine `0.1.0`); incompatible mods fail cleanly
+(`0.1.x` is fine for engine `0.1.1`); incompatible mods fail cleanly
 with a readable error and are never loaded.
 
 ### DLL mods (native plugins — trusted code)
@@ -121,12 +122,17 @@ Windows/Linux/HTML — no trust warning like DLLs, no per-platform
 rebuild. Manifest declares `"source": "wasm"` and the `.wasm`
 filename in `"library"`. Hot-reloadable.
 
-### Lua mods (sandboxed, hot-reloadable)
+### Lua mods (restricted runtime, hot-reloadable)
 
-`.lua` mod scripts in the engine scripting language, sandboxed and
-hot-reloadable: edit the file, the engine reloads it live. Manifest
-declares `"source": "lua"`. STANBEYOND Basic (`.basic`) mods work the
-same way (`"source": "basic"`).
+`.lua` mod scripts run in the restricted Lua runtime and are
+hot-reloadable: edit the file, the engine reloads it live. Each run is
+capped at 5,000,000 VM instructions and each Lua state at 64 MiB;
+script-visible `debug`, `package`/`require`, and `coroutine` libraries
+and the `dofile`/`loadfile` globals are unavailable, and `io`/`os` are
+not loaded. Manifest declares `"source": "lua"`. STANBEYOND
+Basic (`.basic`) mods use the same runtime and limits (`"source":
+"basic"`). The instruction cap is not a wall-clock deadline for an
+individual built-in C call.
 
 ### Mod packs (single-file bundles)
 
@@ -350,13 +356,13 @@ nothing is marked done without a test or a run proving it.
 ## Launch competitiveness round 2 — items 11–18, all adopted (Stanley 2026-11-27)
 Phasing: 13–17 with the main build (after round-1 items), 11–12 with the AI/chat work, 18 last (after item 10).
 11. AI playtester (BYOK plays via MCP, reports stuck / too hard / easy / lost spots) — BUILT — ai-playtest 37/37 (items 11–12: 63/63, 0 failures, coordinator in-tree re-run 2026-11-28); two-gate rule implemented and test-proven (defaults fully off, master-off overrides, both-on means on). run_ai_playtest is host-routed in editor chat (not in the standalone MCP server's tools/list). OPTIONAL, opt-in, OFF by default; never runs on its own, never calls BYOK without the user asking.
-12. AI difficulty balancing (repeated auto-play, tweak suggestions accepted via checkbox) — BUILT — ai-balance 26/26 (part of the 63/63); two-gate rule implemented and test-proven, both gates default OFF. run_ai_balance wired 2026-11-28 (editor chat, same two-gate rule). Caveat: apply_balance_suggestion still unwired — suggestions generate, the checkbox-accept apply path is not connected; only health is MCP-addressable (mass_kg proxy), speed/spawn return NotAddressable. OPTIONAL, opt-in, OFF by default, same gating as 11.
+12. AI difficulty balancing (repeated auto-play, tweak suggestions accepted via checkbox) — BUILT — ai-balance 26/26; two gates default OFF and enforced. run_ai_balance is host-routed in editor chat. The desktop GPUI chat now shows unchecked suggestion checkboxes and an Apply checked tweaks action, dispatches only user-selected suggestions, rechecks both live gates, and prevents the model from accepting/applying suggestions. Health applies through the documented mass_kg durability proxy; speed/spawn are honestly NotAddressable. Android chat review controls remain unwired. OPTIONAL, opt-in, OFF by default, same gating as 11.
 13. Dialogue + quest system, dropdown-style — BUILT (dialogue 7/7; items 13–17 total 31/31, 0 failures, coordinator re-run in-tree).
 14. Invisible versioning (every save a restore point, one-click roll back, git-backed) — BUILT (versioning 6/6).
 15. Built-in save system (slots, autosave, settings as one dropdown) — BUILT (save-system 6/6).
 16. One-click phone test (push the game to the Android phone over local Wi-Fi) — BUILT (code + CLI, phone-test 6/6) but BLOCKED end-to-end: no real phone push has run anywhere (needs Stanley's phone; adb exists at ~/Android/Sdk/platform-tools/adb, packaging/android-apk.sh exists — earlier "not installed / does not exist" notes were wrong).
 17. Localization (one strings table, add a language from a dropdown) — BUILT (localization 6/6).
-18. Live collaboration (two people editing the same project at once) — BUILT — collab 25/25 lib + 4/4 two-instance (real UDP, loopback), editor 132/132, netcode 42/42 lib (coordinator in-tree re-run 2026-11-28, 0 failures); op-based sync (Lamport stamps, per-field last-writer-wins), chunked snapshots, presence, pending join offer (accept replaces local project, decline keeps it). NOT proven: LAN beyond loopback, NAT, internet play, two-machine determinism; no encryption/auth; no ack/retry; first scene only.
+18. Live collaboration (two people editing the same project at once) — BUILT — collab 25/25 lib + 4/4 two-instance (real UDP, loopback), editor 132/132, netcode 60/60 lib (in-tree re-run 2026-11-29, 0 failures); op-based sync (Lamport stamps, per-field last-writer-wins), chunked snapshots, presence, pending join offer (accept replaces local project, decline keeps it). NOT proven: LAN beyond loopback, NAT, internet play, two-machine determinism; no encryption/auth; no ack/retry; first scene only.
 
 ## Launch competitiveness round 3 — items 19–26, all adopted (Stanley 2026-11-27)
 Phasing: with the main build, after round-1/2 items.
@@ -379,14 +385,14 @@ Phasing: 27–35 with the main build, 36 last (biggest lift of this round).
 32. Spine 2D skeletal animation import — BUILT — spine 8/8 (items 32–35: 29/29, 0 failures, coordinator in-tree re-run 2026-11-28).
 33. Rich text + font system — BUILT — rich-text 8/8 (part of the 29/29).
 34. Per-platform build presets (mobile low / desktop ultra / web balanced) — BUILT — build-presets 5/5 (part of the 29/29).
-35. In-game video playback — BUILT — video 8/8 (part of the 29/29); v0.1 = model + decoder trait + mock, no bundled decoder yet — never claim end-to-end playback until a real decoder lands.
-36. VR/XR via OpenXR — BUILT — vr-xr 28/28 (same 28/28 with --no-default-features), editor 139/139, full workspace 1143 passed / 0 failed / 145 suites (coordinator in-tree re-runs 2026-11-28). EMULATOR PROOF REPRODUCED BY COORDINATOR: Monado 21.0.0 headless (Simulated HMD, llvmpipe Vulkan) — probe finds the runtime (128x128 views), vulkan_session -- 5 runs a real session (5 stereo frames, tracking=Valid, per-eye FOV 85.0° x 89.2°, clean end), runtime head pose drives a real scene camera. NOT proven: nothing displayed in a headset (no StereoSubmitter — frames end with no composition layers), no runtime controller input, no real headset/user — Monado Simulated HMD only. Real-hardware run still required before claiming VR/XR works.
+35. In-game video playback — PARTIAL (native): timestamp-synchronized `VideoPlaybackSession`, optional system FFmpeg decoder, fullscreen wgpu frame composition, and a tested editor `VideoPreviewController` for open/play/pause/stop/seek/advance. The desktop GPUI editor preview panel implements transport controls and the current decoded frame, but the feature build remains unverified: dependency linking failed before editor diagnostics under disk pressure. Generated MP4 → session → GPU pixels is tested. FFmpeg is not bundled; decoding is synchronous; timeline-row integration, audio, and Android/Web decoder integration remain open. Do not claim end-to-end engine playback.
+36. VR/XR via OpenXR — BUILT — vr-xr 28/28 (same 28/28 with --no-default-features), editor 139/139, full workspace 1143 passed / 0 failed / 145 suites (coordinator in-tree re-runs 2026-11-28). EMULATOR PROOF REPRODUCED BY COORDINATOR: Monado 21.0.0 headless (Simulated HMD, llvmpipe Vulkan) — probe finds the runtime (128x128 views), vulkan_session -- 5 runs a real session (5 stereo frames, tracking=Valid, per-eye FOV 85.0° x 89.2°, clean end), runtime head pose updates a real scene Camera object's transform. Standard scene rendering honors an explicit active scene camera, but OpenXR per-eye views are not connected to scene rendering. NOT proven: nothing is displayed in a headset (no StereoSubmitter — frames end with no composition layers), no runtime controller input, no real headset/user — Monado Simulated HMD only. Real-hardware run still required before claiming VR/XR works.
 
 ## Launch competitiveness round 5 — items 37–45, all adopted (Stanley 2026-11-27)
 37. Animation state machine as dropdown rows — BUILT — anim-state 10/10 (items 37–41: 35/35, 0 failures, coordinator in-tree re-run 2026-11-28).
 38. Baked lightmaps for static scenes — BUILT — lightmap 6/6 (part of the 35/35).
 39. Destructible props — BUILT — destructible 6/6 (part of the 35/35).
-40. Cloth, rope and soft-body physics (Rapier does not do this natively; real work) — BUILT — softbody 7/7 (part of the 35/35).
+40. Cloth, rope and soft-body physics — PARTIAL — custom tetrahedral Neo-Hookean FEM is renderer-connected and PhysicsWorld-owned; Rapier contact is coupled through a zero-elasticity proxy. Exact centroid-fan tetrahedralization handles closed convex surfaces; validated fans preserve closed genus-zero star-shaped surfaces with an explicit kernel point (including the concave roof-dent case); and `from_convex_cells` exactly fills a tested non-star-shaped C-prism from a conforming convex-cell decomposition. Verlet particles retain one-way projection and a mass-aware two-way Rapier contact path with linear and angular impulses. The legacy `SoftBlob` remains explicitly approximate. General automatic PLC tetrahedralization remains open, so this item is not marked complete.
 41. Adaptive music — BUILT — adaptive-music 6/6 (part of the 35/35).
 42. Auto touch controls for mobile exports — BUILT — touch-controls 11/11 (items 42–45: 41/41, 0 failures, coordinator in-tree re-run 2026-11-28).
 43. Live asset reimport — BUILT — live-reimport 10/10 (part of the 41/41).
@@ -408,7 +414,7 @@ Design principle: LARGE OPEN-WORLD GAMES, WITH AS LITTLE LOADING AS POSSIBLE —
 53. Persistent world state — BUILT — world-state 8/8 (part of the 34/34).
 54. Seamless interiors via portals — BUILT — portals 8/8 (part of the 34/34).
 55. Texture/mesh streaming + async shader compilation — BUILT — asset-streaming 10/10 (part of the 31/31).
-56. Multiplayer interest management — BUILT — netcode lib 42/42, interest_live 4/4, interest_rollback 2/2, two_instance 3/3 (coordinator in-tree re-run 2026-11-28, 0 failures). Per-player InterestSet (radius presets 25/50/100/200 m + custom), entry → full snapshot, exit → one despawn, far entity = zero bytes; rollback convergence proven with filtering ON (far NPC suppressed 120/120 ticks). Live wiring: protocol v2 + SPK1 Entity message, RemoteEntityView, per-player filter in NetSession::tick. Same loopback-only limits as item 10.
+56. Multiplayer interest management — BUILT — netcode lib 60/60, interest_live 4/4, interest_rollback 2/2, two_instance 3/3 (in-tree re-run 2026-11-29, 0 failures). Per-player InterestSet (radius presets 25/50/100/200 m + custom), entry → full snapshot, exit → one despawn, far entity = zero bytes; rollback convergence proven with filtering ON (far NPC suppressed 120/120 ticks). Live wiring: protocol v3 + SPK1 sequenced Entity messages, SnapshotAck retries, 60-tick keyframes, RemoteEntityView, and per-player filtering in NetSession::tick. Same loopback-only limits as item 10.
 57. Vehicles, mounts and flying traversal — BUILT — traversal 8/8 (part of the 34/34).
 
 ## Built-in docs to teach devs (Stanley 2026-11-27, binding)

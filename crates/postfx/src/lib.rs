@@ -77,6 +77,14 @@ pub enum Effect {
     ColorGrade { preset: ColorGradePreset },
 }
 
+fn finite_clamp(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
 impl Effect {
     /// Stable kind name, used for merging and for the editor dropdown.
     pub fn kind_name(&self) -> &'static str {
@@ -91,14 +99,23 @@ impl Effect {
 
     /// Dropdown labels for the effect picker.
     pub fn dropdown_options() -> &'static [&'static str] {
-        &["Bloom", "Depth of Field", "Motion Blur", "Vignette", "Color Grade"]
+        &[
+            "Bloom",
+            "Depth of Field",
+            "Motion Blur",
+            "Vignette",
+            "Color Grade",
+        ]
     }
 
     /// Validate parameter ranges. Evaluation clamps instead of
     /// erroring, but project files should be validated on load.
     pub fn validate(&self) -> Result<(), PostfxError> {
         match self {
-            Effect::Bloom { threshold, strength } => {
+            Effect::Bloom {
+                threshold,
+                strength,
+            } => {
                 if !(0.0..=1.0).contains(threshold) {
                     return Err(PostfxError::OutOfRange("bloom threshold", *threshold));
                 }
@@ -106,8 +123,11 @@ impl Effect {
                     return Err(PostfxError::OutOfRange("bloom strength", *strength));
                 }
             }
-            Effect::DepthOfField { focus_distance, aperture } => {
-                if *focus_distance <= 0.0 {
+            Effect::DepthOfField {
+                focus_distance,
+                aperture,
+            } => {
+                if !focus_distance.is_finite() || *focus_distance <= 0.0 {
                     return Err(PostfxError::OutOfRange(
                         "dof focus_distance",
                         *focus_distance,
@@ -117,7 +137,10 @@ impl Effect {
                     return Err(PostfxError::OutOfRange("dof aperture", *aperture));
                 }
             }
-            Effect::MotionBlur { strength } | Effect::Vignette { intensity: strength } => {
+            Effect::MotionBlur { strength }
+            | Effect::Vignette {
+                intensity: strength,
+            } => {
                 if !(0.0..=1.0).contains(strength) {
                     return Err(PostfxError::OutOfRange("strength/intensity", *strength));
                 }
@@ -131,19 +154,25 @@ impl Effect {
     /// project file can never produce a NaN strength).
     pub fn clamped(&self) -> Effect {
         match *self {
-            Effect::Bloom { threshold, strength } => Effect::Bloom {
-                threshold: threshold.clamp(0.0, 1.0),
-                strength: strength.clamp(0.0, 2.0),
+            Effect::Bloom {
+                threshold,
+                strength,
+            } => Effect::Bloom {
+                threshold: finite_clamp(threshold, 0.0, 1.0, 0.0),
+                strength: finite_clamp(strength, 0.0, 2.0, 0.0),
             },
-            Effect::DepthOfField { focus_distance, aperture } => Effect::DepthOfField {
-                focus_distance: focus_distance.max(0.1),
-                aperture: aperture.clamp(0.0, 1.0),
+            Effect::DepthOfField {
+                focus_distance,
+                aperture,
+            } => Effect::DepthOfField {
+                focus_distance: finite_clamp(focus_distance, 0.1, f32::MAX, 0.1),
+                aperture: finite_clamp(aperture, 0.0, 1.0, 0.0),
             },
             Effect::MotionBlur { strength } => Effect::MotionBlur {
-                strength: strength.clamp(0.0, 1.0),
+                strength: finite_clamp(strength, 0.0, 1.0, 0.0),
             },
             Effect::Vignette { intensity } => Effect::Vignette {
-                intensity: intensity.clamp(0.0, 1.0),
+                intensity: finite_clamp(intensity, 0.0, 1.0, 0.0),
             },
             Effect::ColorGrade { preset } => Effect::ColorGrade { preset },
         }
@@ -197,23 +226,38 @@ impl EffectChain {
         let chain = match name {
             "cinematic" => EffectChain {
                 effects: vec![
-                    Effect::Bloom { threshold: 0.8, strength: 0.6 },
+                    Effect::Bloom {
+                        threshold: 0.8,
+                        strength: 0.6,
+                    },
                     Effect::Vignette { intensity: 0.35 },
-                    Effect::ColorGrade { preset: ColorGradePreset::Warm },
+                    Effect::ColorGrade {
+                        preset: ColorGradePreset::Warm,
+                    },
                 ],
             },
             "dreamy" => EffectChain {
                 effects: vec![
-                    Effect::Bloom { threshold: 0.5, strength: 1.2 },
-                    Effect::DepthOfField { focus_distance: 5.0, aperture: 0.5 },
-                    Effect::ColorGrade { preset: ColorGradePreset::Cool },
+                    Effect::Bloom {
+                        threshold: 0.5,
+                        strength: 1.2,
+                    },
+                    Effect::DepthOfField {
+                        focus_distance: 5.0,
+                        aperture: 0.5,
+                    },
+                    Effect::ColorGrade {
+                        preset: ColorGradePreset::Cool,
+                    },
                 ],
             },
             "action" => EffectChain {
                 effects: vec![
                     Effect::MotionBlur { strength: 0.5 },
                     Effect::Vignette { intensity: 0.2 },
-                    Effect::ColorGrade { preset: ColorGradePreset::Vivid },
+                    Effect::ColorGrade {
+                        preset: ColorGradePreset::Vivid,
+                    },
                 ],
             },
             "none" => EffectChain::new(),
@@ -254,7 +298,7 @@ pub struct PostVolume {
 
 impl PostVolume {
     pub fn blend_weight(&self) -> f32 {
-        self.weight.clamp(0.0, 1.0)
+        finite_clamp(self.weight, 0.0, 1.0, 0.0)
     }
 }
 
@@ -271,7 +315,11 @@ pub struct FrameStats {
 
 impl Default for FrameStats {
     fn default() -> Self {
-        Self { avg_luminance: 0.5, camera_speed: 0.0, focus_distance: 5.0 }
+        Self {
+            avg_luminance: 0.5,
+            camera_speed: 0.0,
+            focus_distance: 5.0,
+        }
     }
 }
 
@@ -320,6 +368,7 @@ pub fn evaluate_frame(
     stats: FrameStats,
 ) -> FrameEffectReport {
     let mut applied: Vec<AppliedEffect> = Vec::new();
+    let focus_distance = finite_clamp(stats.focus_distance, 0.1, f32::MAX, 0.1);
     let merge = |applied: &mut Vec<AppliedEffect>, effect: Effect, weight: f32| {
         let kind = effect.kind_name();
         if let Some(existing) = applied.iter_mut().find(|a| a.effect.kind_name() == kind) {
@@ -333,13 +382,21 @@ pub fn evaluate_frame(
     for effect in &chain.effects {
         let effect = effect.clamped();
         match &effect {
-            Effect::MotionBlur { .. } if stats.camera_speed < 0.5 => continue,
-            Effect::Bloom { threshold, .. } if stats.avg_luminance < *threshold => continue,
+            Effect::MotionBlur { .. }
+                if !stats.camera_speed.is_finite() || stats.camera_speed < 0.5 =>
+            {
+                continue
+            }
+            Effect::Bloom { threshold, .. }
+                if !stats.avg_luminance.is_finite() || stats.avg_luminance < *threshold =>
+            {
+                continue
+            }
             Effect::DepthOfField { aperture, .. } => {
                 merge(
                     &mut applied,
                     Effect::DepthOfField {
-                        focus_distance: stats.focus_distance,
+                        focus_distance,
                         aperture: *aperture,
                     },
                     1.0,
@@ -362,13 +419,21 @@ pub fn evaluate_frame(
         for effect in &volume.chain.effects {
             let effect = effect.clamped();
             match &effect {
-                Effect::MotionBlur { .. } if stats.camera_speed < 0.5 => continue,
-                Effect::Bloom { threshold, .. } if stats.avg_luminance < *threshold => continue,
+                Effect::MotionBlur { .. }
+                    if !stats.camera_speed.is_finite() || stats.camera_speed < 0.5 =>
+                {
+                    continue
+                }
+                Effect::Bloom { threshold, .. }
+                    if !stats.avg_luminance.is_finite() || stats.avg_luminance < *threshold =>
+                {
+                    continue
+                }
                 Effect::DepthOfField { aperture, .. } => {
                     merge(
                         &mut applied,
                         Effect::DepthOfField {
-                            focus_distance: stats.focus_distance,
+                            focus_distance,
                             aperture: *aperture,
                         },
                         w,
@@ -387,17 +452,19 @@ pub fn evaluate_frame(
     let mut brightness = 1.0f32;
     for a in &applied {
         match &a.effect {
-            Effect::ColorGrade { preset } => brightness *= preset.factors().0,
-            Effect::Vignette { intensity } => {
-                brightness *= 1.0 - 0.25 * intensity * a.weight
+            Effect::ColorGrade { preset } => {
+                let factor = preset.factors().0;
+                brightness *= 1.0 + (factor - 1.0) * a.weight;
             }
-            Effect::Bloom { strength, .. } => {
-                brightness *= 1.0 + 0.1 * strength * a.weight
-            }
+            Effect::Vignette { intensity } => brightness *= 1.0 - 0.25 * intensity * a.weight,
+            Effect::Bloom { strength, .. } => brightness *= 1.0 + 0.1 * strength * a.weight,
             _ => {}
         }
     }
-    FrameEffectReport { applied, estimated_brightness: brightness }
+    FrameEffectReport {
+        applied,
+        estimated_brightness: brightness,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -421,10 +488,63 @@ mod tests {
             &chain,
             &[],
             [0.0, 0.0, 0.0],
-            FrameStats { avg_luminance: 0.9, ..Default::default() },
+            FrameStats {
+                avg_luminance: 0.9,
+                ..Default::default()
+            },
         );
-        let kinds: Vec<&str> = report.applied.iter().map(|a| a.effect.kind_name()).collect();
+        let kinds: Vec<&str> = report
+            .applied
+            .iter()
+            .map(|a| a.effect.kind_name())
+            .collect();
         assert_eq!(kinds, vec!["bloom", "vignette", "color_grade"]);
+    }
+
+    #[test]
+    fn non_finite_effect_parameters_cannot_poison_frame_evaluation() {
+        let chain = EffectChain {
+            effects: vec![
+                Effect::Bloom {
+                    threshold: f32::NAN,
+                    strength: f32::NAN,
+                },
+                Effect::DepthOfField {
+                    focus_distance: f32::NAN,
+                    aperture: f32::NAN,
+                },
+                Effect::MotionBlur { strength: f32::NAN },
+                Effect::Vignette {
+                    intensity: f32::NAN,
+                },
+            ],
+        };
+        let report = evaluate_frame(
+            &chain,
+            &[],
+            [0.0; 3],
+            FrameStats {
+                avg_luminance: 1.0,
+                camera_speed: 1.0,
+                focus_distance: f32::NAN,
+            },
+        );
+        assert!(report.estimated_brightness.is_finite());
+        assert!(report.applied.iter().all(|applied| match &applied.effect {
+            Effect::Bloom {
+                threshold,
+                strength,
+            } => {
+                threshold.is_finite() && strength.is_finite()
+            }
+            Effect::DepthOfField {
+                focus_distance,
+                aperture,
+            } => focus_distance.is_finite() && aperture.is_finite(),
+            Effect::MotionBlur { strength } => strength.is_finite(),
+            Effect::Vignette { intensity } => intensity.is_finite(),
+            Effect::ColorGrade { .. } => true,
+        }));
     }
 
     #[test]
@@ -441,11 +561,17 @@ mod tests {
         // Global bloom at strength 1.0; a volume adds a vignette at
         // weight 0.5 -> the vignette applies at 0.5, bloom stays 1.0.
         let chain = EffectChain {
-            effects: vec![Effect::Bloom { threshold: 0.5, strength: 1.0 }],
+            effects: vec![Effect::Bloom {
+                threshold: 0.5,
+                strength: 1.0,
+            }],
         };
         let volume = PostVolume {
             name: "cave".into(),
-            region: Region { center: [0.0, 0.0, 0.0], half_extents: [5.0, 5.0, 5.0] },
+            region: Region {
+                center: [0.0, 0.0, 0.0],
+                half_extents: [5.0, 5.0, 5.0],
+            },
             chain: EffectChain {
                 effects: vec![Effect::Vignette { intensity: 0.8 }],
             },
@@ -455,11 +581,22 @@ mod tests {
             &chain,
             &[volume.clone()],
             [0.0, 0.0, 0.0],
-            FrameStats { avg_luminance: 0.9, ..Default::default() },
+            FrameStats {
+                avg_luminance: 0.9,
+                ..Default::default()
+            },
         );
-        let vig = inside.applied.iter().find(|a| a.effect.kind_name() == "vignette").unwrap();
+        let vig = inside
+            .applied
+            .iter()
+            .find(|a| a.effect.kind_name() == "vignette")
+            .unwrap();
         assert!((vig.weight - 0.5).abs() < 1e-6, "weight {:?}", vig.weight);
-        let bloom = inside.applied.iter().find(|a| a.effect.kind_name() == "bloom").unwrap();
+        let bloom = inside
+            .applied
+            .iter()
+            .find(|a| a.effect.kind_name() == "bloom")
+            .unwrap();
         assert!((bloom.weight - 1.0).abs() < 1e-6);
 
         // Camera outside the volume: vignette absent entirely.
@@ -467,15 +604,24 @@ mod tests {
             &chain,
             &[volume],
             [100.0, 0.0, 0.0],
-            FrameStats { avg_luminance: 0.9, ..Default::default() },
+            FrameStats {
+                avg_luminance: 0.9,
+                ..Default::default()
+            },
         );
-        assert!(outside.applied.iter().all(|a| a.effect.kind_name() != "vignette"));
+        assert!(outside
+            .applied
+            .iter()
+            .all(|a| a.effect.kind_name() != "vignette"));
 
         // Two overlapping volumes with the same effect merge weights:
         // 1 - (1-0.5)(1-0.5) = 0.75.
         let v2 = PostVolume {
             name: "tunnel".into(),
-            region: Region { center: [0.0, 0.0, 0.0], half_extents: [5.0, 5.0, 5.0] },
+            region: Region {
+                center: [0.0, 0.0, 0.0],
+                half_extents: [5.0, 5.0, 5.0],
+            },
             chain: EffectChain {
                 effects: vec![Effect::Vignette { intensity: 0.8 }],
             },
@@ -483,7 +629,10 @@ mod tests {
         };
         let v1 = PostVolume {
             name: "cave".into(),
-            region: Region { center: [0.0, 0.0, 0.0], half_extents: [5.0, 5.0, 5.0] },
+            region: Region {
+                center: [0.0, 0.0, 0.0],
+                half_extents: [5.0, 5.0, 5.0],
+            },
             chain: EffectChain {
                 effects: vec![Effect::Vignette { intensity: 0.8 }],
             },
@@ -495,8 +644,42 @@ mod tests {
             [0.0, 0.0, 0.0],
             FrameStats::default(),
         );
-        let vig = both.applied.iter().find(|a| a.effect.kind_name() == "vignette").unwrap();
-        assert!((vig.weight - 0.75).abs() < 1e-6, "merged weight {:?}", vig.weight);
+        let vig = both
+            .applied
+            .iter()
+            .find(|a| a.effect.kind_name() == "vignette")
+            .unwrap();
+        assert!(
+            (vig.weight - 0.75).abs() < 1e-6,
+            "merged weight {:?}",
+            vig.weight
+        );
+    }
+
+    #[test]
+    fn nan_volume_weight_cannot_produce_non_finite_applied_weights() {
+        let volume = PostVolume {
+            name: "nan-weight".into(),
+            region: Region {
+                center: [0.0, 0.0, 0.0],
+                half_extents: [1.0, 1.0, 1.0],
+            },
+            chain: EffectChain {
+                effects: vec![Effect::Vignette { intensity: 0.5 }],
+            },
+            weight: f32::NAN,
+        };
+        let report = evaluate_frame(
+            &EffectChain::new(),
+            &[volume],
+            [0.0, 0.0, 0.0],
+            FrameStats::default(),
+        );
+
+        assert!(report
+            .applied
+            .iter()
+            .all(|applied| applied.weight.is_finite() && (0.0..=1.0).contains(&applied.weight)));
     }
 
     #[test]
@@ -504,7 +687,10 @@ mod tests {
         let chain = EffectChain {
             effects: vec![
                 Effect::MotionBlur { strength: 0.7 },
-                Effect::Bloom { threshold: 0.8, strength: 1.0 },
+                Effect::Bloom {
+                    threshold: 0.8,
+                    strength: 1.0,
+                },
             ],
         };
         // Still camera, dim frame: both dropped.
@@ -515,26 +701,64 @@ mod tests {
             &chain,
             &[],
             [0.0, 0.0, 0.0],
-            FrameStats { avg_luminance: 0.9, camera_speed: 3.0, ..Default::default() },
+            FrameStats {
+                avg_luminance: 0.9,
+                camera_speed: 3.0,
+                ..Default::default()
+            },
         );
         assert_eq!(moving.applied.len(), 2);
     }
 
     #[test]
+    fn nan_frame_stats_do_not_bypass_motion_blur_or_bloom_gates() {
+        let chain = EffectChain {
+            effects: vec![
+                Effect::MotionBlur { strength: 0.7 },
+                Effect::Bloom {
+                    threshold: 0.8,
+                    strength: 1.0,
+                },
+            ],
+        };
+        let report = evaluate_frame(
+            &chain,
+            &[],
+            [0.0; 3],
+            FrameStats {
+                avg_luminance: f32::NAN,
+                camera_speed: f32::NAN,
+                ..Default::default()
+            },
+        );
+
+        assert!(report.applied.is_empty());
+    }
+
+    #[test]
     fn dof_focus_follows_frame_stats() {
         let chain = EffectChain {
-            effects: vec![Effect::DepthOfField { focus_distance: 99.0, aperture: 0.4 }],
+            effects: vec![Effect::DepthOfField {
+                focus_distance: 99.0,
+                aperture: 0.4,
+            }],
         };
         let report = evaluate_frame(
             &chain,
             &[],
             [0.0, 0.0, 0.0],
-            FrameStats { focus_distance: 2.5, ..Default::default() },
+            FrameStats {
+                focus_distance: 2.5,
+                ..Default::default()
+            },
         );
         assert_eq!(report.applied.len(), 1);
         assert_eq!(
             report.applied[0].effect,
-            Effect::DepthOfField { focus_distance: 2.5, aperture: 0.4 }
+            Effect::DepthOfField {
+                focus_distance: 2.5,
+                aperture: 0.4
+            }
         );
     }
 
@@ -548,7 +772,9 @@ mod tests {
             assert_eq!(back, chain, "preset {name} did not round-trip");
         }
         // Individual effect + preset enum round-trips.
-        let e = Effect::ColorGrade { preset: ColorGradePreset::Noir };
+        let e = Effect::ColorGrade {
+            preset: ColorGradePreset::Noir,
+        };
         let json = serde_json::to_string(&e).unwrap();
         assert_eq!(serde_json::from_str::<Effect>(&json).unwrap(), e);
         assert!(EffectChain::preset("not-a-preset").is_none());
@@ -556,26 +782,57 @@ mod tests {
 
     #[test]
     fn validation_rejects_out_of_range_params() {
-        assert!(Effect::Bloom { threshold: 1.5, strength: 1.0 }.validate().is_err());
+        assert!(Effect::Bloom {
+            threshold: 1.5,
+            strength: 1.0
+        }
+        .validate()
+        .is_err());
         assert!(Effect::Vignette { intensity: -0.1 }.validate().is_err());
-        assert!(Effect::DepthOfField { focus_distance: 0.0, aperture: 0.5 }.validate().is_err());
-        assert!(Effect::Bloom { threshold: 0.5, strength: 1.0 }.validate().is_ok());
+        assert!(Effect::DepthOfField {
+            focus_distance: 0.0,
+            aperture: 0.5
+        }
+        .validate()
+        .is_err());
+        assert!(Effect::DepthOfField {
+            focus_distance: f32::INFINITY,
+            aperture: 0.5
+        }
+        .validate()
+        .is_err());
+        assert!(Effect::Bloom {
+            threshold: 0.5,
+            strength: 1.0
+        }
+        .validate()
+        .is_ok());
         // Evaluation clamps instead of erroring (hand-edited files).
         let chain = EffectChain {
             effects: vec![Effect::Vignette { intensity: 5.0 }],
         };
         let report = evaluate_frame(&chain, &[], [0.0, 0.0, 0.0], FrameStats::default());
-        assert_eq!(report.applied[0].effect, Effect::Vignette { intensity: 1.0 });
+        assert_eq!(
+            report.applied[0].effect,
+            Effect::Vignette { intensity: 1.0 }
+        );
     }
 
     #[test]
     fn brightness_estimate_moves_with_grade_and_vignette() {
-        let plain = evaluate_frame(&EffectChain::new(), &[], [0.0, 0.0, 0.0], FrameStats::default());
+        let plain = evaluate_frame(
+            &EffectChain::new(),
+            &[],
+            [0.0, 0.0, 0.0],
+            FrameStats::default(),
+        );
         assert!((plain.estimated_brightness - 1.0).abs() < 1e-6);
         let graded = evaluate_frame(
             &EffectChain {
                 effects: vec![
-                    Effect::ColorGrade { preset: ColorGradePreset::Noir },
+                    Effect::ColorGrade {
+                        preset: ColorGradePreset::Noir,
+                    },
                     Effect::Vignette { intensity: 1.0 },
                 ],
             },
@@ -584,6 +841,37 @@ mod tests {
             FrameStats::default(),
         );
         // Noir 0.85 * vignette (1 - 0.25) = 0.6375.
-        assert!((graded.estimated_brightness - 0.6375).abs() < 1e-5, "got {}", graded.estimated_brightness);
+        assert!(
+            (graded.estimated_brightness - 0.6375).abs() < 1e-5,
+            "got {}",
+            graded.estimated_brightness
+        );
+    }
+
+    #[test]
+    fn volume_color_grade_blend_weight_scales_brightness_estimate() {
+        let volume = PostVolume {
+            name: "warm-zone".into(),
+            region: Region {
+                center: [0.0, 0.0, 0.0],
+                half_extents: [1.0, 1.0, 1.0],
+            },
+            chain: EffectChain {
+                effects: vec![Effect::ColorGrade {
+                    preset: ColorGradePreset::Warm,
+                }],
+            },
+            weight: 0.5,
+        };
+        let report = evaluate_frame(
+            &EffectChain::new(),
+            &[volume],
+            [0.0, 0.0, 0.0],
+            FrameStats::default(),
+        );
+
+        assert!((report.applied[0].weight - 0.5).abs() < 1e-6);
+        // Warm is 1.05 at full weight; half weight interpolates from neutral 1.0.
+        assert!((report.estimated_brightness - 1.025).abs() < 1e-6);
     }
 }

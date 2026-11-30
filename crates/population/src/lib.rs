@@ -23,10 +23,12 @@ pub enum PopulationError {
     BadStartMinutes(u16),
     #[error("duplicate schedule row at {0} minutes")]
     DuplicateRow(u16),
-    #[error("density per_100_sqm must be >= 0, got {0}")]
+    #[error("density per_100_sqm must be finite and >= 0, got {0}")]
     BadDensity(f32),
     #[error("region '{0}' has inverted bounds")]
     InvertedRegion(String),
+    #[error("region '{0}' has non-finite bounds or ground area")]
+    NonFiniteRegion(String),
 }
 
 /// A 3D position. Kept local (not engine-core's Vec3) so this crate has
@@ -43,7 +45,8 @@ impl Vec3 {
         Self { x, y, z }
     }
     pub fn distance(&self, other: &Vec3) -> f32 {
-        ((self.x - other.x).powi(2) + (self.y - other.y).powi(2) + (self.z - other.z).powi(2)).sqrt()
+        ((self.x - other.x).powi(2) + (self.y - other.y).powi(2) + (self.z - other.z).powi(2))
+            .sqrt()
     }
 }
 
@@ -119,7 +122,11 @@ pub struct ScheduleRow {
 
 impl ScheduleRow {
     pub fn new(start_minutes: u16, activity: Activity, location: impl Into<String>) -> Self {
-        Self { start_minutes, activity, location: location.into() }
+        Self {
+            start_minutes,
+            activity,
+            location: location.into(),
+        }
     }
 }
 
@@ -128,6 +135,8 @@ impl ScheduleRow {
 pub struct Schedule {
     pub rows: Vec<ScheduleRow>,
 }
+
+static IDLE_ACTIVITY: Activity = Activity::Idle;
 
 impl Schedule {
     /// Validate (non-empty, starts in range, no duplicate starts) and
@@ -156,14 +165,15 @@ impl Schedule {
     /// yesterday evening).
     pub fn activity_at(&self, minutes: u16) -> (&Activity, &str) {
         let minutes = minutes % 1440;
-        let mut current = self.rows.last().unwrap();
-        for row in &self.rows {
-            if row.start_minutes <= minutes {
-                current = row;
-            } else {
-                break;
-            }
-        }
+        let Some(current) = self.rows.iter().max_by_key(|row| row.start_minutes) else {
+            return (&IDLE_ACTIVITY, "");
+        };
+        let current = self
+            .rows
+            .iter()
+            .filter(|row| row.start_minutes <= minutes)
+            .max_by_key(|row| row.start_minutes)
+            .unwrap_or(current);
         (&current.activity, &current.location)
     }
 }
@@ -179,16 +189,40 @@ pub struct Region {
 
 impl Region {
     pub fn new(id: impl Into<String>, min: Vec3, max: Vec3) -> Result<Self, PopulationError> {
-        if min.x > max.x || min.y > max.y || min.z > max.z {
-            return Err(PopulationError::InvertedRegion(id.into()));
+        let id = id.into();
+        Self::validate_bounds(&id, min, max)?;
+        Ok(Self { id, min, max })
+    }
+
+    fn validate_bounds(id: &str, min: Vec3, max: Vec3) -> Result<(), PopulationError> {
+        if ![min.x, min.y, min.z, max.x, max.y, max.z]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return Err(PopulationError::NonFiniteRegion(id.to_string()));
         }
-        Ok(Self { id: id.into(), min, max })
+        if min.x > max.x || min.y > max.y || min.z > max.z {
+            return Err(PopulationError::InvertedRegion(id.to_string()));
+        }
+        let width = max.x - min.x;
+        let depth = max.z - min.z;
+        if !width.is_finite() || !depth.is_finite() || !(width * depth).is_finite() {
+            return Err(PopulationError::NonFiniteRegion(id.to_string()));
+        }
+        Ok(())
+    }
+
+    fn has_valid_bounds(&self) -> bool {
+        Self::validate_bounds(&self.id, self.min, self.max).is_ok()
     }
 
     pub fn contains(&self, p: &Vec3) -> bool {
-        p.x >= self.min.x && p.x <= self.max.x
-            && p.y >= self.min.y && p.y <= self.max.y
-            && p.z >= self.min.z && p.z <= self.max.z
+        p.x >= self.min.x
+            && p.x <= self.max.x
+            && p.y >= self.min.y
+            && p.y <= self.max.y
+            && p.z >= self.min.z
+            && p.z <= self.max.z
     }
 
     /// Ground-plane area in square metres (x * z).
@@ -208,15 +242,25 @@ pub struct Density {
 
 impl Density {
     pub fn new(per_100_sqm: f32, max_npcs: u32) -> Result<Self, PopulationError> {
-        if !(per_100_sqm >= 0.0) {
+        if !per_100_sqm.is_finite() || per_100_sqm < 0.0 {
             return Err(PopulationError::BadDensity(per_100_sqm));
         }
-        Ok(Self { per_100_sqm, max_npcs })
+        Ok(Self {
+            per_100_sqm,
+            max_npcs,
+        })
     }
 
     /// How many NPCs this density asks for in `region` (before the cap).
     pub fn count_for(&self, region: &Region) -> u32 {
-        let wanted = (region.area_sq_m() / 100.0 * self.per_100_sqm).floor() as u32;
+        if !self.per_100_sqm.is_finite() || self.per_100_sqm < 0.0 || !region.has_valid_bounds() {
+            return 0;
+        }
+        let area = region.area_sq_m();
+        if !area.is_finite() || area < 0.0 {
+            return 0;
+        }
+        let wanted = (area / 100.0 * self.per_100_sqm).floor() as u32;
         wanted.min(self.max_npcs)
     }
 }
@@ -300,7 +344,12 @@ pub struct TickScaler {
 
 impl Default for TickScaler {
     fn default() -> Self {
-        Self { near_dist_m: 25.0, mid_dist_m: 75.0, hysteresis_m: 5.0, mid_interval: 4 }
+        Self {
+            near_dist_m: 25.0,
+            mid_dist_m: 75.0,
+            hysteresis_m: 5.0,
+            mid_interval: 4,
+        }
     }
 }
 
@@ -310,6 +359,9 @@ impl TickScaler {
     /// Far (asleep), never via a one-tick Mid stop that would let it
     /// run a tick it should never have run.
     pub fn band_for(&self, distance: f32, current: TickBand) -> TickBand {
+        if !distance.is_finite() {
+            return TickBand::Far;
+        }
         match current {
             TickBand::Near => {
                 if distance > self.mid_dist_m + self.hysteresis_m {
@@ -354,7 +406,7 @@ impl TickScaler {
     /// Should an NPC in `band` run on global tick `tick`?
     pub fn should_tick(&self, band: TickBand, tick: u64) -> bool {
         match self.interval(band) {
-            Some(n) => tick % u64::from(n) == 0,
+            Some(n) => n > 0 && tick % u64::from(n) == 0,
             None => false,
         }
     }
@@ -394,7 +446,11 @@ impl CrowdSpawner {
     /// the caller replaces it.
     pub fn spawn(&self, region: &Region, seed: u64, name_prefix: &str) -> Vec<Npc> {
         let count = self.density.count_for(region);
-        let mut state = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
+        let mut state = if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        };
         let mut npcs = Vec::with_capacity(count as usize);
         for i in 0..count {
             let x = region.min.x + random_f32(&mut state) * (region.max.x - region.min.x);
@@ -422,15 +478,27 @@ impl CrowdSpawner {
 /// The live population: all NPCs plus the scaler. `step` is the only
 /// per-tick entry point — it updates each NPC's band from its distance
 /// to the player and ticks only the NPCs that are due.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Population {
     pub npcs: Vec<Npc>,
     pub scaler: TickScaler,
 }
 
+impl Default for Population {
+    fn default() -> Self {
+        Self {
+            npcs: Vec::new(),
+            scaler: TickScaler::default(),
+        }
+    }
+}
+
 impl Population {
     pub fn new(npcs: Vec<Npc>) -> Self {
-        Self { npcs, scaler: TickScaler::default() }
+        Self {
+            npcs,
+            scaler: TickScaler::default(),
+        }
     }
 
     pub fn by_id(&mut self, id: &str) -> Option<&mut Npc> {
@@ -449,7 +517,7 @@ impl Population {
             npc.band = self.scaler.band_for(distance, npc.band);
             if self.scaler.should_tick(npc.band, tick) {
                 npc.advance_to(minutes);
-                npc.ticks_run += 1;
+                npc.ticks_run = npc.ticks_run.saturating_add(1);
                 ticked += 1;
             }
         }
@@ -459,7 +527,10 @@ impl Population {
     /// Serialisable snapshot of NPC last-known positions (for the
     /// `world-state` crate: keyed by NPC id).
     pub fn positions(&self) -> HashMap<String, Vec3> {
-        self.npcs.iter().map(|n| (n.id.clone(), n.position)).collect()
+        self.npcs
+            .iter()
+            .map(|n| (n.id.clone(), n.position))
+            .collect()
     }
 }
 
@@ -481,8 +552,12 @@ mod tests {
     #[test]
     fn schedule_advances_npc_through_its_day() {
         let mut npc = Npc::new(
-            "n1", "Mara", "village",
-            Vec3::new(0.0, 0.0, 0.0), day_schedule(), AmbientBehaviour::Wander,
+            "n1",
+            "Mara",
+            "village",
+            Vec3::new(0.0, 0.0, 0.0),
+            day_schedule(),
+            AmbientBehaviour::Wander,
         );
         // 06:00 — still the overnight Sleep row (row starting at 0).
         npc.advance_to(360);
@@ -508,7 +583,9 @@ mod tests {
 
     #[test]
     fn schedule_rejects_empty_duplicate_and_out_of_range_rows() {
-        assert!(matches!(Schedule::new(vec![]), Err(PopulationError::EmptySchedule(_))));
+        let error = Schedule::new(vec![]).unwrap_err();
+        assert!(matches!(error, PopulationError::EmptySchedule(_)));
+        assert_eq!(error.to_string(), "schedule for NPC '' has no rows");
         assert!(matches!(
             Schedule::new(vec![
                 ScheduleRow::new(0, Activity::Sleep, "home"),
@@ -534,19 +611,43 @@ mod tests {
     }
 
     #[test]
+    fn activity_at_handles_unsorted_public_rows() {
+        let schedule = Schedule {
+            rows: vec![
+                ScheduleRow::new(480, Activity::Work, "mill"),
+                ScheduleRow::new(0, Activity::Sleep, "home"),
+            ],
+        };
+
+        assert_eq!(schedule.activity_at(500), (&Activity::Work, "mill"));
+    }
+
+    #[test]
     fn spawner_respects_density_and_region_bounds() {
-        let region = Region::new("market", Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 50.0)).unwrap();
+        let region = Region::new(
+            "market",
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(20.0, 0.0, 50.0),
+        )
+        .unwrap();
         // 1000 m^2 at 2 per 100 m^2 -> 20 NPCs.
         let spawner = CrowdSpawner::new(Density::new(2.0, 100).unwrap());
         let npcs = spawner.spawn(&region, 42, "villager");
         assert_eq!(npcs.len(), 20);
         for npc in &npcs {
-            assert!(region.contains(&npc.position), "spawned outside region: {:?}", npc.position);
+            assert!(
+                region.contains(&npc.position),
+                "spawned outside region: {:?}",
+                npc.position
+            );
             assert_eq!(npc.home_region, "market");
         }
         // Same seed -> identical placement (deterministic).
         let again = spawner.spawn(&region, 42, "villager");
-        assert_eq!(npcs.iter().map(|n| n.position).collect::<Vec<_>>(), again.iter().map(|n| n.position).collect::<Vec<_>>());
+        assert_eq!(
+            npcs.iter().map(|n| n.position).collect::<Vec<_>>(),
+            again.iter().map(|n| n.position).collect::<Vec<_>>()
+        );
         // Different seed -> different placement.
         let other = spawner.spawn(&region, 7, "villager");
         assert_ne!(npcs[0].position, other[0].position);
@@ -554,12 +655,85 @@ mod tests {
 
     #[test]
     fn spawner_respects_max_cap_and_zero_density() {
-        let region = Region::new("plaza", Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 0.0, 100.0)).unwrap();
+        let region = Region::new(
+            "plaza",
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(100.0, 0.0, 100.0),
+        )
+        .unwrap();
         // 10_000 m^2 at 5 per 100 -> 500 wanted, capped at 30.
         let spawner = CrowdSpawner::new(Density::new(5.0, 30).unwrap());
         assert_eq!(spawner.spawn(&region, 1, "crowd").len(), 30);
         let empty = CrowdSpawner::new(Density::new(0.0, 30).unwrap());
         assert_eq!(empty.spawn(&region, 1, "crowd").len(), 0);
+    }
+
+    #[test]
+    fn zero_mid_interval_does_not_panic_or_tick_mid_band() {
+        let scaler = TickScaler {
+            mid_interval: 0,
+            ..TickScaler::default()
+        };
+        assert_eq!(scaler.interval(TickBand::Mid), Some(0));
+        assert!(!scaler.should_tick(TickBand::Mid, 0));
+    }
+
+    #[test]
+    fn region_rejects_nonfinite_bounds() {
+        assert!(matches!(
+            Region::new(
+                "nan",
+                Vec3::new(f32::NAN, 0.0, 0.0),
+                Vec3::new(1.0, 1.0, 1.0)
+            ),
+            Err(PopulationError::NonFiniteRegion(_))
+        ));
+        assert!(matches!(
+            Region::new(
+                "inf",
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(f32::INFINITY, 1.0, 1.0)
+            ),
+            Err(PopulationError::NonFiniteRegion(_))
+        ));
+    }
+
+    #[test]
+    fn region_and_density_reject_overflowing_inputs_without_large_spawns() {
+        assert!(matches!(
+            Region::new(
+                "huge",
+                Vec3::new(-f32::MAX, 0.0, -f32::MAX),
+                Vec3::new(f32::MAX, 0.0, f32::MAX)
+            ),
+            Err(PopulationError::NonFiniteRegion(_))
+        ));
+        assert!(Density::new(f32::INFINITY, 100).is_err());
+        assert!(Density::new(f32::NAN, 100).is_err());
+        assert!(Density::new(-1.0, 100).is_err());
+
+        let malformed_region = Region {
+            id: "malformed".to_string(),
+            min: Vec3::new(-f32::MAX, 0.0, -f32::MAX),
+            max: Vec3::new(f32::MAX, 0.0, f32::MAX),
+        };
+        let malformed_density = Density {
+            per_100_sqm: f32::INFINITY,
+            max_npcs: u32::MAX,
+        };
+        assert_eq!(malformed_density.count_for(&malformed_region), 0);
+        let valid_density = Density::new(2.0, u32::MAX).unwrap();
+        assert_eq!(valid_density.count_for(&malformed_region), 0);
+
+        let inverted_vertical_bounds = Region {
+            id: "inverted-y".to_string(),
+            min: Vec3::new(0.0, 10.0, 0.0),
+            max: Vec3::new(20.0, 0.0, 50.0),
+        };
+        assert_eq!(valid_density.count_for(&inverted_vertical_bounds), 0);
+        assert!(CrowdSpawner::new(valid_density)
+            .spawn(&inverted_vertical_bounds, 42, "invalid")
+            .is_empty());
     }
 
     #[test]
@@ -576,8 +750,31 @@ mod tests {
         assert_eq!(scaler.interval(TickBand::Far), None);
         // should_tick: Near every tick, Mid every 4th, Far never.
         assert!((0..8).all(|t| scaler.should_tick(TickBand::Near, t)));
-        assert_eq!((0..8).filter(|t| scaler.should_tick(TickBand::Mid, *t)).collect::<Vec<_>>(), vec![0, 4]);
+        assert_eq!(
+            (0..8)
+                .filter(|t| scaler.should_tick(TickBand::Mid, *t))
+                .collect::<Vec<_>>(),
+            vec![0, 4]
+        );
         assert!((0..8).all(|t| !scaler.should_tick(TickBand::Far, t)));
+    }
+
+    #[test]
+    fn default_population_uses_documented_scaler_and_ticks_mid_npc() {
+        let mut pop = Population::default();
+        assert_eq!(pop.scaler, TickScaler::default());
+        pop.npcs.push(Npc::new(
+            "mid",
+            "Mid",
+            "village",
+            Vec3::new(50.0, 0.0, 0.0),
+            day_schedule(),
+            AmbientBehaviour::Idle,
+        ));
+
+        assert_eq!(pop.step(0, &Vec3::new(0.0, 0.0, 0.0), 480), 1);
+        assert_eq!(pop.npcs[0].band, TickBand::Mid);
+        assert_eq!(pop.npcs[0].ticks_run, 1);
     }
 
     #[test]
@@ -603,17 +800,65 @@ mod tests {
     }
 
     #[test]
+    fn nonfinite_distances_fail_closed_to_far_without_ticking() {
+        let scaler = TickScaler::default();
+        assert_eq!(scaler.band_for(f32::NAN, TickBand::Near), TickBand::Far);
+        assert_eq!(
+            scaler.band_for(f32::INFINITY, TickBand::Near),
+            TickBand::Far
+        );
+        assert_eq!(scaler.band_for(f32::NAN, TickBand::Far), TickBand::Far);
+
+        let mut pop = Population::new(vec![Npc::new(
+            "malformed",
+            "Malformed",
+            "v",
+            Vec3::new(0.0, 0.0, 0.0),
+            day_schedule(),
+            AmbientBehaviour::Idle,
+        )]);
+        assert_eq!(pop.step(0, &Vec3::new(f32::NAN, 0.0, 0.0), 480), 0);
+        assert_eq!(pop.npcs[0].band, TickBand::Far);
+        assert_eq!(pop.npcs[0].ticks_run, 0);
+    }
+
+    #[test]
     fn far_npcs_accumulate_zero_ticks_near_tick_every_tick_mid_every_fourth() {
         let mut pop = Population::new(vec![
-            Npc::new("near", "Near", "v", Vec3::new(0.0, 0.0, 0.0), day_schedule(), AmbientBehaviour::Idle),
-            Npc::new("mid", "Mid", "v", Vec3::new(50.0, 0.0, 0.0), day_schedule(), AmbientBehaviour::Idle),
-            Npc::new("far", "Far", "v", Vec3::new(500.0, 0.0, 0.0), day_schedule(), AmbientBehaviour::Idle),
+            Npc::new(
+                "near",
+                "Near",
+                "v",
+                Vec3::new(0.0, 0.0, 0.0),
+                day_schedule(),
+                AmbientBehaviour::Idle,
+            ),
+            Npc::new(
+                "mid",
+                "Mid",
+                "v",
+                Vec3::new(50.0, 0.0, 0.0),
+                day_schedule(),
+                AmbientBehaviour::Idle,
+            ),
+            Npc::new(
+                "far",
+                "Far",
+                "v",
+                Vec3::new(500.0, 0.0, 0.0),
+                day_schedule(),
+                AmbientBehaviour::Idle,
+            ),
         ]);
         let player = Vec3::new(0.0, 0.0, 0.0);
         for tick in 0..100u64 {
             pop.step(tick, &player, 600);
         }
-        let ticks: HashMap<&str, u64> = pop.npcs.iter().map(|n| (n.id.as_str(), n.ticks_run)).collect();
+        let ticks: HashMap<&str, u64> = pop
+            .npcs
+            .iter()
+            .map(|n| (n.id.as_str(), n.ticks_run))
+            .collect();
         assert_eq!(ticks["near"], 100, "near NPC must tick every tick");
         assert_eq!(ticks["mid"], 25, "mid NPC must tick every 4th tick");
         assert_eq!(ticks["far"], 0, "far NPC must accumulate zero ticks");
@@ -622,9 +867,14 @@ mod tests {
 
     #[test]
     fn population_step_advances_schedule_only_for_ticked_npcs() {
-        let mut pop = Population::new(vec![
-            Npc::new("far", "Far", "v", Vec3::new(500.0, 0.0, 0.0), day_schedule(), AmbientBehaviour::Idle),
-        ]);
+        let mut pop = Population::new(vec![Npc::new(
+            "far",
+            "Far",
+            "v",
+            Vec3::new(500.0, 0.0, 0.0),
+            day_schedule(),
+            AmbientBehaviour::Idle,
+        )]);
         // 08:00 is Work, but the far NPC never ticks so it keeps its
         // 00:00 activity (Sleep).
         pop.step(0, &Vec3::new(0.0, 0.0, 0.0), 480);
@@ -634,7 +884,14 @@ mod tests {
 
     #[test]
     fn serde_round_trip_for_npc_and_schedule() {
-        let npc = Npc::new("n1", "Mara", "village", Vec3::new(1.0, 0.0, 2.0), day_schedule(), AmbientBehaviour::Chat);
+        let npc = Npc::new(
+            "n1",
+            "Mara",
+            "village",
+            Vec3::new(1.0, 0.0, 2.0),
+            day_schedule(),
+            AmbientBehaviour::Chat,
+        );
         let json = serde_json::to_string(&npc).unwrap();
         let back: Npc = serde_json::from_str(&json).unwrap();
         assert_eq!(npc, back);

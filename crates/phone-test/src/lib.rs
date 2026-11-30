@@ -49,7 +49,9 @@ pub struct Device {
 }
 
 impl Device {
-    pub fn is_ready(&self) -> bool { self.state == "device" }
+    pub fn is_ready(&self) -> bool {
+        self.state == "device"
+    }
 }
 
 /// Honest status of the phone-test setup.
@@ -60,6 +62,8 @@ pub enum PhoneStatus {
     AdbMissing,
     /// `adb` works but no phone is attached/connected.
     NoDevice,
+    /// adb ran but failed for a reason other than device absence.
+    AdbError { detail: String },
     /// At least one phone is connected (only ready ones are listed).
     Connected { devices: Vec<Device> },
     /// Devices exist but none is in the "device" (ready) state.
@@ -99,14 +103,20 @@ pub fn parse_adb_devices(output: &str) -> Vec<Device> {
             continue;
         }
         let mut parts = line.split_whitespace();
-        let (Some(serial), Some(state)) = (parts.next(), parts.next()) else { continue };
+        let (Some(serial), Some(state)) = (parts.next(), parts.next()) else {
+            continue;
+        };
         let mut details = Vec::new();
         for kv in parts {
             if let Some((k, v)) = kv.split_once(':') {
                 details.push((k.to_string(), v.to_string()));
             }
         }
-        devices.push(Device { serial: serial.to_string(), state: state.to_string(), details });
+        devices.push(Device {
+            serial: serial.to_string(),
+            state: state.to_string(),
+            details,
+        });
     }
     devices
 }
@@ -128,7 +138,11 @@ pub fn tcpip_command() -> Vec<String> {
 
 /// `adb connect <ip>:5555` (port defaults to 5555).
 pub fn connect_command(phone_ip: &str) -> Vec<String> {
-    let target = if phone_ip.contains(':') { phone_ip.to_string() } else { format!("{phone_ip}:5555") };
+    let target = if phone_ip.contains(':') {
+        phone_ip.to_string()
+    } else {
+        format!("{phone_ip}:5555")
+    };
     vec!["adb".into(), "connect".into(), target]
 }
 
@@ -188,23 +202,36 @@ pub struct PhoneTest {
 
 impl PhoneTest {
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
-        Self { adb: "adb".into(), workspace_root: workspace_root.into() }
+        Self {
+            adb: "adb".into(),
+            workspace_root: workspace_root.into(),
+        }
     }
     pub fn with_adb(adb: impl Into<String>, workspace_root: impl Into<PathBuf>) -> Self {
-        Self { adb: adb.into(), workspace_root: workspace_root.into() }
+        Self {
+            adb: adb.into(),
+            workspace_root: workspace_root.into(),
+        }
     }
 
     pub fn adb_available(&self) -> bool {
-        Command::new(&self.adb).arg("version").output().map(|o| o.status.success()).unwrap_or(false)
+        Command::new(&self.adb)
+            .arg("version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     }
 
     fn run(&self, argv: &[String]) -> Result<(bool, String, String), PhoneTestError> {
-        if !self.adb_available() {
-            return Err(PhoneTestError::AdbNotFound);
-        }
         let mut cmd = Command::new(&self.adb);
         cmd.args(&argv[1..]);
-        let out = cmd.output()?;
+        let out = cmd.output().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                PhoneTestError::AdbNotFound
+            } else {
+                PhoneTestError::Io(error)
+            }
+        })?;
         Ok((
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).to_string(),
@@ -214,20 +241,23 @@ impl PhoneTest {
 
     /// Honest status: adb missing / no device / connected.
     pub fn status(&self) -> PhoneStatus {
-        if !self.adb_available() {
-            return PhoneStatus::AdbMissing;
-        }
         match self.discover() {
             Ok(devices) => {
                 if devices.is_empty() {
                     PhoneStatus::NoDevice
                 } else if devices.iter().any(|d| d.is_ready()) {
-                    PhoneStatus::Connected { devices: devices.into_iter().filter(|d| d.is_ready()).collect() }
+                    PhoneStatus::Connected {
+                        devices: devices.into_iter().filter(|d| d.is_ready()).collect(),
+                    }
                 } else {
                     PhoneStatus::DevicesNotReady { devices }
                 }
             }
-            Err(_) => PhoneStatus::NoDevice,
+            Err(PhoneTestError::AdbNotFound) => PhoneStatus::AdbMissing,
+            Err(PhoneTestError::AdbFailed { detail, .. }) => PhoneStatus::AdbError { detail },
+            Err(error) => PhoneStatus::AdbError {
+                detail: error.to_string(),
+            },
         }
     }
 
@@ -235,7 +265,10 @@ impl PhoneTest {
     pub fn discover(&self) -> Result<Vec<Device>, PhoneTestError> {
         let (ok, stdout, stderr) = self.run(&["adb".into(), "devices".into(), "-l".into()])?;
         if !ok {
-            return Err(PhoneTestError::AdbFailed { command: "adb devices -l".into(), detail: stderr });
+            return Err(PhoneTestError::AdbFailed {
+                command: "adb devices -l".into(),
+                detail: stderr.trim().to_string(),
+            });
         }
         Ok(parse_adb_devices(&stdout))
     }
@@ -245,7 +278,10 @@ impl PhoneTest {
         let cmd = connect_command(phone_ip);
         let (ok, stdout, stderr) = self.run(&cmd)?;
         if !ok {
-            return Err(PhoneTestError::AdbFailed { command: cmd.join(" "), detail: stderr });
+            return Err(PhoneTestError::AdbFailed {
+                command: cmd.join(" "),
+                detail: stderr,
+            });
         }
         Ok(stdout)
     }
@@ -257,7 +293,10 @@ impl PhoneTest {
         if !script.exists() {
             return Err(PhoneTestError::ApkScriptMissing(script));
         }
-        let out = Command::new("bash").arg(&script).current_dir(&self.workspace_root).output()?;
+        let out = Command::new("bash")
+            .arg(&script)
+            .current_dir(&self.workspace_root)
+            .output()?;
         if !out.status.success() {
             return Err(PhoneTestError::ApkBuildFailed(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -268,15 +307,20 @@ impl PhoneTest {
         // cargo-apk names the APK after the LIB (underscores), not
         // the bin: target/debug/apk/stanbeyond_engine.apk.
         for candidate in [
-            self.workspace_root.join("target/android-artifacts/app/build/outputs/apk/debug/app-debug.apk"),
-            self.workspace_root.join("target/debug/apk/stanbeyond_engine.apk"),
-            self.workspace_root.join("target/debug/apk/stanbeyond-game-engine.apk"),
+            self.workspace_root
+                .join("target/android-artifacts/app/build/outputs/apk/debug/app-debug.apk"),
+            self.workspace_root
+                .join("target/debug/apk/stanbeyond_engine.apk"),
+            self.workspace_root
+                .join("target/debug/apk/stanbeyond-game-engine.apk"),
         ] {
-            if candidate.exists() {
+            if candidate.is_file() {
                 return Ok(candidate);
             }
         }
-        Err(PhoneTestError::ApkMissing(self.workspace_root.join("target/debug/apk")))
+        Err(PhoneTestError::ApkMissing(
+            self.workspace_root.join("target/debug/apk"),
+        ))
     }
 
     /// Install + launch an already-built APK on the first ready device
@@ -299,9 +343,14 @@ impl PhoneTest {
         let devices = self.discover()?;
         let target: Option<String> = match serial {
             Some(s) => Some(s.to_string()),
-            None => devices.iter().find(|d| d.is_ready()).map(|d| d.serial.clone()),
+            None => devices
+                .iter()
+                .find(|d| d.is_ready())
+                .map(|d| d.serial.clone()),
         };
-        let Some(target) = target else { return Err(PhoneTestError::NoDevice) };
+        let Some(target) = target else {
+            return Err(PhoneTestError::NoDevice);
+        };
         let mut steps = Vec::new();
 
         let install = install_command(Some(&target), apk);
@@ -359,7 +408,11 @@ mod tests {
         assert_eq!(devices[0].state, "device");
         assert!(devices[0].is_ready());
         assert_eq!(
-            devices[0].details.iter().find(|(k, _)| k == "model").map(|(_, v)| v.as_str()),
+            devices[0]
+                .details
+                .iter()
+                .find(|(k, _)| k == "model")
+                .map(|(_, v)| v.as_str()),
             Some("Pixel_7_Pro")
         );
         assert_eq!(devices[1].serial, "emulator-5554");
@@ -374,25 +427,102 @@ mod tests {
     #[test]
     fn command_construction_is_exact() {
         assert_eq!(tcpip_command(), vec!["adb", "tcpip", "5555"]);
-        assert_eq!(connect_command("192.168.1.42"), vec!["adb", "connect", "192.168.1.42:5555"]);
-        assert_eq!(connect_command("192.168.1.42:5555"), vec!["adb", "connect", "192.168.1.42:5555"]);
+        assert_eq!(
+            connect_command("192.168.1.42"),
+            vec!["adb", "connect", "192.168.1.42:5555"]
+        );
+        assert_eq!(
+            connect_command("192.168.1.42:5555"),
+            vec!["adb", "connect", "192.168.1.42:5555"]
+        );
         let apk = Path::new("/tmp/game.apk");
         assert_eq!(
             install_command(Some("192.168.1.42:5555"), apk),
-            vec!["adb", "-s", "192.168.1.42:5555", "install", "-r", "/tmp/game.apk"]
-        );
-        assert_eq!(install_command(None, apk), vec!["adb", "install", "-r", "/tmp/game.apk"]);
-        assert_eq!(
-            launch_command(Some("192.168.1.42:5555"), "com.stanbeyond.engine", DEFAULT_ACTIVITY),
             vec![
-                "adb", "-s", "192.168.1.42:5555", "shell", "am", "start", "-n",
+                "adb",
+                "-s",
+                "192.168.1.42:5555",
+                "install",
+                "-r",
+                "/tmp/game.apk"
+            ]
+        );
+        assert_eq!(
+            install_command(None, apk),
+            vec!["adb", "install", "-r", "/tmp/game.apk"]
+        );
+        assert_eq!(
+            launch_command(
+                Some("192.168.1.42:5555"),
+                "com.stanbeyond.engine",
+                DEFAULT_ACTIVITY
+            ),
+            vec![
+                "adb",
+                "-s",
+                "192.168.1.42:5555",
+                "shell",
+                "am",
+                "start",
+                "-n",
                 "com.stanbeyond.engine/android.app.NativeActivity"
             ]
         );
         assert_eq!(
             launch_command(None, "com.stanbeyond.engine", DEFAULT_ACTIVITY),
-            vec!["adb", "shell", "am", "start", "-n", "com.stanbeyond.engine/android.app.NativeActivity"]
+            vec![
+                "adb",
+                "shell",
+                "am",
+                "start",
+                "-n",
+                "com.stanbeyond.engine/android.app.NativeActivity"
+            ]
         );
+    }
+
+    #[test]
+    fn status_preserves_non_device_adb_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("phone-test-adb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let adb = dir.join("adb");
+        std::fs::write(
+            &adb,
+            "#!/bin/sh\nif [ \"$1\" = version ]; then exit 0; fi\necho daemon-broken >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pt = PhoneTest::with_adb(adb.to_string_lossy(), "/tmp");
+        assert_eq!(
+            pt.status(),
+            PhoneStatus::AdbError {
+                detail: "daemon-broken".into()
+            }
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn status_reports_error_for_present_adb_with_nonzero_version_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "phone-test-adb-version-error-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let adb = dir.join("adb");
+        std::fs::write(&adb, "#!/bin/sh\necho daemon-broken >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pt = PhoneTest::with_adb(adb.to_string_lossy(), "/tmp");
+
+        assert_eq!(
+            pt.status(),
+            PhoneStatus::AdbError {
+                detail: "daemon-broken".into()
+            }
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -418,7 +548,25 @@ mod tests {
     #[test]
     fn build_apk_reports_missing_script_honestly() {
         let pt = PhoneTest::new("/tmp/does-not-exist-workspace");
-        assert!(matches!(pt.build_apk(), Err(PhoneTestError::ApkScriptMissing(_))));
+        assert!(matches!(
+            pt.build_apk(),
+            Err(PhoneTestError::ApkScriptMissing(_))
+        ));
+    }
+
+    #[test]
+    fn build_apk_rejects_directory_at_apk_output_path() {
+        let root = std::env::temp_dir().join(format!("phone-test-build-{}", std::process::id()));
+        let output = root.join("target/debug/apk/stanbeyond_engine.apk");
+        std::fs::create_dir_all(&output).unwrap();
+        let packaging = root.join("packaging");
+        std::fs::create_dir_all(&packaging).unwrap();
+        std::fs::write(packaging.join("android-apk.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+
+        let result = PhoneTest::new(&root).build_apk();
+        assert!(matches!(result, Err(PhoneTestError::ApkMissing(_))));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -429,7 +577,12 @@ mod tests {
         // wins — document both orders with a direct check instead:
         let pt = PhoneTest::with_adb("/nonexistent/adb-binary-xyz", "/tmp");
         assert!(matches!(
-            pt.install_and_launch(Path::new("/tmp/no-such.apk"), "com.x", DEFAULT_ACTIVITY, None),
+            pt.install_and_launch(
+                Path::new("/tmp/no-such.apk"),
+                "com.x",
+                DEFAULT_ACTIVITY,
+                None
+            ),
             Err(PhoneTestError::AdbNotFound)
         ));
     }

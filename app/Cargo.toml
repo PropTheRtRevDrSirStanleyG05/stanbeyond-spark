@@ -17,6 +17,11 @@ gpui = ["editor/gpui"]
 # for it. The Android build also gets the `android-activity`
 # NativeActivity glue below.
 android-ui = ["editor/android-ui"]
+# Opt-in native audio playback for PlaySession startup events and the
+# editor's explicit SFX preview buttons. Kept separate from default
+# desktop, Android, WASM and headless builds; CPAL device availability
+# is platform-dependent, and the editor opens it only after a button click.
+native-audio = ["sfx/kira-output", "editor/native-audio-preview"]
 
 [[bin]]
 name = "stanbeyond-engine"
@@ -47,6 +52,9 @@ target_sdk_version = 34
 label = "STANBEYOND Spark"
 has_code = true
 
+[package.metadata.deb]
+maintainer = "PropTheRtRevDrSirStanleyG05 <StanleyG05@webname.com>"
+
 [package.metadata.android.application.activity]
 name = "android.app.NativeActivity"
 
@@ -59,16 +67,16 @@ editor = { path = "../crates/editor" }
 byok = { path = "../crates/byok" }
 mcp-server = { path = "../crates/mcp-server" }
 glb-tab = { path = "../crates/glb-tab" }
+sfx = { path = "../crates/sfx" }
 serde_json = "1"
 anyhow = "1"
-# Target-specific tokio (see root Cargo.toml note): "full" pulls
-# mio/net, which cannot build for wasm32-unknown-unknown; and
-# rt-multi-thread is refused by tokio itself on wasm.
+# Target-specific tokio (see root Cargo.toml note): the wasm family
+# uses the current-thread runtime without native mio/net support.
 # NOTE: target tables must come last in this file — anything after
 # one belongs to that target table, not to [dependencies].
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(target_family = "wasm")'.dependencies]
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 # wasm32-only: the HTML export's JS bridge (src/web.rs).
 # wasm-bindgen 0.2.130 (MIT OR Apache-2.0) + web-sys 0.3.107
@@ -77,6 +85,7 @@ tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 # uses; the web module needs it directly for the surface render
 # (the renderer itself is headless-only). Native builds never pay
 # for any of these.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 # Required by #[wasm_bindgen] on async fns (init_render returns a
 # Promise): wasm-bindgen-futures 0.4.80, MIT OR Apache-2.0.

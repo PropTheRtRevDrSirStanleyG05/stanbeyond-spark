@@ -35,6 +35,7 @@
 use importers::{import_bytes, ImportedModel};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// CC0 1.0 public-domain dedication (the licence every asset carries).
 pub const CC0_LICENCE: &str = "CC0 1.0 Universal (Public Domain Dedication)";
@@ -139,11 +140,16 @@ impl AssetEntry {
     pub fn file_extension(&self) -> Option<&'static str> {
         match self.download_kind {
             DownloadKind::DirectFile => {
-                if self.download_url.ends_with(".glb") {
+                let path = self
+                    .download_url
+                    .split(|c| c == '?' || c == '#')
+                    .next()
+                    .unwrap_or_default();
+                if path.ends_with(".glb") {
                     Some("glb")
-                } else if self.download_url.ends_with(".obj") {
+                } else if path.ends_with(".obj") {
                     Some("obj")
-                } else if self.download_url.ends_with(".zip") {
+                } else if path.ends_with(".zip") {
                     Some("zip")
                 } else {
                     None
@@ -284,7 +290,11 @@ pub fn by_id(id: &str) -> Option<AssetEntry> {
 /// substring match on any word). An empty query returns the whole
 /// catalogue. `domain` filters by source ("kenney", "quaternius",
 /// "poly_pizza") and `kind` by asset kind; either may be `None`.
-pub fn search(query: &str, source: Option<AssetSource>, kind: Option<AssetKind>) -> Vec<AssetEntry> {
+pub fn search(
+    query: &str,
+    source: Option<AssetSource>,
+    kind: Option<AssetKind>,
+) -> Vec<AssetEntry> {
     let q = query.trim().to_ascii_lowercase();
     let words: Vec<&str> = q.split_whitespace().collect();
     catalogue()
@@ -316,13 +326,20 @@ pub fn default_cache_dir() -> PathBuf {
         }
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".cache").join("stanbeyond").join("assets")
+    PathBuf::from(home)
+        .join(".cache")
+        .join("stanbeyond")
+        .join("assets")
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum AssetError {
     #[error("asset '{id}' is not a direct download: open {page_url} in a browser to download it (one click, no account), then import the extracted file")]
     NeedsBrowserDownload { id: String, page_url: String },
+    #[error(
+        "unsafe asset download URL '{0}': only absolute HTTPS URLs without user-info are supported"
+    )]
+    InvalidDownloadUrl(String),
     #[error("network download failed for {url}: {detail}")]
     NetworkBlocked { url: String, detail: String },
     #[error("no download tool available: {detail}")]
@@ -341,6 +358,61 @@ pub enum AssetError {
     },
     #[error("unknown asset id '{0}'")]
     UnknownId(String),
+    #[error("invalid asset id '{0}': expected a non-empty identifier containing only ASCII letters, digits, '-' or '_'")]
+    InvalidId(String),
+}
+
+static DOWNLOAD_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn download_temp_path(cache_dir: &Path, cache_file_name: &str) -> PathBuf {
+    let sequence = DOWNLOAD_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    cache_dir.join(format!(
+        ".{cache_file_name}.{}.{}.tmp",
+        std::process::id(),
+        sequence
+    ))
+}
+
+fn open_download_temp(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+fn create_download_temp(
+    cache_dir: &Path,
+    cache_file_name: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut last_collision = None;
+    for _ in 0..128 {
+        let path = download_temp_path(cache_dir, cache_file_name);
+        match open_download_temp(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_collision = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_collision.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a unique download temporary file",
+        )
+    }))
+}
+
+fn cached_file_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "cached destination is not a regular file",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Download one catalogue entry into `cache_dir` (created if needed)
@@ -355,33 +427,73 @@ pub fn download(entry: &AssetEntry, cache_dir: &Path) -> Result<PathBuf, AssetEr
             page_url: entry.source_url.clone(),
         });
     }
+    let https_authority = entry
+        .download_url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(|c| c == '/' || c == '?' || c == '#').next())
+        .unwrap_or_default();
+    if https_authority.is_empty()
+        || https_authority.contains('@')
+        || entry.download_url.chars().any(char::is_whitespace)
+    {
+        return Err(AssetError::InvalidDownloadUrl(entry.download_url.clone()));
+    }
+    if entry.id.is_empty()
+        || !entry
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(AssetError::InvalidId(entry.id.clone()));
+    }
+    let cache_file_name = entry.cache_file_name();
+    let dest = cache_dir.join(&cache_file_name);
+    if dest.parent() != Some(cache_dir) {
+        return Err(AssetError::InvalidId(entry.id.clone()));
+    }
     std::fs::create_dir_all(cache_dir).map_err(|e| AssetError::CacheIo {
         path: cache_dir.display().to_string(),
         source: e,
     })?;
-    let dest = cache_dir.join(entry.cache_file_name());
-    if dest.exists() {
-        return Ok(dest);
+    match cached_file_exists(&dest) {
+        Ok(true) => return Ok(dest),
+        Ok(false) => {}
+        Err(source) => {
+            return Err(AssetError::CacheIo {
+                path: dest.display().to_string(),
+                source,
+            });
+        }
     }
-    let tmp = cache_dir.join(format!(".{}.tmp", entry.cache_file_name()));
+    let (tmp, temp_file) = create_download_temp(cache_dir, &cache_file_name).map_err(|source| {
+        AssetError::CacheIo {
+            path: cache_dir.display().to_string(),
+            source,
+        }
+    })?;
     let status = std::process::Command::new("curl")
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--max-time",
             "120",
             "-A",
             "STANBEYOND-Spark asset-library/0.1",
-            "-o",
         ])
-        .arg(&tmp)
         .arg(&entry.download_url)
+        .stdout(std::process::Stdio::from(temp_file))
         .status();
     let status = match status {
         Ok(s) => s,
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             return Err(AssetError::DownloaderMissing {
-                detail: format!("could not run `curl`: {e} (curl is required for downloads on this platform)"),
+                detail: format!(
+                    "could not run `curl`: {e} (curl is required for downloads on this platform)"
+                ),
             });
         }
     };
@@ -392,10 +504,17 @@ pub fn download(entry: &AssetEntry, cache_dir: &Path) -> Result<PathBuf, AssetEr
             detail: format!("curl exited with status {status} (no bytes saved; check network access to the asset host)"),
         });
     }
-    std::fs::rename(&tmp, &dest).map_err(|e| AssetError::CacheIo {
-        path: dest.display().to_string(),
-        source: e,
-    })?;
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        if matches!(cached_file_exists(&dest), Ok(true)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(dest);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(AssetError::CacheIo {
+            path: dest.display().to_string(),
+            source: e,
+        });
+    }
     Ok(dest)
 }
 
@@ -428,9 +547,9 @@ pub fn import_file(entry: &AssetEntry, path: &Path) -> Result<ImportedModel, Ass
     })?;
     let ext = entry.file_extension().unwrap_or("");
     if ext == "zip" {
-        return Err(AssetError::NetworkBlocked {
-            url: entry.download_url.clone(),
-            detail: "downloaded file is a .zip pack: unzip it first, then import the .glb/.obj inside (the library does not unpack packs)".to_string(),
+        return Err(AssetError::ImportFailed {
+            id: entry.id.clone(),
+            source: importers::ImportError::Unsupported(ext.to_string()),
         });
     }
     import_bytes(&bytes, ext, &entry.name).map_err(|e| AssetError::ImportFailed {
@@ -442,7 +561,11 @@ pub fn import_file(entry: &AssetEntry, path: &Path) -> Result<ImportedModel, Ass
 /// Import raw bytes directly (no download, no cache): the hand-off
 /// to the importers crate, exposed so the editor can import a file
 /// the user downloaded by hand from a page-only entry.
-pub fn import_bytes_for(entry: &AssetEntry, bytes: &[u8], ext: &str) -> Result<ImportedModel, AssetError> {
+pub fn import_bytes_for(
+    entry: &AssetEntry,
+    bytes: &[u8],
+    ext: &str,
+) -> Result<ImportedModel, AssetError> {
     import_bytes(bytes, ext, &entry.name).map_err(|e| AssetError::ImportFailed {
         id: entry.id.clone(),
         source: e,
@@ -455,7 +578,11 @@ mod tests {
 
     #[test]
     fn catalogue_has_at_least_ten_entries() {
-        assert!(catalogue().len() >= 10, "catalogue has {} entries", catalogue().len());
+        assert!(
+            catalogue().len() >= 10,
+            "catalogue has {} entries",
+            catalogue().len()
+        );
     }
 
     #[test]
@@ -463,8 +590,16 @@ mod tests {
         for a in catalogue() {
             assert_eq!(a.licence, CC0_LICENCE, "entry {} is not CC0", a.id);
             assert_eq!(a.licence_url, CC0_LICENCE_URL, "entry {}", a.id);
-            assert!(a.source_url.starts_with("https://"), "entry {} source_url", a.id);
-            assert!(!a.name.is_empty() && !a.description.is_empty(), "entry {}", a.id);
+            assert!(
+                a.source_url.starts_with("https://"),
+                "entry {} source_url",
+                a.id
+            );
+            assert!(
+                !a.name.is_empty() && !a.description.is_empty(),
+                "entry {}",
+                a.id
+            );
             assert!(!a.tags.is_empty(), "entry {} has no tags", a.id);
             // Direct-file entries must point at a real file URL.
             if a.download_kind == DownloadKind::DirectFile {
@@ -489,10 +624,19 @@ mod tests {
     #[test]
     fn search_finds_by_keyword_tags_and_filters() {
         let hits = search("dungeon", None, None);
-        assert_eq!(hits.len(), 2, "expected Tiny Dungeon + Scribble Dungeons, got {:?}", hits.iter().map(|h| &h.id).collect::<Vec<_>>());
+        assert_eq!(
+            hits.len(),
+            2,
+            "expected Tiny Dungeon + Scribble Dungeons, got {:?}",
+            hits.iter().map(|h| &h.id).collect::<Vec<_>>()
+        );
         assert!(hits.iter().any(|h| h.id == "kenney-tiny-dungeon"));
         let models = search("", None, Some(AssetKind::Model));
-        assert!(models.len() >= 8, "expected >=8 models, got {}", models.len());
+        assert!(
+            models.len() >= 8,
+            "expected >=8 models, got {}",
+            models.len()
+        );
         assert!(models.iter().all(|m| m.kind == AssetKind::Model));
         let kenney = search("", Some(AssetSource::Kenney), None);
         assert_eq!(kenney.len(), 5);
@@ -521,6 +665,84 @@ mod tests {
     }
 
     #[test]
+    fn download_rejects_absolute_and_traversal_ids_without_touching_outside_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let outside = root.path().join("outside.glb");
+        std::fs::write(&outside, b"untouched sentinel").unwrap();
+
+        for id in ["/outside", "../outside"] {
+            let mut entry = by_id("polypizza-desk").unwrap();
+            entry.id = id.to_string();
+            assert!(matches!(
+                download(&entry, &cache),
+                Err(AssetError::InvalidId(ref invalid)) if invalid == id
+            ));
+            assert_eq!(std::fs::read(&outside).unwrap(), b"untouched sentinel");
+            assert!(
+                !cache.exists(),
+                "invalid IDs must be rejected before cache creation"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_symlink_is_not_reused_as_a_downloaded_asset() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let outside = root.path().join("outside.glb");
+        std::fs::write(&outside, b"untouched sentinel").unwrap();
+        let entry = by_id("polypizza-desk").unwrap();
+        symlink(&outside, cache.join(entry.cache_file_name())).unwrap();
+
+        assert!(matches!(
+            download(&entry, &cache),
+            Err(AssetError::CacheIo { .. })
+        ));
+        assert_eq!(std::fs::read(outside).unwrap(), b"untouched sentinel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_temp_creation_refuses_a_preexisting_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        let link = root.path().join("temp-link");
+        std::fs::write(&outside, b"untouched sentinel").unwrap();
+        symlink(&outside, &link).unwrap();
+
+        let error = open_download_temp(&link).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(outside).unwrap(), b"untouched sentinel");
+    }
+
+    #[test]
+    fn concurrent_downloads_get_unique_temporary_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let handles: Vec<_> = (0..32)
+            .map(|_| {
+                let cache_dir = dir.path().to_path_buf();
+                std::thread::spawn(move || download_temp_path(&cache_dir, "asset.glb"))
+            })
+            .collect();
+        let paths: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let mut unique = paths.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            paths.len(),
+            "concurrent downloads must not share a temp file"
+        );
+    }
+
+    #[test]
     fn import_of_real_glb_fixture_hands_bytes_to_importers() {
         // tests/fixtures/desk.glb is the real Poly Pizza Desk GLB
         // (CC0, downloaded live 2026-11-28 from
@@ -533,10 +755,35 @@ mod tests {
         assert_eq!(model.format, importers::ModelFormat::Glb);
         assert!(model.vertex_count > 0, "Desk GLB parsed with 0 vertices");
         assert!(model.triangle_count > 0);
-        assert!(model.mesh_info.is_some(), "Desk GLB should carry mesh analysis");
+        assert!(
+            model.mesh_info.is_some(),
+            "Desk GLB should carry mesh analysis"
+        );
         // The imported model converts to a placeable scene object.
         let obj = model.to_game_object("obj-desk");
         assert_eq!(obj.kind, engine_core::ObjectKind::Model3d);
+    }
+
+    #[test]
+    fn zip_import_reports_unsupported_format_not_network_failure() {
+        let mut entry = by_id("polypizza-desk").unwrap().clone();
+        entry.download_kind = DownloadKind::DirectFile;
+        entry.download_url = "https://example.test/pack.zip".to_string();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pack.zip");
+        std::fs::write(&path, b"zip pack is not unpacked here").unwrap();
+
+        match import_file(&entry, &path) {
+            Err(AssetError::ImportFailed {
+                id,
+                source: importers::ImportError::Unsupported(ext),
+            }) => {
+                assert_eq!(id, entry.id);
+                assert_eq!(ext, "zip");
+            }
+            _ => panic!("ZIP import should report ImportFailed(Unsupported), not a network error"),
+        }
     }
 
     #[test]
@@ -552,14 +799,22 @@ mod tests {
             Ok(path) => {
                 let bytes = std::fs::read(&path).unwrap();
                 assert_eq!(&bytes[0..4], b"glTF", "downloaded file is not a GLB");
-                assert!(bytes.len() > 10_000, "downloaded GLB implausibly small: {}", bytes.len());
+                assert!(
+                    bytes.len() > 10_000,
+                    "downloaded GLB implausibly small: {}",
+                    bytes.len()
+                );
                 // Second call reuses the cache (no re-download).
                 let again = download(&entry, dir.path()).unwrap();
                 assert_eq!(again, path);
                 // And the full import path parses it.
                 let model = import(&entry, dir.path()).expect("downloaded Desk GLB must import");
                 assert!(model.vertex_count > 0);
-                println!("live download OK: {} bytes -> {} vertices", bytes.len(), model.vertex_count);
+                println!(
+                    "live download OK: {} bytes -> {} vertices",
+                    bytes.len(),
+                    model.vertex_count
+                );
             }
             Err(AssetError::NetworkBlocked { url, detail }) => {
                 assert!(url.contains("static.poly.pizza"));
@@ -581,5 +836,30 @@ mod tests {
             download_by_id("no-such-asset", dir.path()),
             Err(AssetError::UnknownId(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+
+    #[test]
+    fn direct_download_rejects_file_urls() {
+        let root = tempfile::tempdir().unwrap();
+        let local_file = root.path().join("local-data.txt");
+        std::fs::write(&local_file, b"local-only sentinel").unwrap();
+        let mut entry = by_id("polypizza-desk").unwrap().clone();
+        entry.download_kind = DownloadKind::DirectFile;
+        entry.download_url = format!("file://{}", local_file.display());
+
+        let cache = root.path().join("cache");
+        assert!(
+            download(&entry, &cache).is_err(),
+            "download must reject non-network schemes"
+        );
+        assert!(
+            !cache.join(entry.cache_file_name()).exists(),
+            "local file content must not be copied into the asset cache"
+        );
     }
 }

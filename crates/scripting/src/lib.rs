@@ -14,6 +14,7 @@
 
 pub mod basic;
 pub mod debugger;
+pub mod draw;
 pub mod engine;
 pub mod loader;
 /// Sandboxed WASI plugins (wasmtime). NATIVE ONLY — see
@@ -22,13 +23,12 @@ pub mod loader;
 /// runtime for plugins. On wasm32 this module does not exist;
 /// [`ScriptEngine::load_wasm`] returns
 /// [`ScriptError::WasmUnavailable`] instead.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub mod wasm;
 
 pub use basic::{transpile, BasicError};
-pub use debugger::{
-    BreakpointMap, DebugOutcome, LocalVar, PauseInfo, PauseReason, StackFrame,
-};
+pub use debugger::{BreakpointMap, DebugOutcome, LocalVar, PauseInfo, PauseReason, StackFrame};
+pub use draw::{ScriptDrawCommand, MAX_SCRIPT_DRAW_COMMANDS};
 pub use engine::ScriptEngine;
 
 /// The whole STANBEYOND Basic language reference
@@ -69,17 +69,17 @@ pub use loader::{
     ScriptChanges, ScriptEntry, ScriptLanguage, ScriptLoader, ScriptOutcome, ScriptRunResult,
     BASIC_EXTENSION, LUA_EXTENSION, MANIFEST_SUFFIX, WASM_EXTENSION,
 };
-/// Native-only re-export: on wasm32 there is no `wasm` module.
-#[cfg(not(target_arch = "wasm32"))]
-pub use wasm::WasmEngine;
 use thiserror::Error;
+/// Native-only re-export: on wasm32 there is no `wasm` module.
+#[cfg(not(target_family = "wasm"))]
+pub use wasm::WasmEngine;
 
 /// Errors from the scripting crate.
 #[derive(Debug, Error)]
 pub enum ScriptError {
     /// Native only: mlua is not compiled on wasm32 (no libc for
     /// the vendored Lua C sources); see `LuaUnavailable`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     #[error("lua error: {0}")]
     Lua(#[from] mlua::Error),
     /// Lua execution is unavailable on wasm32 targets: the vendored
@@ -87,7 +87,7 @@ pub enum ScriptError {
     /// has none. The Basic transpiler still runs (it is pure Rust),
     /// but running the resulting Lua needs a native build.
     #[error("lua is not available on wasm32 targets (vendored Lua needs a C library, which wasm32-unknown-unknown has none of)")]
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     LuaUnavailable,
     #[error("unknown object id: {0}")]
     UnknownObject(String),
@@ -100,13 +100,15 @@ pub enum ScriptError {
     #[error("script `{name}` is incompatible with this engine: {reason}")]
     Incompatible { name: String, reason: String },
     #[error("wasm error: {0}")]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     Wasm(#[from] wasmtime::Error),
     /// Wasm plugins are unavailable on wasm32 targets: the engine
     /// itself is the wasm module there, so there is no wasmtime host
     /// runtime to load a plugin into. Lua / Basic scripts still work.
-    #[error("wasm plugins are not available on wasm32 targets (the engine itself is the wasm module)")]
-    #[cfg(target_arch = "wasm32")]
+    #[error(
+        "wasm plugins are not available on wasm32 targets (the engine itself is the wasm module)"
+    )]
+    #[cfg(target_family = "wasm")]
     WasmUnavailable,
     #[error("unknown wasm plugin: {0}")]
     WasmPluginNotFound(String),

@@ -2,9 +2,13 @@
 //!
 //! # v0.1 scope — read this first
 //!
-//! This crate is the **playback model + decoder seam only**. It does
-//! NOT bundle a video decoder, and video playback does NOT work
-//! end-to-end in v0.1. What v0.1 delivers:
+//! This crate provides the playback model, a decoder-synchronized
+//! [`VideoPlaybackSession`], and a decoder seam. It does not bundle FFmpeg.
+//! On native non-WASM targets, [`FfmpegCliDecoder`] uses system-installed
+//! `ffmpeg` and `ffprobe` to decode real frames. The native renderer can
+//! composite a supplied frame, and the desktop GPUI editor has a native
+//! preview panel driven by the editor's transport controller. Android/Web
+//! still need platform decoder integration.
 //!
 //! - [`VideoAsset`] — a video file reference (path, format, loop,
 //!   volume) as serde data in the project JSON.
@@ -16,51 +20,48 @@
 //!   `close`), plus [`MockDecoder`], a test/mock decoder that yields
 //!   scripted frames in order so the player + timeline editor can be
 //!   built and tested today.
+//! - [`FfmpegCliDecoder`] — an optional native backend using installed
+//!   FFmpeg executables; it is not bundled with the engine.
 //!
-//! What is NOT here: any real decoding of MP4/WebM/AV1. A real
-//! backend is a follow-up — see "Real-backend plan" below — and
-//! must be wired through [`VideoDecoder`] by the renderer /
-//! packaging worker. Do not claim video playback works end-to-end
-//! until a real decoder is integrated AND tested with a real file.
+//! The native backend decodes formats supported by the installed FFmpeg
+//! build. [`VideoPlaybackSession`] advances the player and selects frames
+//! by presentation timestamp. Native callers can pass its latest frame to
+//! the renderer. Session decoding is synchronous; a real-time host should
+//! move decode work off the render thread. Android/Web require platform
+//! decoder backends; timeline-row integration and audio are still open.
 //!
-//! ## Real-backend plan (documented, not built)
+//! ## Platform work remaining
 //!
-//! Candidates, most permissive licence first:
-//! 1. A pure-Rust permissively-licensed decoder (MIT/Apache) for a
-//!    single container/codec the engine standardises on (e.g. WebM
-//!    + VP9 via a Rust port, or AV1 via `rav1d` — Apache-2.0 —
-//!    behind a C FFI the packaging layer builds per platform).
-//! 2. Platform decoders via the packaging layer: Android
-//!    MediaCodec, Windows Media Foundation, Linux GStreamer/FFmpeg
-//!    (note: FFmpeg is LGPL/GPL depending on build flags — only an
-//!    LGPL build with dynamic linking is acceptable under the
-//!    most-permissive rule; a GPL FFmpeg build is NOT allowed in a
-//!    shipped build).
-//! 3. Transcode-on-import: the editor converts the user's video to
-//!    the engine's one supported format at import time, so the
-//!    runtime decoder only ever sees that format.
-//!
-//! Whichever lands, it implements [`VideoDecoder`] and the player,
-//! timeline editor, and cutscene system need no changes.
+//! Android can use MediaCodec, and Web can use browser-native decoding;
+//! either backend should implement [`VideoDecoder`]. The FFmpeg CLI
+//! backend only runs a system-installed executable. Packaging must not
+//! bundle a GPL FFmpeg build; any shipped FFmpeg distribution must satisfy
+//! the project's dynamic-linking and licence requirements.
 //!
 //! ## Editor seam
 //!
-//! - Cutscene/timeline editor (item 23, `crates/timeline`): a video
-//!   clip row binds to [`VideoAsset`], its play/pause/loop/volume
-//!   controls to [`VideoPlayer`], and its preview to
-//!   [`VideoDecoder::next_frame`] RGBA frames.
-//! - Renderer (not this crate): draws the latest
-//!   [`VideoFrame::rgba`] bytes as a fullscreen quad / texture and
-//!   advances the player each frame with the real `dt`.
+//! - Cutscene/timeline editor (item 23, `crates/timeline`): the native
+//!   GPUI preview panel already drives a `VideoPreviewController` and
+//!   displays its PTS-selected frames; timeline rows are not yet bound to
+//!   [`VideoAsset`] or [`VideoPlayer`].
+//! - Native renderer: `Renderer::render_presented_with_video` and
+//!   `render_to_image_with_video` draw the supplied latest frame as a
+//!   fullscreen texture over the scene. The host still owns session timing,
+//!   audio, and the choice to display a frame.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+#[cfg(not(target_family = "wasm"))]
+mod ffmpeg_cli;
+#[cfg(not(target_family = "wasm"))]
+pub use ffmpeg_cli::FfmpegCliDecoder;
 
 #[derive(Debug, Error)]
 pub enum VideoError {
     #[error("video file not found: '{0}'")]
     FileNotFound(String),
-    #[error("no video decoder is available in v0.1 — a real decoder backend has not been integrated yet (see crates/video/README.md)")]
+    #[error("native FFmpeg decoder is unavailable; install ffmpeg and ffprobe or provide another VideoDecoder backend")]
     DecoderUnavailable,
     #[error("unsupported video format '{0}' (expected mp4, webm, mkv, or mov)")]
     UnsupportedFormat(String),
@@ -98,7 +99,7 @@ impl VideoFormat {
 }
 
 /// A video file referenced by a cutscene / timeline clip.
-/// A reference only — the crate never reads video bytes itself.
+/// The model stores a reference; a decoder backend opens the source bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoAsset {
     pub id: String,
@@ -106,7 +107,7 @@ pub struct VideoAsset {
     pub path: String,
     pub format: VideoFormat,
     /// Duration in seconds, if known at import time (0 = unknown).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_nonnegative_finite_seconds")]
     pub duration_secs: f32,
     #[serde(default)]
     pub loop_video: bool,
@@ -119,14 +120,35 @@ fn default_volume() -> f32 {
     1.0
 }
 
+fn deserialize_nonnegative_finite_seconds<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let seconds = f32::deserialize(deserializer)?;
+    if seconds.is_finite() && seconds >= 0.0 {
+        Ok(seconds)
+    } else {
+        Err(serde::de::Error::custom(
+            "duration must be finite and non-negative",
+        ))
+    }
+}
+
 impl VideoAsset {
     pub fn new(id: impl Into<String>, path: impl Into<String>) -> Result<Self, VideoError> {
         let path = path.into();
         let format = VideoFormat::from_file_name(&path)?;
-        Ok(Self { id: id.into(), path, format, duration_secs: 0.0, loop_video: false, volume: 1.0 })
+        Ok(Self {
+            id: id.into(),
+            path,
+            format,
+            duration_secs: 0.0,
+            loop_video: false,
+            volume: 1.0,
+        })
     }
     pub fn with_duration(mut self, secs: f32) -> Self {
-        self.duration_secs = secs.max(0.0);
+        self.duration_secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
         self
     }
     pub fn with_loop(mut self, loop_video: bool) -> Self {
@@ -134,7 +156,11 @@ impl VideoAsset {
         self
     }
     pub fn with_volume(mut self, volume: f32) -> Self {
-        self.volume = volume.clamp(0.0, 1.0);
+        self.volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self
     }
 }
@@ -160,18 +186,25 @@ pub struct VideoFrame {
 }
 
 impl VideoFrame {
+    fn checked_expected_len(&self) -> Option<usize> {
+        (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(4)
+    }
+
     pub fn expected_len(&self) -> usize {
-        (self.width as usize) * (self.height as usize) * 4
+        self.checked_expected_len().unwrap_or(usize::MAX)
     }
     pub fn is_well_formed(&self) -> bool {
-        self.rgba.len() == self.expected_len()
+        self.checked_expected_len()
+            .is_some_and(|expected_len| self.rgba.len() == expected_len)
     }
 }
 
 /// The decoding seam: every real decoder backend implements this.
 /// `next_frame` returns the next frame in presentation order, or
-/// `None` at end of stream. The player never calls a decoder in
-/// v0.1 — the timeline editor uses [`MockDecoder`] instead.
+/// `None` at end of stream. The player remains decoder-independent;
+/// editor/host code supplies the decoder it wants to use.
 pub trait VideoDecoder {
     fn open(&mut self, path: &str) -> Result<(), VideoError>;
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, VideoError>;
@@ -199,7 +232,13 @@ impl MockDecoder {
     /// Build a mock decoder yielding `frames` in order.
     pub fn with_frames(frames: Vec<VideoFrame>) -> Self {
         let duration = frames.last().map(|f| f.timestamp_secs).unwrap_or(0.0);
-        Self { frames, index: 0, open_path: None, duration, allow_missing: true }
+        Self {
+            frames,
+            index: 0,
+            open_path: None,
+            duration,
+            allow_missing: true,
+        }
     }
     /// Build a mock decoder that generates `count` synthetic frames
     /// (2x2 RGBA, timestamp `i / fps`) without any file on disk.
@@ -209,7 +248,12 @@ impl MockDecoder {
                 rgba: vec![i as u8; 2 * 2 * 4],
                 width: 2,
                 height: 2,
-                timestamp_secs: i as f32 / fps.max(1.0),
+                timestamp_secs: i as f32
+                    / if fps.is_finite() && fps > 0.0 {
+                        fps
+                    } else {
+                        1.0
+                    },
             })
             .collect();
         Self::with_frames(frames)
@@ -263,8 +307,8 @@ impl VideoDecoder for MockDecoder {
 }
 
 /// A live video playback: asset + state machine + position.
-/// Headless: no decoder, no GPU — the renderer feeds frames from a
-/// [`VideoDecoder`] and calls [`VideoPlayer::step`] each frame.
+/// Decoder- and GPU-independent; host code feeds decoded frames to the
+/// renderer and calls [`VideoPlayer::step`] each frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoPlayer {
     pub asset: VideoAsset,
@@ -272,13 +316,19 @@ pub struct VideoPlayer {
     /// Current playback position in seconds.
     pub position_secs: f32,
     /// Duration in seconds (from the asset, or the decoder once open).
+    #[serde(deserialize_with = "deserialize_nonnegative_finite_seconds")]
     pub duration_secs: f32,
 }
 
 impl VideoPlayer {
     pub fn new(asset: VideoAsset) -> Self {
         let duration = asset.duration_secs;
-        Self { asset, state: PlaybackState::Stopped, position_secs: 0.0, duration_secs: duration }
+        Self {
+            asset,
+            state: PlaybackState::Stopped,
+            position_secs: 0.0,
+            duration_secs: duration,
+        }
     }
     pub fn play(&mut self) {
         match self.state {
@@ -300,6 +350,9 @@ impl VideoPlayer {
         self.position_secs = 0.0;
     }
     pub fn seek(&mut self, timestamp_secs: f32) {
+        if !timestamp_secs.is_finite() {
+            return;
+        }
         self.position_secs = timestamp_secs.clamp(0.0, self.duration_secs.max(0.0));
         if self.duration_secs > 0.0 && self.position_secs >= self.duration_secs {
             self.state = PlaybackState::Finished;
@@ -308,17 +361,25 @@ impl VideoPlayer {
         }
     }
     pub fn set_volume(&mut self, volume: f32) {
-        self.asset.volume = volume.clamp(0.0, 1.0);
+        self.asset.volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
     /// Advance playback by `dt` seconds. Only advances while
     /// playing. At the end: loops back to 0 (keeping the overflow)
     /// when `loop_video` is set, otherwise stops at the duration
     /// and enters `Finished`.
     pub fn step(&mut self, dt: f32) {
-        if self.state != PlaybackState::Playing || dt <= 0.0 {
+        if self.state != PlaybackState::Playing || !dt.is_finite() || dt <= 0.0 {
             return;
         }
-        self.position_secs += dt;
+        let prospective_position = self.position_secs + dt;
+        if !prospective_position.is_finite() {
+            return;
+        }
+        self.position_secs = prospective_position;
         if self.duration_secs > 0.0 && self.position_secs >= self.duration_secs {
             if self.asset.loop_video {
                 self.position_secs %= self.duration_secs;
@@ -330,12 +391,164 @@ impl VideoPlayer {
     }
 }
 
+/// Synchronous coordinator for a [`VideoPlayer`] and its decoder.
+///
+/// It advances the player with the host's `dt`, keeps the latest frame at or
+/// before the playhead, and restarts decoding when playback loops or seeks
+/// backwards. Callers can pass [`VideoPlaybackSession::latest_frame`] to the
+/// native renderer. Decoder calls happen on the calling thread; hosts should
+/// use a worker for long or high-resolution videos.
+pub struct VideoPlaybackSession<D: VideoDecoder> {
+    pub player: VideoPlayer,
+    decoder: D,
+    latest_frame: Option<VideoFrame>,
+    pending_frame: Option<VideoFrame>,
+}
+
+impl<D: VideoDecoder> VideoPlaybackSession<D> {
+    pub fn new(player: VideoPlayer, decoder: D) -> Self {
+        Self {
+            player,
+            decoder,
+            latest_frame: None,
+            pending_frame: None,
+        }
+    }
+
+    /// Open the player's asset, take duration from the decoder, and prime the
+    /// first frame. The player is reset to the stopped state at time zero.
+    pub fn open(&mut self) -> Result<(), VideoError> {
+        self.decoder.close();
+        self.latest_frame = None;
+        self.pending_frame = None;
+        self.decoder.open(&self.player.asset.path)?;
+        let duration = self.decoder.duration_secs();
+        if !duration.is_finite() || duration < 0.0 {
+            self.decoder.close();
+            return Err(VideoError::Decoder(
+                "decoder reported an invalid duration".to_string(),
+            ));
+        }
+        self.player.duration_secs = duration;
+        self.player.asset.duration_secs = duration;
+        self.player.stop();
+        self.pending_frame = self.read_next_frame()?;
+        self.advance_due_frames()
+    }
+
+    pub fn play(&mut self) -> Result<(), VideoError> {
+        let restart = self.player.state == PlaybackState::Finished;
+        self.player.play();
+        if restart && self.decoder.is_open() {
+            self.reset_decoder_to_playhead()?;
+        }
+        Ok(())
+    }
+
+    pub fn pause(&mut self) {
+        self.player.pause();
+    }
+
+    pub fn stop(&mut self) -> Result<(), VideoError> {
+        self.player.stop();
+        if self.decoder.is_open() {
+            self.reset_decoder_to_playhead()?;
+        } else {
+            self.latest_frame = None;
+            self.pending_frame = None;
+        }
+        Ok(())
+    }
+
+    /// Seek to the player's clamped playhead. The displayed frame is the
+    /// latest decoded frame whose presentation timestamp is not after it.
+    pub fn seek(&mut self, timestamp_secs: f32) -> Result<(), VideoError> {
+        self.player.seek(timestamp_secs);
+        if self.decoder.is_open() {
+            self.reset_decoder_to_playhead()?;
+        }
+        Ok(())
+    }
+
+    /// Advance playback by host time and promote every frame due at the new
+    /// playhead. Loop wrap restarts decode from the beginning.
+    pub fn step(&mut self, dt: f32) -> Result<(), VideoError> {
+        let previous_position = self.player.position_secs;
+        self.player.step(dt);
+        if self.player.position_secs < previous_position {
+            self.reset_decoder_to_playhead()?;
+        } else {
+            self.advance_due_frames()?;
+        }
+        Ok(())
+    }
+
+    pub fn latest_frame(&self) -> Option<&VideoFrame> {
+        self.latest_frame.as_ref()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.decoder.is_open()
+    }
+
+    pub fn close(&mut self) {
+        self.decoder.close();
+        self.player.stop();
+        self.latest_frame = None;
+        self.pending_frame = None;
+    }
+
+    fn reset_decoder_to_playhead(&mut self) -> Result<(), VideoError> {
+        self.decoder.seek(0.0)?;
+        self.latest_frame = None;
+        self.pending_frame = self.read_next_frame()?;
+        self.advance_due_frames()
+    }
+
+    fn advance_due_frames(&mut self) -> Result<(), VideoError> {
+        let playhead = self.player.position_secs;
+        while self
+            .pending_frame
+            .as_ref()
+            .is_some_and(|frame| frame.timestamp_secs <= playhead)
+        {
+            self.latest_frame = self.pending_frame.take();
+            self.pending_frame = self.read_next_frame()?;
+        }
+        Ok(())
+    }
+
+    fn read_next_frame(&mut self) -> Result<Option<VideoFrame>, VideoError> {
+        let frame = self.decoder.next_frame()?;
+        if let Some(frame) = &frame {
+            if frame.width == 0
+                || frame.height == 0
+                || !frame.is_well_formed()
+                || !frame.timestamp_secs.is_finite()
+            {
+                return Err(VideoError::Decoder(
+                    "decoder returned a malformed frame".to_string(),
+                ));
+            }
+        }
+        Ok(frame)
+    }
+}
+
+impl<D: VideoDecoder> Drop for VideoPlaybackSession<D> {
+    fn drop(&mut self) {
+        self.decoder.close();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn asset() -> VideoAsset {
-        VideoAsset::new("intro", "cutscenes/intro.mp4").unwrap().with_duration(10.0)
+        VideoAsset::new("intro", "cutscenes/intro.mp4")
+            .unwrap()
+            .with_duration(10.0)
     }
 
     #[test]
@@ -374,10 +587,27 @@ mod tests {
         assert!((p.position_secs - 5.0).abs() < 1e-6);
         p.pause();
         p.step(5.0);
-        assert!((p.position_secs - 5.0).abs() < 1e-6, "paused player must not advance");
+        assert!(
+            (p.position_secs - 5.0).abs() < 1e-6,
+            "paused player must not advance"
+        );
         p.play();
         p.step(1.0);
         assert!((p.position_secs - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn non_finite_dt_does_not_corrupt_playback_position() {
+        let mut p = VideoPlayer::new(asset());
+        p.play();
+        p.step(f32::NAN);
+        assert_eq!(p.position_secs, 0.0);
+        assert_eq!(p.state, PlaybackState::Playing);
+        p.step(f32::INFINITY);
+        assert_eq!(p.position_secs, 0.0);
+        assert_eq!(p.state, PlaybackState::Playing);
+        p.step(0.5);
+        assert!((p.position_secs - 0.5).abs() < 1e-6);
     }
 
     #[test]
@@ -401,9 +631,17 @@ mod tests {
         p.play();
         p.step(10.5);
         assert_eq!(p.state, PlaybackState::Playing);
-        assert!((p.position_secs - 0.5).abs() < 1e-6, "loop wrap keeps overflow, got {}", p.position_secs);
+        assert!(
+            (p.position_secs - 0.5).abs() < 1e-6,
+            "loop wrap keeps overflow, got {}",
+            p.position_secs
+        );
         p.step(19.5);
-        assert!((p.position_secs - 0.0).abs() < 1e-6, "two loops land on 0, got {}", p.position_secs);
+        assert!(
+            (p.position_secs - 0.0).abs() < 1e-6,
+            "two loops land on 0, got {}",
+            p.position_secs
+        );
     }
 
     #[test]
@@ -416,9 +654,25 @@ mod tests {
         assert!((p.position_secs - 10.0).abs() < 1e-6);
         assert_eq!(p.state, PlaybackState::Finished);
         p.seek(2.0);
-        assert_eq!(p.state, PlaybackState::Paused, "seeking back from Finished un-finishes");
+        assert_eq!(
+            p.state,
+            PlaybackState::Paused,
+            "seeking back from Finished un-finishes"
+        );
         p.seek(-5.0);
         assert!((p.position_secs - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn non_finite_seek_target_does_not_corrupt_player_state() {
+        let mut player = VideoPlayer::new(asset());
+        player.play();
+        player.seek(3.0);
+        for target in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            player.seek(target);
+            assert_eq!(player.position_secs, 3.0);
+            assert_eq!(player.state, PlaybackState::Playing);
+        }
     }
 
     #[test]
@@ -438,15 +692,122 @@ mod tests {
         assert!(d.next_frame().unwrap().is_none(), "end of stream");
         d.seek(0.25).unwrap();
         let f = d.next_frame().unwrap().unwrap();
-        assert!((f.timestamp_secs - 0.3).abs() < 1e-6, "seek lands on first frame >= target");
+        assert!(
+            (f.timestamp_secs - 0.3).abs() < 1e-6,
+            "seek lands on first frame >= target"
+        );
         d.close();
         assert!(!d.is_open());
     }
 
     #[test]
+    fn playback_session_selects_frames_by_pts_and_tracks_transport() {
+        let frame = |value: u8, timestamp_secs: f32| VideoFrame {
+            rgba: vec![value, 0, 0, 255],
+            width: 1,
+            height: 1,
+            timestamp_secs,
+        };
+        let asset = VideoAsset::new("intro", "cutscenes/intro.mp4").unwrap();
+        let mut session = VideoPlaybackSession::new(
+            VideoPlayer::new(asset),
+            MockDecoder::with_frames(vec![frame(10, 0.0), frame(20, 0.5), frame(30, 1.0)]),
+        );
+
+        session.open().unwrap();
+        assert_eq!(session.player.duration_secs, 1.0);
+        assert_eq!(session.latest_frame().unwrap().rgba[0], 10);
+        session.play().unwrap();
+        session.step(0.49).unwrap();
+        assert_eq!(session.latest_frame().unwrap().rgba[0], 10);
+        session.step(0.02).unwrap();
+        assert_eq!(session.latest_frame().unwrap().rgba[0], 20);
+
+        session.pause();
+        session.step(0.3).unwrap();
+        assert_eq!(session.latest_frame().unwrap().rgba[0], 20);
+        session.seek(0.75).unwrap();
+        assert_eq!(session.latest_frame().unwrap().rgba[0], 20);
+        session.seek(1.0).unwrap();
+        assert_eq!(session.player.state, PlaybackState::Finished);
+        assert_eq!(session.latest_frame().unwrap().rgba[0], 30);
+        session.stop().unwrap();
+        assert_eq!(session.player.state, PlaybackState::Stopped);
+        assert_eq!(session.latest_frame().unwrap().rgba[0], 10);
+    }
+
+    #[test]
+    fn playback_session_loop_wrap_resets_frame_selection_to_playhead() {
+        let frame = |value: u8, timestamp_secs: f32| VideoFrame {
+            rgba: vec![value, 0, 0, 255],
+            width: 1,
+            height: 1,
+            timestamp_secs,
+        };
+        let asset = VideoAsset::new("loop", "cutscenes/loop.mp4")
+            .unwrap()
+            .with_loop(true);
+        let mut session = VideoPlaybackSession::new(
+            VideoPlayer::new(asset),
+            MockDecoder::with_frames(vec![frame(10, 0.0), frame(20, 0.5), frame(30, 1.0)]),
+        );
+        session.open().unwrap();
+        session.play().unwrap();
+        session.step(0.75).unwrap();
+        assert_eq!(session.latest_frame().unwrap().rgba[0], 20);
+        session.step(0.5).unwrap();
+        assert!((session.player.position_secs - 0.25).abs() < 1e-6);
+        assert_eq!(session.latest_frame().unwrap().rgba[0], 10);
+    }
+
+    #[test]
+    fn frame_with_unrepresentable_rgba_size_is_not_well_formed() {
+        let frame = VideoFrame {
+            rgba: Vec::new(),
+            width: u32::MAX,
+            height: u32::MAX,
+            timestamp_secs: 0.0,
+        };
+        assert_eq!(frame.checked_expected_len(), None);
+        assert!(!frame.is_well_formed());
+    }
+
+    #[test]
+    fn overflowing_finite_step_preserves_position_and_state() {
+        let mut player = VideoPlayer::new(asset());
+        player.play();
+        player.position_secs = f32::MAX;
+        let old_position = player.position_secs;
+        let old_state = player.state;
+
+        player.step(f32::MAX);
+
+        assert_eq!(player.position_secs, old_position);
+        assert_eq!(player.state, old_state);
+    }
+
+    #[test]
+    fn synthetic_decoder_preserves_sub_one_fps_timestamps() {
+        let decoder = MockDecoder::synthetic(3, 0.5);
+        assert_eq!(
+            decoder
+                .frames
+                .iter()
+                .map(|f| f.timestamp_secs)
+                .collect::<Vec<_>>(),
+            vec![0.0, 2.0, 4.0]
+        );
+        let fallback = MockDecoder::synthetic(2, 0.0);
+        assert_eq!(fallback.frames[1].timestamp_secs, 1.0);
+    }
+
+    #[test]
     fn missing_file_returns_clean_error() {
         // Strict mock: allow_missing=false rejects a path with no file.
-        let mut d = MockDecoder { allow_missing: false, ..MockDecoder::default() };
+        let mut d = MockDecoder {
+            allow_missing: false,
+            ..MockDecoder::default()
+        };
         assert!(matches!(
             d.open("cutscenes/does-not-exist.mp4"),
             Err(VideoError::FileNotFound(_))
@@ -456,12 +817,18 @@ mod tests {
             VideoAsset::new("x", "clip.avi"),
             Err(VideoError::UnsupportedFormat(_))
         ));
-        assert_eq!(VideoFormat::from_file_name("CLIP.WEBM").unwrap(), VideoFormat::Webm);
+        assert_eq!(
+            VideoFormat::from_file_name("CLIP.WEBM").unwrap(),
+            VideoFormat::Webm
+        );
     }
 
     #[test]
     fn volume_clamps_and_asset_serde_round_trips() {
-        let a = VideoAsset::new("intro", "cutscenes/intro.mp4").unwrap().with_volume(2.5).with_loop(true);
+        let a = VideoAsset::new("intro", "cutscenes/intro.mp4")
+            .unwrap()
+            .with_volume(2.5)
+            .with_loop(true);
         assert!((a.volume - 1.0).abs() < 1e-6, "volume clamps to 1.0");
         let mut p = VideoPlayer::new(a);
         p.set_volume(-1.0);
@@ -471,5 +838,43 @@ mod tests {
         assert_eq!(p.asset, back);
         let json = serde_json::to_string(&PlaybackState::Playing).unwrap();
         assert_eq!(json, "\"playing\"");
+    }
+
+    #[test]
+    fn deserialization_rejects_negative_asset_and_player_durations() {
+        let player = VideoPlayer::new(asset());
+
+        let mut bad_player = serde_json::to_value(&player).unwrap();
+        bad_player["duration_secs"] = serde_json::Value::from(-1.0);
+        assert!(serde_json::from_value::<VideoPlayer>(bad_player).is_err());
+
+        let mut bad_nested_asset = serde_json::to_value(&player).unwrap();
+        bad_nested_asset["asset"]["duration_secs"] = serde_json::Value::from(-1.0);
+        assert!(serde_json::from_value::<VideoPlayer>(bad_nested_asset).is_err());
+
+        let mut bad_asset = serde_json::to_value(asset()).unwrap();
+        bad_asset["duration_secs"] = serde_json::Value::from(-1.0);
+        assert!(serde_json::from_value::<VideoAsset>(bad_asset).is_err());
+    }
+
+    #[test]
+    fn asset_with_volume_sanitizes_nan_and_remains_serializable() {
+        let asset = VideoAsset::new("intro", "cutscenes/intro.mp4")
+            .unwrap()
+            .with_volume(f32::NAN);
+        assert_eq!(asset.volume, 0.0);
+        assert!(asset.volume.is_finite());
+        assert!((0.0..=1.0).contains(&asset.volume));
+        assert!(serde_json::to_string(&asset).is_ok());
+    }
+
+    #[test]
+    fn player_set_volume_sanitizes_nan_and_remains_serializable() {
+        let mut player = VideoPlayer::new(asset());
+        player.set_volume(f32::NAN);
+        assert_eq!(player.asset.volume, 0.0);
+        assert!(player.asset.volume.is_finite());
+        assert!((0.0..=1.0).contains(&player.asset.volume));
+        assert!(serde_json::to_string(&player.asset).is_ok());
     }
 }

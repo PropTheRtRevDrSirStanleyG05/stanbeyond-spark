@@ -153,6 +153,29 @@ as an event action — there is no audio system in v0.1, so a
 top-level `PLAY SOUND` outside an event block is an error.
 `STOP` halts the script; `END` does the same.
 
+## Screen-space drawing — DRAW RECT / DRAW CIRCLE / DRAW LINE / DRAW BEZIER
+
+Successful script runs can return bounded, temporary 2D drawing
+commands. Coordinates are screen pixels from the top-left; the Android
+viewport renderer displays them below opaque UI chrome and preserves
+the order of mixed rectangles, circles, lines, and curves. The desktop
+GPUI 2D/3D tabs also show a clipped 320×160 shapes-only preview, not a
+scene render.
+This is not an in-game frame callback.
+
+```basic
+DRAW RECT 12, 18, 80, 32, 0.1, 0.3, 0.8, 1.0
+DRAW CIRCLE 150, 48, 22, 0.95, 0.35, 0.2, 1.0
+DRAW LINE 12, 60, 92, 60, 2.0, 1.0, 0.8, 0.1, 1.0
+DRAW BEZIER 12, 80, 32, 60, 52, 100, 72, 80, 2.0, 0.9, 0.3, 0.2, 1.0
+```
+
+`DRAW BEZIER` takes start point, two control points, end point, stroke
+width, then linear RGBA. These statements produce the same command
+values as `draw_rect`, `draw_circle`, `draw_line`, and
+`draw_cubic_bezier` in Lua. See the full `STANBEYOND-BASIC.md` reference
+for argument bounds and host behavior.
+
 ## Controls — BIND, UNBIND, RESET CONTROLS
 
 ```basic

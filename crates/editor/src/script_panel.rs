@@ -220,6 +220,10 @@ pub const BASIC_KEYWORDS: &[&str] = &[
     "LIGHT",
     "CAMERA",
     "TEXT",
+    "DRAW",
+    "RECT",
+    "CIRCLE",
+    "LINE",
     "DIRECTIONAL",
     "POINT",
     "SPOT",
@@ -349,7 +353,7 @@ fn highlight_line(line: &str, keywords: &[&str], language: ScriptLanguage) -> Ve
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
-                    i += 2;
+                    i = (i + 2).min(bytes.len());
                     continue;
                 }
                 if bytes[i] == quote {
@@ -532,6 +536,19 @@ impl ScriptPanelState {
     /// The script currently open in the editor buffer, if any.
     pub fn open_script(&self) -> Option<&OpenScript> {
         self.open.as_ref()
+    }
+
+    /// Snapshot the open Lua or STANBEYOND Basic buffer for editor Play.
+    /// Unsaved edits are intentional; Wasm plugins cannot be opened here.
+    pub fn play_source(&self) -> Option<crate::PlayScriptSource> {
+        let open = self.open.as_ref()?;
+        match open.language {
+            ScriptLanguage::Lua | ScriptLanguage::Basic => Some(crate::PlayScriptSource {
+                language: open.language,
+                source: open.contents.clone(),
+            }),
+            ScriptLanguage::Wasm => None,
+        }
     }
 
     /// True when the open buffer has unsaved changes.
@@ -827,7 +844,9 @@ impl ScriptPanelState {
 
     /// Key of the open buffer, if a script is open.
     pub fn open_script_key(&self) -> Option<String> {
-        self.open.as_ref().map(|o| self.script_key_for_path(&o.path))
+        self.open
+            .as_ref()
+            .map(|o| self.script_key_for_path(&o.path))
     }
 
     /// Toggle the breakpoint on `line` (1-based) of the script
@@ -846,7 +865,12 @@ impl ScriptPanelState {
             set.insert(line);
             true
         };
-        if self.breakpoints.get(key).map(|b| b.is_empty()).unwrap_or(false) {
+        if self
+            .breakpoints
+            .get(key)
+            .map(|b| b.is_empty())
+            .unwrap_or(false)
+        {
             self.breakpoints.remove(key);
         }
         now_set
@@ -1031,7 +1055,9 @@ impl ScriptPanelState {
             name: name.to_string(),
             last_pause: None,
         };
-        let outcome = session.engine.debug_start(name, language, source, &breakpoints)?;
+        let outcome = session
+            .engine
+            .debug_start(name, language, source, &breakpoints)?;
         Ok(self.settle_debug(editor, session, outcome))
     }
 
@@ -1079,7 +1105,7 @@ impl ScriptPanelState {
             None => {
                 return Err(ScriptPanelError::Script(scripting::ScriptError::Debug(
                     "no debug session is paused — start one first".to_string(),
-                )))
+                )));
             }
         };
         let outcome = resume(&session.engine)?;
@@ -1114,9 +1140,9 @@ impl ScriptPanelState {
             }
             DebugOutcome::Finished => {
                 editor.scene = session.engine.scene();
+                editor.script_draw_commands = session.engine.take_draw_commands();
                 self.last_debug_logs = session.engine.logs();
-                self.debug_message =
-                    Some(format!("Debug finished — {} committed", session.name));
+                self.debug_message = Some(format!("Debug finished — {} committed", session.name));
                 // Session drops here: the run is over.
             }
             DebugOutcome::Failed(msg) => {
@@ -1148,7 +1174,7 @@ fn run_source(
                 logs: Vec::new(),
                 error: Some(e.to_string()),
                 scene_changed: false,
-            }
+            };
         }
     };
     let result = match language {
@@ -1164,6 +1190,7 @@ fn run_source(
     match result {
         Ok(()) => {
             let logs = engine.logs();
+            editor.script_draw_commands = engine.take_draw_commands();
             let after_scene = engine.scene();
             let after = serde_json::to_string(&after_scene).unwrap_or_default();
             let changed = after != before;
@@ -1206,12 +1233,13 @@ fn run_entry_via_loader(
                 logs: Vec::new(),
                 error: Some(e.to_string()),
                 scene_changed: false,
-            }
+            };
         }
     };
     match loader.run(&engine, entry) {
         Ok(()) => {
             let logs = engine.logs();
+            editor.script_draw_commands = engine.take_draw_commands();
             let after_scene = engine.scene();
             let after = serde_json::to_string(&after_scene).unwrap_or_default();
             let changed = after != before;
@@ -1261,20 +1289,33 @@ fn run_entries_shared(
         }
     };
     let mut runs = Vec::new();
+    let mut successful_draw_commands = Vec::new();
+    let mut had_success = false;
     for entry in entries {
         let before = serde_json::to_string(&engine.scene()).unwrap_or_default();
         let log_mark = engine.logs().len();
         let result = loader.run(&engine, entry);
+        let entry_draw_commands = engine.take_draw_commands();
+        let succeeded = result.is_ok();
+        if succeeded {
+            had_success = true;
+            let remaining =
+                scripting::MAX_SCRIPT_DRAW_COMMANDS.saturating_sub(successful_draw_commands.len());
+            successful_draw_commands.extend(entry_draw_commands.into_iter().take(remaining));
+        }
         let new_logs: Vec<String> = engine.logs().into_iter().skip(log_mark).collect();
         let after = serde_json::to_string(&engine.scene()).unwrap_or_default();
         runs.push(ScriptRun {
             name: entry.display_name().to_string(),
             language: entry.language,
-            ok: result.is_ok(),
+            ok: succeeded,
             logs: new_logs,
             error: result.err().map(|e| e.to_string()),
             scene_changed: after != before,
         });
+    }
+    if had_success {
+        editor.script_draw_commands = successful_draw_commands;
     }
     editor.scene = engine.scene();
     runs
@@ -1367,6 +1408,31 @@ mod tests {
     }
 
     #[test]
+    fn successful_entry_run_publishes_draw_commands() {
+        let dir = tmp_scripts_dir();
+        write(
+            &dir,
+            "entry.lua",
+            "draw_rect(3, 4, 5, 6, 0.2, 0.4, 0.6, 1)\ndraw_circle(20, 30, 4, 1, 0, 0, 1)\n",
+        );
+        let mut panel = ScriptPanelState::new(&dir);
+        let mut ed = editor();
+        let run = panel.run_entry(&mut ed, "entry").unwrap();
+        assert!(run.ok, "error: {:?}", run.error);
+        assert!(matches!(
+            ed.script_draw_commands.as_slice(),
+            [
+                scripting::ScriptDrawCommand::Rect { x: 3.0, .. },
+                scripting::ScriptDrawCommand::Circle {
+                    x: 20.0,
+                    radius: 4.0,
+                    ..
+                }
+            ]
+        ));
+    }
+
+    #[test]
     fn open_edit_save_round_trip() {
         let dir = tmp_scripts_dir();
         write(&dir, "hero.lua", "print(\"one\")\n");
@@ -1379,6 +1445,36 @@ mod tests {
         assert_eq!(saved, dir.join("hero.lua"));
         assert!(!panel.is_dirty());
         assert_eq!(std::fs::read_to_string(saved).unwrap(), "print(\"two\")\n");
+    }
+
+    #[test]
+    fn play_source_uses_the_open_unsaved_lua_or_basic_buffer() {
+        let dir = tmp_scripts_dir();
+        let mut panel = ScriptPanelState::new(&dir);
+        assert!(
+            panel.play_source().is_none(),
+            "no open script means physics-only Play"
+        );
+
+        let cases = [
+            (
+                ScriptLanguage::Lua,
+                "function on_start() end\nfunction on_update(dt) end",
+            ),
+            (
+                ScriptLanguage::Basic,
+                "FUNCTION on_start()\nENDFUNCTION\nFUNCTION on_update(dt)\nENDFUNCTION",
+            ),
+        ];
+        for (language, source) in cases {
+            panel
+                .open_generated("selected", language, "PRINT \"saved\"\n")
+                .unwrap();
+            panel.set_contents(source).unwrap();
+            let selected = panel.play_source().expect("Lua and Basic are Play sources");
+            assert_eq!(selected.language, language);
+            assert_eq!(selected.source, source, "Play uses the unsaved open buffer");
+        }
     }
 
     #[test]
@@ -1439,6 +1535,43 @@ mod tests {
             (10.0, 20.0, 0.0)
         );
         assert!(run.logs.iter().any(|l| l.contains("Hero placed")));
+    }
+
+    #[test]
+    fn lua_and_basic_runs_publish_equal_draw_output_only_on_success() {
+        let dir = tmp_scripts_dir();
+        let mut panel = ScriptPanelState::new(&dir);
+        panel.new_script("draw-lua", ScriptLanguage::Lua).unwrap();
+        panel
+            .set_contents(
+                "draw_rect(10, 20, 30, 40, 1, 0.5, 0, 1)\ndraw_circle(50, 60, 8, 0.2, 0.4, 0.8, 1)\ndraw_line(1, 2, 3, 4, 2, 0, 1, 0, 1)\ndraw_cubic_bezier(0, 0, 10, 0, 10, 10, 20, 10, 2, 0.5, 0.25, 1, 1)\n",
+            )
+            .unwrap();
+        let mut ed = editor();
+        let run = panel.run_open(&mut ed).unwrap();
+        assert!(run.ok, "error: {:?}", run.error);
+        let lua_output = ed.script_draw_commands.clone();
+        assert_eq!(lua_output.len(), 4);
+
+        panel
+            .new_script("draw-basic", ScriptLanguage::Basic)
+            .unwrap();
+        panel
+            .set_contents(
+                "DRAW RECT 10, 20, 30, 40, 1, 0.5, 0, 1\nDRAW CIRCLE 50, 60, 8, 0.2, 0.4, 0.8, 1\nDRAW LINE 1, 2, 3, 4, 2, 0, 1, 0, 1\nDRAW BEZIER 0, 0, 10, 0, 10, 10, 20, 10, 2, 0.5, 0.25, 1, 1\n",
+            )
+            .unwrap();
+        let run = panel.run_open(&mut ed).unwrap();
+        assert!(run.ok, "error: {:?}", run.error);
+        assert_eq!(ed.script_draw_commands, lua_output);
+
+        let committed = ed.script_draw_commands.clone();
+        panel
+            .set_contents("draw_circle(12, 12, 5, 1, 0, 0, 1)\nerror('fail after drawing')\n")
+            .unwrap();
+        let run = panel.run_open(&mut ed).unwrap();
+        assert!(!run.ok);
+        assert_eq!(ed.script_draw_commands, committed);
     }
 
     #[test]
@@ -1584,6 +1717,15 @@ mod tests {
     }
 
     #[test]
+    fn highlight_trailing_escape_keeps_span_within_line() {
+        let lines = highlight_source("print(\"unfinished\\", ScriptLanguage::Lua);
+        assert!(lines[0]
+            .spans
+            .iter()
+            .all(|span| span.start <= span.end && span.end <= lines[0].text.len()));
+    }
+
+    #[test]
     fn highlight_basic_marks_keywords_and_rem_comment() {
         let lines = highlight_source(
             "REM a comment\nLET score = 15 ; trailing\nPRINT \"You win!\"\n",
@@ -1635,6 +1777,34 @@ mod tests {
         let names: Vec<&str> = ed.scene.objects.iter().map(|o| o.name.as_str()).collect();
         assert!(names.contains(&"A") && names.contains(&"B"), "{names:?}");
         assert!(!names.contains(&"C"), "{names:?}");
+    }
+
+    #[test]
+    fn batch_draw_output_keeps_only_successful_entry_commands() {
+        let dir = tmp_scripts_dir();
+        write(&dir, "a_good.lua", "draw_rect(1, 2, 3, 4, 1, 0, 0, 1)\n");
+        write(
+            &dir,
+            "b_bad.lua",
+            "draw_line(1, 2, 3, 4, 2, 0, 1, 0, 1)\nerror('expected')\n",
+        );
+        write(&dir, "c_good.sb", "DRAW RECT 5, 6, 7, 8, 0, 1, 0, 1\n");
+        let mut panel = ScriptPanelState::new(&dir);
+        let mut ed = editor();
+        let runs = panel.run_all_enabled(&mut ed);
+        assert_eq!(runs.len(), 3);
+        assert!(runs[0].ok);
+        assert!(!runs[1].ok);
+        assert!(runs[2].ok);
+        assert_eq!(ed.script_draw_commands.len(), 2);
+        assert!(matches!(
+            ed.script_draw_commands[0],
+            scripting::ScriptDrawCommand::Rect { x: 1.0, .. }
+        ));
+        assert!(matches!(
+            ed.script_draw_commands[1],
+            scripting::ScriptDrawCommand::Rect { x: 5.0, .. }
+        ));
     }
 
     #[test]
@@ -1713,31 +1883,30 @@ mod tests {
         panel.new_script("spawn", ScriptLanguage::Lua).unwrap();
         panel
             .set_contents(
-                "local id = create_object(\"Hero\", \"sprite\", 10, 20, 0)\nprint(\"spawned \" .. id)\n",
+                "local id = create_object(\"Hero\", \"sprite\", 10, 20, 0)\ndraw_rect(1, 2, 3, 4, 1, 0, 0, 1)\nprint(\"spawned \" .. id)\n",
             )
             .unwrap();
-        panel.toggle_breakpoint_for_open(2).unwrap();
+        panel.toggle_breakpoint_for_open(3).unwrap();
         let mut ed = editor();
         let before = ed.scene.objects.len();
         let outcome = panel.debug_start_open(&mut ed).unwrap();
         let DebugOutcome::Paused(p) = outcome else {
-            panic!("expected pause at line 2, got {outcome:?}");
+            panic!("expected pause at line 3, got {outcome:?}");
         };
-        assert_eq!(p.line, 2);
+        assert_eq!(p.line, 3);
         assert_eq!(p.reason, scripting::PauseReason::Breakpoint);
         assert!(panel.debug_active());
         // Paused, not committed: the object exists only in the
         // scratch engine so far.
         assert_eq!(ed.scene.objects.len(), before);
-        assert!(panel
-            .debug_message()
-            .unwrap()
-            .contains("paused at line 2"));
+        assert!(ed.script_draw_commands.is_empty());
+        assert!(panel.debug_message().unwrap().contains("paused at line 3"));
         let outcome = panel.debug_continue(&mut ed).unwrap();
         assert!(matches!(outcome, DebugOutcome::Finished));
         assert!(!panel.debug_active());
         // Finished: the scene is committed back.
         assert_eq!(ed.scene.objects.len(), before + 1);
+        assert_eq!(ed.script_draw_commands.len(), 1);
         let hero = ed.scene.objects.iter().find(|o| o.name == "Hero").unwrap();
         assert_eq!((hero.position.x, hero.position.y), (10.0, 20.0));
         assert!(panel.debug_logs().iter().any(|l| l.contains("spawned")));
@@ -1782,7 +1951,10 @@ mod tests {
         // corrupted (`c` read as `4`); the in-hook snapshot must
         // read the true `3`.
         assert!(p.locals.iter().any(|l| l.name == "c" && l.value == "3"));
-        assert_eq!(panel.watch_values(), vec![("c".to_string(), "3".to_string())]);
+        assert_eq!(
+            panel.watch_values(),
+            vec![("c".to_string(), "3".to_string())]
+        );
         let outcome = panel.debug_continue(&mut ed).unwrap();
         assert!(matches!(outcome, DebugOutcome::Finished));
         assert!(panel.debug_logs().iter().any(|l| l.contains('3')));
@@ -1858,10 +2030,7 @@ mod tests {
         // Stopped: the partial run is discarded, scene untouched.
         assert_eq!(ed.scene.objects.len(), before);
         assert!(!ed.scene.objects.iter().any(|o| o.name == "Hero"));
-        assert!(panel
-            .debug_message()
-            .unwrap()
-            .contains("discarded"));
+        assert!(panel.debug_message().unwrap().contains("discarded"));
     }
 
     #[test]

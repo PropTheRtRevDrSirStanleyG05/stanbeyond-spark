@@ -29,8 +29,8 @@ pub mod tween;
 
 pub use particle::{Emitter, EmitterParams, EmitterShape, Particle};
 pub use skeletal::{
-    AnimLoop, BonePose, Channel, ChannelProperty, GltfSkeleton, Keyframe, SkeletalAnimation,
-    SkeletalClip, SkeletalError, clips_from_imported_model, load_gltf_skeleton,
+    clips_from_imported_model, load_gltf_skeleton, AnimLoop, BonePose, Channel, ChannelProperty,
+    GltfSkeleton, Keyframe, SegmentInterpolation, SkeletalAnimation, SkeletalClip, SkeletalError,
 };
 pub use sprite::{SpriteAnimation, SpriteLoop};
 pub use tween::{Easing, LoopMode, Tween, TweenProperty};

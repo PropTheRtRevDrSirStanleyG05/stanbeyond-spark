@@ -15,7 +15,7 @@
 //!   as one datagram; see `wire::split_snapshot`).
 //! 3. The joiner holds the snapshot as a **pending offer**:
 //!    its local project is untouched. The panel shows the host's
-//!    project name + object count and asks.
+//!    name, project name, and object count and asks.
 //! 4. `accept_join()` replaces the local project with the snapshot
 //!    and sends `Joined`; `decline_join()` discards the offer, sends
 //!    `Bye`, and the local project is untouched.
@@ -32,7 +32,7 @@
 //! the user accepts.
 
 use crate::doc::{CollabDoc, OpOutcome};
-use crate::op::{Op, OpKind};
+use crate::op::{validate_op, Op, OpKind};
 use crate::presence::{PeerPresence, PresenceList};
 use crate::wire::{split_snapshot, CollabMessage, MAX_SNAPSHOT_BYTES, OP_REDUNDANCY};
 use engine_core::Project;
@@ -72,6 +72,9 @@ pub struct SessionStats {
     pub ops_rejected: u64,
 }
 
+/// Bound pre-readiness buffering while avoiding silent document divergence.
+const MAX_BUFFERED_OPS: usize = 1000;
+
 /// Suggest a unique peer id for a display name: the name plus the
 /// process id and a nanosecond timestamp, so two editors both
 /// calling themselves "Stanley" still get distinct op origins
@@ -94,6 +97,7 @@ pub fn suggest_peer_id(name: &str) -> String {
 struct IncomingSnapshot {
     transfer_id: u64,
     total: u32,
+    total_bytes: usize,
     chunks: HashMap<u32, String>,
 }
 
@@ -110,6 +114,9 @@ pub struct CollabSession {
     /// the snapshot. Ops flow only when this is true.
     peer_ready: bool,
     pending_join: Option<PendingJoin>,
+    /// Host display name from JoinAck, which may arrive before or after
+    /// the chunked snapshot is assembled.
+    pending_host_name: Option<String>,
     buffered_ops: Vec<Op>,
     presence: PresenceList,
     stats: SessionStats,
@@ -139,6 +146,7 @@ impl CollabSession {
             connected: false,
             peer_ready: false,
             pending_join: None,
+            pending_host_name: None,
             buffered_ops: Vec::new(),
             presence: PresenceList::new(),
             stats: SessionStats::default(),
@@ -269,11 +277,13 @@ impl CollabSession {
     }
 
     /// Make a local edit and send it to the peer (when connected
-    /// and ready). The edit applies locally even when offline —
-    /// a local edit is a local edit first. Returns the stamped op.
+    /// and eligible to receive it). A host may send while the joiner
+    /// is deciding; the joiner buffers those ops until accepting the
+    /// snapshot. The edit applies locally even when offline — a local
+    /// edit is a local edit first. Returns the stamped op.
     pub fn send_op(&mut self, kind: OpKind) -> Result<Op, String> {
         let op = self.doc.local_op(kind)?;
-        if self.connected && self.peer_ready {
+        if self.connected && (self.peer_ready || self.role == Role::Host) {
             self.stats.ops_sent += 1;
             let msg = CollabMessage::Op { op: op.clone() };
             for _ in 0..OP_REDUNDANCY {
@@ -323,6 +333,7 @@ impl CollabSession {
     /// `Bye`, disconnect. The local project is untouched.
     pub fn decline_join(&mut self) {
         self.pending_join = None;
+        self.pending_host_name = None;
         self.buffered_ops.clear();
         self.send_message(&CollabMessage::Bye {
             peer_id: self.doc.peer_id().to_string(),
@@ -342,6 +353,7 @@ impl CollabSession {
         self.peer_ready = false;
         self.peer = None;
         self.pending_join = None;
+        self.pending_host_name = None;
         self.buffered_ops.clear();
     }
 
@@ -439,9 +451,14 @@ impl CollabSession {
                 });
                 self.send_snapshot();
             }
-            CollabMessage::JoinAck { .. } => {
-                if self.role == Role::Joiner {
+            CollabMessage::JoinAck { host_name, .. } => {
+                if self.role == Role::Joiner && Some(from) == self.peer {
                     self.connected = true;
+                    if let Some(offer) = &mut self.pending_join {
+                        offer.host_name = host_name;
+                    } else if !self.peer_ready {
+                        self.pending_host_name = Some(host_name);
+                    }
                 }
             }
             CollabMessage::SnapshotStart {
@@ -474,6 +491,7 @@ impl CollabSession {
                     self.snapshot_incoming = Some(IncomingSnapshot {
                         transfer_id,
                         total: total_chunks,
+                        total_bytes,
                         chunks: HashMap::new(),
                     });
                 }
@@ -500,6 +518,19 @@ impl CollabSession {
                     self.stats.messages_rejected += 1;
                     return;
                 }
+                let buffered_bytes: usize = incoming
+                    .chunks
+                    .iter()
+                    .filter(|(chunk_index, _)| **chunk_index != index)
+                    .map(|(_, chunk)| chunk.len())
+                    .sum();
+                if chunk.len() > incoming.total_bytes.saturating_sub(buffered_bytes) {
+                    self.stats.messages_rejected += 1;
+                    self.last_error =
+                        Some("snapshot chunks exceed declared byte count".to_string());
+                    self.snapshot_incoming = None;
+                    return;
+                }
                 incoming.chunks.insert(index, chunk);
                 if incoming.chunks.len() as u32 == incoming.total {
                     let incoming = self.snapshot_incoming.take().unwrap();
@@ -509,13 +540,10 @@ impl CollabSession {
                     }
                     match Project::from_json(&project_json) {
                         Ok(project) => {
-                            let object_count = project
-                                .scenes
-                                .first()
-                                .map(|s| s.objects.len())
-                                .unwrap_or(0);
+                            let object_count =
+                                project.scenes.first().map(|s| s.objects.len()).unwrap_or(0);
                             self.pending_join = Some(PendingJoin {
-                                host_name: String::new(),
+                                host_name: self.pending_host_name.take().unwrap_or_default(),
                                 project_name: project.name.clone(),
                                 object_count,
                                 project,
@@ -523,8 +551,7 @@ impl CollabSession {
                         }
                         Err(e) => {
                             self.stats.messages_rejected += 1;
-                            self.last_error =
-                                Some(format!("snapshot parse failed: {e}"));
+                            self.last_error = Some(format!("snapshot parse failed: {e}"));
                         }
                     }
                 }
@@ -535,12 +562,33 @@ impl CollabSession {
                 }
                 self.stats.ops_received += 1;
                 if !self.peer_ready {
-                    // Not ready yet (host: no Joined; joiner: no
-                    // accept): buffer in arrival order. The cap
-                    // keeps a runaway peer from growing this
-                    // without bound; oldest buffered op drops.
-                    if self.buffered_ops.len() >= 1000 {
-                        self.buffered_ops.remove(0);
+                    if let Err(error) = validate_op(&op) {
+                        self.stats.ops_rejected += 1;
+                        self.last_error = Some(format!(
+                            "invalid operation received before the peer was ready: {error}"
+                        ));
+                        return;
+                    }
+                    // Retransmitted UDP copies must not consume the
+                    // bounded queue more than once.
+                    if self
+                        .buffered_ops
+                        .iter()
+                        .any(|buffered| buffered.origin == op.origin && buffered.seq == op.seq)
+                    {
+                        self.stats.ops_superseded += 1;
+                        return;
+                    }
+                    // Never silently discard an accepted edit: if the
+                    // bounded queue fills, stop this session and
+                    // surface the need to reconnect/resynchronize.
+                    if self.buffered_ops.len() >= MAX_BUFFERED_OPS {
+                        self.stats.ops_rejected += 1;
+                        self.last_error = Some(format!(
+                            "too many operations arrived before the peer was ready (limit {MAX_BUFFERED_OPS}); session stopped to prevent divergent documents"
+                        ));
+                        self.stop();
+                        return;
                     }
                     self.buffered_ops.push(op);
                     return;
@@ -596,7 +644,7 @@ impl CollabSession {
             OpOutcome::Applied => self.stats.ops_applied += 1,
             OpOutcome::Superseded => self.stats.ops_superseded += 1,
             OpOutcome::Rejected => self.stats.ops_rejected += 1,
-            OpOutcome::Duplicate => {}
+            OpOutcome::Pending | OpOutcome::Duplicate => {}
         }
     }
 }
@@ -609,10 +657,7 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
 
-    fn handshake(
-        host: &mut CollabSession,
-        join: &mut CollabSession,
-    ) {
+    fn handshake(host: &mut CollabSession, join: &mut CollabSession) {
         for _ in 0..2000 {
             let hc = host.pump_handshake();
             let jc = join.pump_handshake();
@@ -636,20 +681,133 @@ mod tests {
         let host_doc = CollabDoc::example(suggest_peer_id("alice"));
         let mut host = CollabSession::host(host_doc, "Alice", "127.0.0.1:0").unwrap();
         let host_addr = host.local_addr().unwrap();
-        let join_doc = CollabDoc::new(
-            Project::new("My Own Game"),
-            suggest_peer_id("bob"),
-        );
+        let join_doc = CollabDoc::new(Project::new("My Own Game"), suggest_peer_id("bob"));
         let mut join = CollabSession::join(join_doc, "Bob", host_addr).unwrap();
         handshake(&mut host, &mut join);
         // The offer describes the host project; the local project
         // is still the joiner's own.
         let offer = join.pending_join().unwrap();
+        assert_eq!(offer.host_name, "Alice");
         assert_eq!(offer.project_name, "Collab Game");
         assert_eq!(offer.object_count, 2);
         assert_eq!(join.doc().project().name, "My Own Game");
         assert!(!join.is_peer_ready());
         assert!(!host.is_peer_ready());
+    }
+
+    #[test]
+    fn pre_ready_ops_dedupe_and_stop_on_overflow() {
+        let host_addr = "127.0.0.1:9".parse().unwrap();
+        let mut join = CollabSession::join(
+            CollabDoc::new(Project::new("Local"), "joiner"),
+            "Joiner",
+            host_addr,
+        )
+        .unwrap();
+        join.handle_message(
+            CollabMessage::JoinAck {
+                host_name: "Host".into(),
+                project_name: "Remote".into(),
+                object_count: 0,
+            },
+            host_addr,
+        );
+        assert!(join.is_connected());
+
+        let make_op = |seq: u64| Op {
+            seq,
+            lamport: seq,
+            origin: "host".into(),
+            kind: OpKind::MoveObject {
+                id: "obj-coin".into(),
+                position: Vec3::new(seq as f32, 0.0, 0.0),
+            },
+        };
+        let first = make_op(1);
+        for _ in 0..OP_REDUNDANCY {
+            join.handle_message(CollabMessage::Op { op: first.clone() }, host_addr);
+        }
+        assert_eq!(join.buffered_ops.len(), 1);
+        assert_eq!(join.stats().ops_superseded, (OP_REDUNDANCY - 1) as u64);
+
+        for seq in 2..=MAX_BUFFERED_OPS as u64 {
+            join.handle_message(CollabMessage::Op { op: make_op(seq) }, host_addr);
+        }
+        assert_eq!(join.buffered_ops.len(), MAX_BUFFERED_OPS);
+        join.handle_message(
+            CollabMessage::Op {
+                op: make_op(MAX_BUFFERED_OPS as u64 + 1),
+            },
+            host_addr,
+        );
+
+        assert!(!join.is_connected());
+        assert!(join.buffered_ops.is_empty());
+        assert!(join
+            .last_error()
+            .is_some_and(|error| error.contains("session stopped")));
+        assert_eq!(join.stats().ops_rejected, 1);
+    }
+
+    #[test]
+    fn invalid_pre_ready_op_does_not_suppress_valid_retransmission() {
+        let host_addr = "127.0.0.1:9".parse().unwrap();
+        let mut join = CollabSession::join(
+            CollabDoc::new(Project::new("Local"), "joiner"),
+            "Joiner",
+            host_addr,
+        )
+        .unwrap();
+        join.handle_message(
+            CollabMessage::JoinAck {
+                host_name: "Host".into(),
+                project_name: "Remote".into(),
+                object_count: 0,
+            },
+            host_addr,
+        );
+        let project = CollabDoc::example("host").project().clone();
+        let object_count = project.scenes[0].objects.len();
+        join.pending_join = Some(PendingJoin {
+            host_name: "Host".into(),
+            project_name: project.name.clone(),
+            object_count,
+            project,
+        });
+
+        let invalid = Op {
+            seq: 1,
+            lamport: 1,
+            origin: "host".into(),
+            kind: OpKind::SetProperty {
+                id: "obj-coin".into(),
+                field: "not-a-field".into(),
+                value: json!(true),
+            },
+        };
+        let valid = Op {
+            seq: 1,
+            lamport: 1,
+            origin: "host".into(),
+            kind: OpKind::MoveObject {
+                id: "obj-coin".into(),
+                position: Vec3::new(9.0, 0.0, 0.0),
+            },
+        };
+        join.handle_message(CollabMessage::Op { op: invalid }, host_addr);
+        join.handle_message(CollabMessage::Op { op: valid }, host_addr);
+        join.accept_join().unwrap();
+
+        let coin = join
+            .doc()
+            .scene()
+            .objects
+            .iter()
+            .find(|object| object.id == "obj-coin")
+            .unwrap();
+        assert_eq!(coin.position.x, 9.0);
+        assert_eq!(join.stats().ops_applied, 1);
+        assert_eq!(join.stats().ops_rejected, 1);
     }
 
     #[test]
@@ -668,9 +826,34 @@ mod tests {
         )
         .unwrap();
         handshake(&mut host, &mut join);
+
+        // Host edits after the snapshot offer reaches the joiner but
+        // before acceptance must be buffered and applied after it.
+        host.send_op(OpKind::MoveObject {
+            id: "obj-coin".to_string(),
+            position: Vec3::new(4.0, 1.0, 0.0),
+        })
+        .unwrap();
+        join.pump_for(Duration::from_millis(100));
+        assert_eq!(
+            join.stats().ops_applied,
+            0,
+            "pre-accept edits stay buffered"
+        );
         join.accept_join().unwrap();
         assert!(join.is_peer_ready());
         assert_eq!(join.doc().project().name, "Collab Game");
+        let coin = join
+            .doc()
+            .scene()
+            .objects
+            .iter()
+            .find(|o| o.id == "obj-coin")
+            .unwrap();
+        assert_eq!(
+            coin.position.x, 4.0,
+            "the buffered host edit must follow the snapshot"
+        );
         // The host learns the joiner is ready.
         host.pump_for(Duration::from_millis(200));
         assert!(host.is_peer_ready());
@@ -689,7 +872,7 @@ mod tests {
             .find(|o| o.id == "obj-coin")
             .unwrap();
         assert_eq!(coin.position.x, 5.0);
-        assert_eq!(join.stats().ops_applied, 1);
+        assert_eq!(join.stats().ops_applied, 2);
     }
 
     #[test]
@@ -797,5 +980,46 @@ mod tests {
         .unwrap();
         join.pump_for(Duration::from_millis(300));
         assert_eq!(join.stats().ops_applied, 1);
+    }
+
+    #[test]
+    fn snapshot_reassembly_rejects_chunks_exceeding_declared_size() {
+        let mut join = CollabSession::join(
+            CollabDoc::new(Project::new("Local"), "bob"),
+            "Bob",
+            "127.0.0.1:9".parse().unwrap(),
+        )
+        .unwrap();
+        let peer = join.peer.unwrap();
+        join.handle_message(
+            CollabMessage::SnapshotStart {
+                transfer_id: 7,
+                total_chunks: 2,
+                total_bytes: 1,
+            },
+            peer,
+        );
+        join.handle_message(
+            CollabMessage::SnapshotChunk {
+                transfer_id: 7,
+                index: 0,
+                total: 2,
+                chunk: "a".to_string(),
+            },
+            peer,
+        );
+        assert!(join.snapshot_incoming.is_some());
+        join.handle_message(
+            CollabMessage::SnapshotChunk {
+                transfer_id: 7,
+                index: 1,
+                total: 2,
+                chunk: "b".to_string(),
+            },
+            peer,
+        );
+        assert!(join.snapshot_incoming.is_none());
+        assert!(join.pending_join.is_none());
+        assert_eq!(join.stats.messages_rejected, 1);
     }
 }

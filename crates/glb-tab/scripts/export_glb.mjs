@@ -4,13 +4,12 @@
 //   export function createScene(THREE) { ... return scene; }
 // The runner imports it, runs GLTFExporter in binary mode, writes a .glb.
 //
-// Usage (from a directory where `three` is installed):
+// Usage (with `three` installed in crates/glb-tab; caller cwd is irrelevant):
 //   npm install three
 //   node export_glb.mjs <code.mjs> <out.glb>
 //
-// `three` must be resolvable from the runner's directory: the runner
-// imports 'three' and 'three/addons/exporters/GLTFExporter.js', so run
-// it from a directory containing node_modules/three, or set NODE_PATH.
+// ESM resolves `three` from this script's package, independent of the
+// caller's working directory (the editor can invoke it from another crate).
 // This is a Node-only step: it needs no browser, no GPU, no DOM.
 // GLTFExporter in recent three versions runs in plain Node for
 // geometry/material-only scenes (no textures fetched from URLs).

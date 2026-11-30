@@ -145,6 +145,94 @@ impl BakeParams {
     }
 }
 
+fn validate_scene(scene: &StaticScene) -> Result<(), LightmapError> {
+    let finite = |values: &[f32], field: &str| {
+        if values.iter().all(|value| value.is_finite()) {
+            Ok(())
+        } else {
+            Err(LightmapError::InvalidParams(format!(
+                "scene {field} must contain only finite values"
+            )))
+        }
+    };
+    for mesh in &scene.meshes {
+        finite(&mesh.center, "mesh center")?;
+        finite(&mesh.size, "mesh size")?;
+        if mesh.size.iter().any(|component| *component <= 0.0) {
+            return Err(LightmapError::InvalidParams(format!(
+                "mesh size components must be positive, got {:?}",
+                mesh.size
+            )));
+        }
+        finite(&mesh.albedo, "mesh albedo")?;
+        if mesh
+            .albedo
+            .iter()
+            .any(|component| !(0.0..=1.0).contains(component))
+        {
+            return Err(LightmapError::InvalidParams(format!(
+                "mesh albedo must be within linear RGB range 0.0..=1.0, got {:?}",
+                mesh.albedo
+            )));
+        }
+    }
+    for light in &scene.lights {
+        match light {
+            Light::Point {
+                position,
+                color,
+                intensity,
+            } => {
+                finite(position, "light position")?;
+                finite(color, "light color")?;
+                finite(&[*intensity], "light intensity")?;
+                if *intensity < 0.0 {
+                    return Err(LightmapError::InvalidParams(
+                        "light intensity must be non-negative".into(),
+                    ));
+                }
+            }
+            Light::Directional {
+                direction,
+                color,
+                intensity,
+            } => {
+                finite(direction, "light direction")?;
+                finite(color, "light color")?;
+                finite(&[*intensity], "light intensity")?;
+                if *intensity < 0.0 {
+                    return Err(LightmapError::InvalidParams(
+                        "light intensity must be non-negative".into(),
+                    ));
+                }
+            }
+            Light::Spot {
+                position,
+                direction,
+                color,
+                intensity,
+                cone_cos,
+            } => {
+                finite(position, "light position")?;
+                finite(direction, "light direction")?;
+                finite(color, "light color")?;
+                finite(&[*intensity, *cone_cos], "spot light parameters")?;
+                if *intensity < 0.0 {
+                    return Err(LightmapError::InvalidParams(
+                        "light intensity must be non-negative".into(),
+                    ));
+                }
+                if !(-1.0..=1.0).contains(cone_cos) {
+                    return Err(LightmapError::InvalidParams(format!(
+                        "spot light cone cosine must be within -1.0..=1.0, got {cone_cos}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One baked texture: raw RGBA8 bytes, row-major, plus the UV rect the
 /// mesh's top face maps into (here always the full texture).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -199,7 +287,9 @@ impl LightmapAtlas {
 fn lcg(seed: u64) -> impl Iterator<Item = f32> {
     let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     std::iter::from_fn(move || {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         Some(((state >> 40) as f32) / ((1u64 << 24) as f32))
     })
 }
@@ -232,7 +322,13 @@ fn len(a: [f32; 3]) -> f32 {
 
 /// Direct irradiance at `point` (normal +Y) from one light, averaged
 /// over `samples` jittered directions. Returns linear RGB.
-fn direct_light(light: &Light, point: [f32; 3], albedo: [f32; 3], samples: u32, seed: u64) -> [f32; 3] {
+fn direct_light(
+    light: &Light,
+    point: [f32; 3],
+    albedo: [f32; 3],
+    samples: u32,
+    seed: u64,
+) -> [f32; 3] {
     let normal = [0.0f32, 1.0, 0.0];
     let mut acc = [0.0f32; 3];
     let mut rng = lcg(seed);
@@ -247,13 +343,26 @@ fn direct_light(light: &Light, point: [f32; 3], albedo: [f32; 3], samples: u32, 
             Light::Point { position, .. } => {
                 let d = sub(*position, point);
                 let dist = len(d).max(0.001);
-                ([d[0] / dist, d[1] / dist, d[2] / dist], 1.0 / (1.0 + dist * dist), 1.0)
+                (
+                    [d[0] / dist, d[1] / dist, d[2] / dist],
+                    1.0 / (1.0 + dist * dist),
+                    1.0,
+                )
             }
             Light::Directional { direction, .. } => {
                 let l = len(*direction).max(0.001);
-                ([-direction[0] / l, -direction[1] / l, -direction[2] / l], 1.0, 1.0)
+                (
+                    [-direction[0] / l, -direction[1] / l, -direction[2] / l],
+                    1.0,
+                    1.0,
+                )
             }
-            Light::Spot { position, direction, cone_cos, .. } => {
+            Light::Spot {
+                position,
+                direction,
+                cone_cos,
+                ..
+            } => {
                 let d = sub(*position, point);
                 let dist = len(d).max(0.001);
                 let to_l = [d[0] / dist, d[1] / dist, d[2] / dist];
@@ -278,9 +387,15 @@ fn direct_light(light: &Light, point: [f32; 3], albedo: [f32; 3], samples: u32, 
         let l_dir = [l_dir[0] / l_len, l_dir[1] / l_len, l_dir[2] / l_len];
         let ndl = dot(normal, l_dir).max(0.0);
         let (color, intensity) = match light {
-            Light::Point { color, intensity, .. }
-            | Light::Directional { color, intensity, .. }
-            | Light::Spot { color, intensity, .. } => (*color, *intensity),
+            Light::Point {
+                color, intensity, ..
+            }
+            | Light::Directional {
+                color, intensity, ..
+            }
+            | Light::Spot {
+                color, intensity, ..
+            } => (*color, *intensity),
         };
         for c in 0..3 {
             acc[c] += albedo[c] * color[c] * intensity * ndl * atten * cone;
@@ -294,15 +409,26 @@ fn direct_light(light: &Light, point: [f32; 3], albedo: [f32; 3], samples: u32, 
 /// deterministic — the same input always produces identical bytes.
 pub fn bake(scene: &StaticScene, params: &BakeParams) -> Result<LightmapAtlas, LightmapError> {
     params.validate()?;
+    validate_scene(scene)?;
     let res = params.resolution;
     // Scene-wide mean direct irradiance, for the bounce approximation:
     // average the direct term at every mesh centre first.
     let mut mean_direct = [0.0f32; 3];
     let mut count = 0usize;
     for mesh in &scene.meshes {
-        let top = [mesh.center[0], mesh.center[1] + mesh.size[1] / 2.0, mesh.center[2]];
+        let top = [
+            mesh.center[0],
+            mesh.center[1] + mesh.size[1] / 2.0,
+            mesh.center[2],
+        ];
         for (i, light) in scene.lights.iter().enumerate() {
-            let d = direct_light(light, top, mesh.albedo, params.samples, (i as u64) * 7919 + 13);
+            let d = direct_light(
+                light,
+                top,
+                mesh.albedo,
+                params.samples,
+                (i as u64) * 7919 + 13,
+            );
             for c in 0..3 {
                 mean_direct[c] += d[c];
             }
@@ -502,5 +628,100 @@ mod tests {
         let res = t.width;
         assert!((brightness(t, res / 2, res / 2) - brightness(t, 0, 0)).abs() < 0.05);
         assert!(brightness(t, 0, 0) > brightness(tex, 0, 0));
+    }
+
+    #[test]
+    fn bake_rejects_non_finite_directional_intensity() {
+        let (mut scene, params) = one_light_one_plane();
+        scene.lights = vec![Light::Directional {
+            direction: [0.0, -1.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: f32::NAN,
+        }];
+        assert!(bake(&scene, &params).is_err());
+    }
+
+    #[test]
+    fn bake_rejects_negative_light_intensity() {
+        let (mut scene, params) = one_light_one_plane();
+        scene.lights = vec![Light::Directional {
+            direction: [0.0, -1.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: -1.0,
+        }];
+        assert!(matches!(
+            bake(&scene, &params),
+            Err(LightmapError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
+    fn bake_rejects_non_finite_mesh_coordinate() {
+        let (mut scene, params) = one_light_one_plane();
+        scene.meshes[0].center[0] = f32::INFINITY;
+        assert!(bake(&scene, &params).is_err());
+    }
+
+    #[test]
+    fn bake_rejects_non_positive_mesh_dimensions() {
+        for size in [[0.0, 0.1, 1.0], [-2.0, 0.0, 1.0], [1.0, -0.1, 1.0]] {
+            let (mut scene, params) = one_light_one_plane();
+            scene.meshes[0].size = size;
+            assert!(
+                matches!(bake(&scene, &params), Err(LightmapError::InvalidParams(_))),
+                "mesh dimensions {size:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn bake_rejects_mesh_albedo_outside_linear_rgb_range() {
+        for albedo_component in [-0.01, 1.01] {
+            let (mut scene, params) = one_light_one_plane();
+            scene.meshes[0].albedo[0] = albedo_component;
+
+            assert!(
+                bake(&scene, &params).is_err(),
+                "out-of-range albedo component {albedo_component} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn spot_cone_cosine_accepts_physical_range_endpoints() {
+        for cone_cos in [-1.0, 1.0] {
+            let (mut scene, params) = one_light_one_plane();
+            scene.lights = vec![Light::Spot {
+                position: [0.0, 5.0, 0.0],
+                direction: [0.0, -1.0, 0.0],
+                color: [1.0, 1.0, 1.0],
+                intensity: 1.0,
+                cone_cos,
+            }];
+
+            assert!(
+                bake(&scene, &params).is_ok(),
+                "cone cosine {cone_cos} should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn spot_cone_cosine_rejects_values_outside_physical_range() {
+        for cone_cos in [-1.000_001, 1.000_001] {
+            let (mut scene, params) = one_light_one_plane();
+            scene.lights = vec![Light::Spot {
+                position: [0.0, 5.0, 0.0],
+                direction: [0.0, -1.0, 0.0],
+                color: [1.0, 1.0, 1.0],
+                intensity: 1.0,
+                cone_cos,
+            }];
+
+            assert!(
+                matches!(bake(&scene, &params), Err(LightmapError::InvalidParams(_))),
+                "out-of-range cone cosine {cone_cos} must be rejected as invalid params"
+            );
+        }
     }
 }

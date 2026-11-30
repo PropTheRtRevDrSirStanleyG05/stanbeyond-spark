@@ -28,7 +28,10 @@ use vr_xr::session::{BackendChoice, VrConfig, VrSession};
 type PfnGetInstanceProcAddr = xr::sys::platform::VkGetInstanceProcAddr;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let want_frames: u64 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(5);
+    let want_frames: u64 = std::env::args()
+        .nth(1)
+        .and_then(|a| a.parse().ok())
+        .unwrap_or(5);
 
     // --- Vulkan loader (ash) ---------------------------------------
     let ash_entry = unsafe { ash::Entry::load()? };
@@ -45,7 +48,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // --- OpenXR instance (enable2) ---------------------------------
     let xr_entry = unsafe { xr::Entry::load()? };
     let supported = xr_entry.enumerate_extensions()?;
-    println!("khr_vulkan_enable2 supported: {}", supported.khr_vulkan_enable2);
+    println!(
+        "khr_vulkan_enable2 supported: {}",
+        supported.khr_vulkan_enable2
+    );
     let mut extensions = xr::ExtensionSet::default();
     extensions.khr_vulkan_enable2 = true;
     let instance = xr_entry.create_instance(
@@ -120,10 +126,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let queue_info = ash::vk::DeviceQueueCreateInfo::default()
         .queue_family_index(queue_family_index)
         .queue_priorities(&queue_priority);
-    let device_info = ash::vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&queue_info));
+    let device_info =
+        ash::vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&queue_info));
     let vk_device = unsafe {
         instance
-            .create_vulkan_device(system, pfn, vk_physical, &device_info as *const _ as *const c_void)?
+            .create_vulkan_device(
+                system,
+                pfn,
+                vk_physical,
+                &device_info as *const _ as *const c_void,
+            )?
             .map_err(|code| format!("xrCreateVulkanDeviceKHR failed: VkResult {code}"))?
     };
     println!("VkDevice created: {:p}", vk_device);
@@ -145,7 +157,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         queue_index: 0,
     });
     let mut session = VrSession::with_backend(
-        VrConfig { enabled: true, backend: BackendChoice::Headset, ..VrConfig::default() },
+        VrConfig {
+            enabled: true,
+            backend: BackendChoice::Headset,
+            ..VrConfig::default()
+        },
         Box::new(backend),
     )?;
     let info = session.probe().clone();
@@ -173,10 +189,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             physics: Default::default(),
             behaviours: Default::default(),
             light: None,
+            camera_settings: Some(Default::default()),
             material: Default::default(),
             auto_collider: Default::default(),
         }],
         events: vec![],
+        active_camera_id: Some("cam".to_string()),
         background: [0.0; 3],
         lighting_quality: Default::default(),
         frame_gen: Default::default(),
@@ -214,7 +232,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     session.stop();
-    let cam = scene.objects.iter().find(|o| o.id == "cam").expect("camera object");
+    let cam = scene
+        .objects
+        .iter()
+        .find(|o| o.id == "cam")
+        .expect("camera object");
     println!(
         "scene camera after {} frames: pos=({:.4},{:.4},{:.4}) rot=({:.4},{:.4},{:.4}) — the runtime head pose is driving the scene camera",
         got, cam.position.x, cam.position.y, cam.position.z, cam.rotation.x, cam.rotation.y, cam.rotation.z

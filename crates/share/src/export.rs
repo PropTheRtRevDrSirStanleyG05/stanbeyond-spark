@@ -47,7 +47,11 @@ pub fn verify_bundle(dir: &Path) -> ShareResult<BundleInfo> {
 }
 
 fn file_bytes(path: &Path, what: &str) -> ShareResult<u64> {
-    match std::fs::metadata(path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(ShareError::ExportFailed(format!(
+            "{what} is a symlink: {}",
+            path.display()
+        ))),
         Ok(m) if m.is_file() && m.len() > 0 => Ok(m.len()),
         Ok(m) if m.is_file() => Err(ShareError::ExportFailed(format!(
             "{what} is empty: {}",
@@ -169,19 +173,55 @@ pub(crate) mod tests {
         let dir = s.path.join("html");
         std::fs::create_dir_all(dir.join("pkg")).unwrap();
         // Neither file present.
-        assert!(matches!(verify_bundle(&dir), Err(ShareError::ExportFailed(_))));
+        assert!(matches!(
+            verify_bundle(&dir),
+            Err(ShareError::ExportFailed(_))
+        ));
         // Only the loader page.
         std::fs::write(dir.join(LOADER_PAGE), "<html/>").unwrap();
         let err = verify_bundle(&dir).unwrap_err().to_string();
-        assert!(err.contains(WASM_REL_PATH), "error must name the missing WASM");
+        assert!(
+            err.contains(WASM_REL_PATH),
+            "error must name the missing WASM"
+        );
         // Empty WASM.
         std::fs::write(dir.join(WASM_REL_PATH), b"").unwrap();
-        assert!(matches!(verify_bundle(&dir), Err(ShareError::ExportFailed(_))));
+        assert!(matches!(
+            verify_bundle(&dir),
+            Err(ShareError::ExportFailed(_))
+        ));
         // Missing dir entirely.
         assert!(matches!(
             verify_bundle(&s.path.join("nope")),
             Err(ShareError::ExportFailed(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_rejects_symlinked_required_files_that_zip_would_skip() {
+        use std::os::unix::fs::symlink;
+
+        let s = Scratch::new("bundle-symlink");
+        let dir = s.path.join("html");
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        let outside_html = s.path.join("outside.html");
+        let outside_wasm = s.path.join("outside.wasm");
+        std::fs::write(&outside_html, "<html>external</html>").unwrap();
+        std::fs::write(&outside_wasm, b"external wasm").unwrap();
+        symlink(&outside_html, dir.join(LOADER_PAGE)).unwrap();
+        symlink(&outside_wasm, dir.join(WASM_REL_PATH)).unwrap();
+
+        let err = verify_bundle(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("symlink"),
+            "unexpected verification error: {err}"
+        );
+
+        let zip_path = s.path.join("symlinked-bundle.zip");
+        let zip = crate::package::create_zip(&dir, &zip_path).unwrap();
+        assert!(!zip.entries.contains(&LOADER_PAGE.to_string()));
+        assert!(!zip.entries.contains(&WASM_REL_PATH.to_string()));
     }
 
     #[test]
@@ -210,7 +250,10 @@ pub(crate) mod tests {
         let s = Scratch::new("export-noscript");
         let mut cfg = ShareConfig::new(s.path.clone(), "my-game");
         cfg.html_script = Some(s.path.join("does-not-exist.sh"));
-        assert!(matches!(export_html(&cfg), Err(ShareError::ExportFailed(_))));
+        assert!(matches!(
+            export_html(&cfg),
+            Err(ShareError::ExportFailed(_))
+        ));
     }
 
     #[test]
@@ -228,7 +271,10 @@ pub(crate) mod tests {
             assert!(info.html_bytes > 0, "real loader page must be non-empty");
             assert!(info.wasm_bytes > 0, "real WASM must be non-empty");
         } else {
-            assert!(matches!(verify_bundle(&dir), Err(ShareError::ExportFailed(_))));
+            assert!(matches!(
+                verify_bundle(&dir),
+                Err(ShareError::ExportFailed(_))
+            ));
         }
     }
 }

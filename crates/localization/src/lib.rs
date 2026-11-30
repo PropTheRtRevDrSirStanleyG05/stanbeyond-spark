@@ -24,7 +24,9 @@ pub enum LocalizationError {
     UnknownLanguage(String),
     #[error("language '{0}' is already registered")]
     LanguageExists(String),
-    #[error("invalid language code '{0}' (expected 2–5 lowercase letters, e.g. \"en\", \"pt-br\")")]
+    #[error(
+        "invalid language code '{0}' (expected 2–5 lowercase letters, e.g. \"en\", \"pt-br\")"
+    )]
     InvalidCode(String),
     #[error("serde error: {0}")]
     Serde(#[from] serde_json::Error),
@@ -70,37 +72,118 @@ pub struct Language {
 /// The whole strings table for a project. Serialised to JSON
 /// (typically inside the project JSON or a `strings.json` beside it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StringsTableSerde")]
 pub struct StringsTable {
     /// Language used when a key is missing in the requested language.
-    #[serde(default = "default_lang")]
     pub default_language: String,
     /// Language currently active in the editor / game.
-    #[serde(default = "default_lang")]
     pub active_language: String,
     /// code -> language. The default language is always present.
-    #[serde(default)]
     pub languages: HashMap<String, Language>,
 }
 
-fn default_lang() -> String { "en".into() }
+#[derive(Deserialize)]
+struct StringsTableSerde {
+    #[serde(default = "default_lang")]
+    default_language: String,
+    #[serde(default)]
+    active_language: Option<String>,
+    #[serde(default)]
+    languages: Option<HashMap<String, Language>>,
+}
+
+impl TryFrom<StringsTableSerde> for StringsTable {
+    type Error = String;
+
+    fn try_from(raw: StringsTableSerde) -> Result<Self, Self::Error> {
+        let default_language = raw.default_language;
+        let mut languages = match raw.languages {
+            Some(languages) => languages,
+            None => {
+                let name = LANGUAGE_CATALOG
+                    .iter()
+                    .find(|(code, _)| *code == default_language)
+                    .map(|(_, name)| name.to_string())
+                    .unwrap_or_else(|| default_language.clone());
+                let mut languages = HashMap::new();
+                languages.insert(
+                    default_language.clone(),
+                    Language {
+                        code: default_language.clone(),
+                        name,
+                        strings: HashMap::new(),
+                    },
+                );
+                languages
+            }
+        };
+        if !languages.contains_key(&default_language) {
+            return Err(format!(
+                "default language '{default_language}' is not registered"
+            ));
+        }
+        let active_language = raw
+            .active_language
+            .unwrap_or_else(|| default_language.clone());
+        if !languages.contains_key(&active_language) {
+            return Err(format!(
+                "active language '{active_language}' is not registered"
+            ));
+        }
+        Ok(Self {
+            default_language,
+            active_language,
+            languages: std::mem::take(&mut languages),
+        })
+    }
+}
+
+fn default_lang() -> String {
+    "en".into()
+}
 
 fn valid_code(code: &str) -> bool {
-    !code.is_empty()
-        && code.len() <= 5
-        && code.chars().all(|c| c.is_ascii_lowercase() || c == '-')
-        && code.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+    let mut subtags = code.split('-');
+    let Some(language) = subtags.next() else {
+        return false;
+    };
+
+    (2..=5).contains(&language.len())
+        && language.chars().all(|c| c.is_ascii_lowercase())
+        && match subtags.next() {
+            None => code.len() <= 5,
+            Some(region) => {
+                (2..=3).contains(&region.len())
+                    && region.chars().all(|c| c.is_ascii_lowercase())
+                    && subtags.next().is_none()
+                    && code.len() <= 5
+            }
+        }
 }
 
 impl Default for StringsTable {
     fn default() -> Self {
         let mut languages = HashMap::new();
-        languages.insert("en".into(), Language { code: "en".into(), name: "English".into(), strings: HashMap::new() });
-        Self { default_language: "en".into(), active_language: "en".into(), languages }
+        languages.insert(
+            "en".into(),
+            Language {
+                code: "en".into(),
+                name: "English".into(),
+                strings: HashMap::new(),
+            },
+        );
+        Self {
+            default_language: "en".into(),
+            active_language: "en".into(),
+            languages,
+        }
     }
 }
 
 impl StringsTable {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// Add a language from the dropdown catalogue (or any valid code).
     /// Starts empty; the editor then fills its strings in. Adding a
@@ -117,14 +200,23 @@ impl StringsTable {
             .find(|(c, _)| *c == code)
             .map(|(_, n)| n.to_string())
             .unwrap_or_else(|| code.to_string());
-        self.languages.insert(code.to_string(), Language { code: code.to_string(), name, strings: HashMap::new() });
+        self.languages.insert(
+            code.to_string(),
+            Language {
+                code: code.to_string(),
+                name,
+                strings: HashMap::new(),
+            },
+        );
         Ok(())
     }
 
     /// Remove a language (never the default — the default is the fallback).
     pub fn remove_language(&mut self, code: &str) -> Result<(), LocalizationError> {
         if code == self.default_language {
-            return Err(LocalizationError::InvalidCode(format!("cannot remove the default language '{code}'")));
+            return Err(LocalizationError::InvalidCode(format!(
+                "cannot remove the default language '{code}'"
+            )));
         }
         if self.languages.remove(code).is_none() {
             return Err(LocalizationError::UnknownLanguage(code.to_string()));
@@ -137,7 +229,10 @@ impl StringsTable {
 
     /// Set one string. Errors on an unknown language (add it first).
     pub fn set(&mut self, language: &str, key: &str, text: &str) -> Result<(), LocalizationError> {
-        let lang = self.languages.get_mut(language).ok_or_else(|| LocalizationError::UnknownLanguage(language.to_string()))?;
+        let lang = self
+            .languages
+            .get_mut(language)
+            .ok_or_else(|| LocalizationError::UnknownLanguage(language.to_string()))?;
         lang.strings.insert(key.to_string(), text.to_string());
         Ok(())
     }
@@ -179,8 +274,11 @@ impl StringsTable {
 
     /// All registered languages for the editor dropdown: (code, name).
     pub fn language_options(&self) -> Vec<(String, String)> {
-        let mut opts: Vec<(String, String)> =
-            self.languages.values().map(|l| (l.code.clone(), l.name.clone())).collect();
+        let mut opts: Vec<(String, String)> = self
+            .languages
+            .iter()
+            .map(|(code, language)| (code.clone(), language.name.clone()))
+            .collect();
         opts.sort();
         opts
     }
@@ -190,7 +288,9 @@ impl StringsTable {
     /// The caller passes the UI keys it renders (menu labels, button
     /// text, tooltips...).
     pub fn localize_ui(&self, keys: &[&str]) -> HashMap<String, String> {
-        keys.iter().map(|k| (k.to_string(), self.lookup_active(k))).collect()
+        keys.iter()
+            .map(|k| (k.to_string(), self.lookup_active(k)))
+            .collect()
     }
 
     /// Apply the active language to a dialogue tree (read-only use of
@@ -312,21 +412,68 @@ mod tests {
     #[test]
     fn adding_a_language() {
         let mut t = StringsTable::new();
-        assert_eq!(t.language_options(), vec![("en".to_string(), "English".to_string())]);
+        assert_eq!(
+            t.language_options(),
+            vec![("en".to_string(), "English".to_string())]
+        );
         t.add_language("ja").unwrap();
-        assert!(t.language_options().iter().any(|(c, n)| c == "ja" && n == "Japanese"));
+        assert!(t
+            .language_options()
+            .iter()
+            .any(|(c, n)| c == "ja" && n == "Japanese"));
         // Duplicate and invalid codes are clean errors.
-        assert!(matches!(t.add_language("ja"), Err(LocalizationError::LanguageExists(_))));
-        assert!(matches!(t.add_language("EN"), Err(LocalizationError::InvalidCode(_))));
-        assert!(matches!(t.add_language(""), Err(LocalizationError::InvalidCode(_))));
+        assert!(matches!(
+            t.add_language("ja"),
+            Err(LocalizationError::LanguageExists(_))
+        ));
+        assert!(matches!(
+            t.add_language("EN"),
+            Err(LocalizationError::InvalidCode(_))
+        ));
+        assert!(matches!(
+            t.add_language(""),
+            Err(LocalizationError::InvalidCode(_))
+        ));
         // Setting a string in an unknown language errors; removing the
         // default is refused; removing a real one works and resets the
         // active language if it was active.
-        assert!(matches!(t.set("xx", "k", "v"), Err(LocalizationError::UnknownLanguage(_))));
+        assert!(matches!(
+            t.set("xx", "k", "v"),
+            Err(LocalizationError::UnknownLanguage(_))
+        ));
         assert!(t.remove_language("en").is_err());
         t.swap_language("ja").unwrap();
         t.remove_language("ja").unwrap();
         assert_eq!(t.active_language, "en");
+    }
+
+    #[test]
+    fn language_codes_require_lowercase_nonempty_subtags() {
+        let mut t = StringsTable::new();
+        for code in ["a", "a-", "a--b"] {
+            assert!(matches!(
+                t.add_language(code),
+                Err(LocalizationError::InvalidCode(_))
+            ));
+        }
+
+        t.add_language("pt-br").unwrap();
+        t.add_language("zh-cn").unwrap();
+        assert!(t.languages.contains_key("pt-br"));
+        assert!(t.languages.contains_key("zh-cn"));
+    }
+
+    #[test]
+    fn language_options_use_registry_keys() {
+        let mut t = sample_table();
+        t.languages.get_mut("fr").unwrap().code = "de".into();
+        let options = t.language_options();
+        assert!(options
+            .iter()
+            .any(|(code, name)| code == "fr" && name == "French"));
+        assert!(!options.iter().any(|(code, _)| code == "de"));
+        t.swap_language("fr").unwrap();
+        assert_eq!(t.lookup_active("menu.new_game"), "Nouvelle partie");
     }
 
     #[test]
@@ -344,7 +491,10 @@ mod tests {
         t.swap_language("en").unwrap();
         assert_eq!(t.lookup_active("menu.new_game"), "New Game");
         // Swapping to an unknown language is a clean error.
-        assert!(matches!(t.swap_language("xx"), Err(LocalizationError::UnknownLanguage(_))));
+        assert!(matches!(
+            t.swap_language("xx"),
+            Err(LocalizationError::UnknownLanguage(_))
+        ));
     }
 
     #[test]
@@ -376,5 +526,36 @@ mod tests {
         assert_eq!(t, back);
         assert_eq!(back.lookup("menu.new_game", "fr"), "Nouvelle partie");
         assert_eq!(back.all_keys().len(), 4);
+    }
+
+    #[test]
+    fn deserialization_restores_omitted_defaults_and_rejects_inconsistent_languages() {
+        let empty: StringsTable = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, StringsTable::default());
+
+        let missing_default = r#"{
+            "default_language":"fr",
+            "active_language":"fr",
+            "languages":{"en":{"code":"en","name":"English","strings":{}}}
+        }"#;
+        assert!(serde_json::from_str::<StringsTable>(missing_default).is_err());
+
+        let missing_active = r#"{
+            "default_language":"en",
+            "active_language":"fr",
+            "languages":{"en":{"code":"en","name":"English","strings":{}}}
+        }"#;
+        assert!(serde_json::from_str::<StringsTable>(missing_active).is_err());
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+
+    #[test]
+    fn accepts_four_letter_language_codes() {
+        let mut table = StringsTable::default();
+        assert!(table.add_language("abcd").is_ok());
     }
 }

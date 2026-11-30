@@ -30,13 +30,13 @@ pub struct ByokInterpreter {
 }
 
 /// Build a tokio runtime: multi-thread on native, current-thread
-/// on wasm32 (`Runtime::new` needs `rt-multi-thread`, which tokio
-/// refuses on wasm32).
-#[cfg(not(target_arch = "wasm32"))]
+/// on WebAssembly (`Runtime::new` needs `rt-multi-thread`, which tokio
+/// refuses on wasm targets).
+#[cfg(not(target_family = "wasm"))]
 fn new_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Runtime::new()
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 fn new_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

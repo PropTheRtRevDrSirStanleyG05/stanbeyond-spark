@@ -24,11 +24,19 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 fn lerp_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
+    [
+        lerp(a[0], b[0], t),
+        lerp(a[1], b[1], t),
+        lerp(a[2], b[2], t),
+    ]
 }
 
 fn clamp01(v: f32) -> f32 {
-    v.clamp(0.0, 1.0)
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 // ----------------------------------------------------------------- sky
@@ -51,7 +59,11 @@ fn default_turbidity() -> f32 {
 
 impl Default for SkyParams {
     fn default() -> Self {
-        Self { time_of_day_hours: 12.0, cloud_coverage: 0.0, turbidity: 0.25 }
+        Self {
+            time_of_day_hours: 12.0,
+            cloud_coverage: 0.0,
+            turbidity: 0.25,
+        }
     }
 }
 
@@ -60,15 +72,27 @@ impl SkyParams {
     /// night. Model: sine over the day, peaking at noon (60 deg),
     /// trough at midnight (-60 deg).
     pub fn sun_elevation_deg(&self) -> f32 {
-        let t = (self.time_of_day_hours / 24.0) * std::f32::consts::TAU;
+        let hours = if self.time_of_day_hours.is_finite() {
+            self.time_of_day_hours.rem_euclid(24.0)
+        } else {
+            12.0
+        };
+        let t = (hours / 24.0) * std::f32::consts::TAU;
         // sin peaks at 6h with this phase; shift so it peaks at 12h.
-        (60.0 * (t - std::f32::consts::FRAC_PI_2).sin()).max(-90.0).min(90.0)
+        (60.0 * (t - std::f32::consts::FRAC_PI_2).sin())
+            .max(-90.0)
+            .min(90.0)
     }
 
     /// Sun azimuth in degrees (0 = east at sunrise, 180 = west at
     /// sunset), sweeping 0..360 across the day.
     pub fn sun_azimuth_deg(&self) -> f32 {
-        (self.time_of_day_hours / 24.0 * 360.0) % 360.0
+        let hours = if self.time_of_day_hours.is_finite() {
+            self.time_of_day_hours.rem_euclid(24.0)
+        } else {
+            12.0
+        };
+        (hours / 24.0 * 360.0 - 90.0).rem_euclid(360.0)
     }
 
     /// Unit sun direction (points from the scene toward the sun).
@@ -164,7 +188,12 @@ pub struct OceanParams {
 
 impl Default for OceanParams {
     fn default() -> Self {
-        Self { wave_height: 0.5, wave_length: 12.0, wave_speed: 1.5, plane_size: 200.0 }
+        Self {
+            wave_height: 0.5,
+            wave_length: 12.0,
+            wave_speed: 1.5,
+            plane_size: 200.0,
+        }
     }
 }
 
@@ -172,7 +201,7 @@ impl OceanParams {
     /// Hard bound: `|height| <= wave_height * 1.75` (sum of the three
     /// wave amplitudes: 1.0 + 0.5 + 0.25).
     pub fn max_height(&self) -> f32 {
-        self.wave_height * 1.75
+        self.wave_height.max(0.0) * 1.75
     }
 }
 
@@ -186,12 +215,19 @@ pub fn ocean_height_at(x: f32, z: f32, t: f32, params: OceanParams) -> f32 {
     let l = params.wave_length.max(0.1);
     let s = params.wave_speed;
     let k = std::f32::consts::TAU / l; // wave number of the main wave
-    // Directions: mostly +x, diagonal, mostly +z — fixed, so the
-    // pattern is stable and the function stays deterministic.
+                                       // Directions: mostly +x, diagonal, mostly +z — fixed, so the
+                                       // pattern is stable and the function stays deterministic.
     let w1 = (k * (x * 0.8 + z * 0.6) - k * s * t).sin();
     let w2 = (2.0 * k * (x * 0.3 - z * 0.95) - 1.6 * k * s * t).sin();
     let w3 = (4.0 * k * (x * 0.9 + z * 0.44) - 2.8 * k * s * t).sin();
-    h * (w1 + 0.5 * w2 + 0.25 * w3)
+    let height = h * (w1 + 0.5 * w2 + 0.25 * w3);
+    // Finite inputs can still overflow while constructing wave phases,
+    // making `sin(infinity)` NaN. Preserve the documented bounded result.
+    if height.is_finite() {
+        height
+    } else {
+        0.0
+    }
 }
 
 // -------------------------------------------------------------- weather
@@ -224,7 +260,10 @@ pub struct Weather {
 
 impl Default for Weather {
     fn default() -> Self {
-        Self { kind: WeatherKind::Clear, intensity: 0.0 }
+        Self {
+            kind: WeatherKind::Clear,
+            intensity: 0.0,
+        }
     }
 }
 
@@ -257,8 +296,8 @@ pub fn particle_count(weather: Weather, area_m2: f32) -> u32 {
 pub fn fog_density(weather: Weather) -> f32 {
     let i = weather.intensity_clamped();
     match weather.kind {
-        WeatherKind::Fog => 0.02 + 0.08 * i,
-        WeatherKind::Storm => 0.01 + 0.05 * i,
+        WeatherKind::Fog => 0.10 * i,
+        WeatherKind::Storm => 0.05 * i,
         WeatherKind::Rain => 0.005 * i,
         WeatherKind::Snow => 0.002 * i,
         WeatherKind::Clear => 0.0,
@@ -279,7 +318,11 @@ impl EnvironmentPreset {
     pub fn sunny_day() -> Self {
         Self {
             name: "Sunny Day".into(),
-            sky: SkyParams { time_of_day_hours: 12.0, cloud_coverage: 0.1, turbidity: 0.2 },
+            sky: SkyParams {
+                time_of_day_hours: 12.0,
+                cloud_coverage: 0.1,
+                turbidity: 0.2,
+            },
             ocean: OceanParams::default(),
             weather: Weather::default(),
         }
@@ -288,9 +331,21 @@ impl EnvironmentPreset {
     pub fn stormy_night() -> Self {
         Self {
             name: "Stormy Night".into(),
-            sky: SkyParams { time_of_day_hours: 23.0, cloud_coverage: 0.9, turbidity: 0.5 },
-            ocean: OceanParams { wave_height: 1.8, wave_length: 20.0, wave_speed: 3.0, plane_size: 200.0 },
-            weather: Weather { kind: WeatherKind::Storm, intensity: 0.8 },
+            sky: SkyParams {
+                time_of_day_hours: 23.0,
+                cloud_coverage: 0.9,
+                turbidity: 0.5,
+            },
+            ocean: OceanParams {
+                wave_height: 1.8,
+                wave_length: 20.0,
+                wave_speed: 3.0,
+                plane_size: 200.0,
+            },
+            weather: Weather {
+                kind: WeatherKind::Storm,
+                intensity: 0.8,
+            },
         }
     }
 
@@ -309,39 +364,96 @@ mod tests {
 
     #[test]
     fn sky_colours_change_with_time_of_day() {
-        let noon = sky_colors(SkyParams { time_of_day_hours: 12.0, ..Default::default() });
-        let midnight = sky_colors(SkyParams { time_of_day_hours: 0.0, ..Default::default() });
-        let sunset = sky_colors(SkyParams { time_of_day_hours: 18.0, ..Default::default() });
+        let noon = sky_colors(SkyParams {
+            time_of_day_hours: 12.0,
+            ..Default::default()
+        });
+        let midnight = sky_colors(SkyParams {
+            time_of_day_hours: 0.0,
+            ..Default::default()
+        });
+        let sunset = sky_colors(SkyParams {
+            time_of_day_hours: 18.0,
+            ..Default::default()
+        });
         // Noon is bright and blue; midnight is dark.
-        assert!(brightness(noon.zenith) > 0.4, "noon zenith {:?}", noon.zenith);
-        assert!(brightness(midnight.zenith) < 0.05, "midnight zenith {:?}", midnight.zenith);
+        assert!(
+            brightness(noon.zenith) > 0.4,
+            "noon zenith {:?}",
+            noon.zenith
+        );
+        assert!(
+            brightness(midnight.zenith) < 0.05,
+            "midnight zenith {:?}",
+            midnight.zenith
+        );
         assert!((noon.daylight - 1.0).abs() < 1e-6);
         assert!((midnight.daylight - 0.0).abs() < 1e-6);
         // Sunset horizon is red-dominated (dawn/dusk keyframe).
         assert!(
             sunset.horizon[0] > sunset.horizon[2],
-            "sunset horizon should be red, got {:?}", sunset.horizon
+            "sunset horizon should be red, got {:?}",
+            sunset.horizon
         );
         assert!(sunset.horizon[0] > 0.5);
         // Sunrise mirrors sunset.
-        let sunrise = sky_colors(SkyParams { time_of_day_hours: 6.0, ..Default::default() });
+        let sunrise = sky_colors(SkyParams {
+            time_of_day_hours: 6.0,
+            ..Default::default()
+        });
         assert!(sunrise.horizon[0] > sunrise.horizon[2]);
         // Sun elevation: noon high, midnight low, sunrise/sunset ~0.
-        assert!(SkyParams { time_of_day_hours: 12.0, ..Default::default() }.sun_elevation_deg() > 50.0);
-        assert!(SkyParams { time_of_day_hours: 0.0, ..Default::default() }.sun_elevation_deg() < -50.0);
-        let el6 = SkyParams { time_of_day_hours: 6.0, ..Default::default() }.sun_elevation_deg();
+        assert!(
+            SkyParams {
+                time_of_day_hours: 12.0,
+                ..Default::default()
+            }
+            .sun_elevation_deg()
+                > 50.0
+        );
+        assert!(
+            SkyParams {
+                time_of_day_hours: 0.0,
+                ..Default::default()
+            }
+            .sun_elevation_deg()
+                < -50.0
+        );
+        let el6 = SkyParams {
+            time_of_day_hours: 6.0,
+            ..Default::default()
+        }
+        .sun_elevation_deg();
         assert!(el6.abs() < 1.0, "sunrise elevation {el6}");
         // Daytime flag follows the sun.
-        assert!(SkyParams { time_of_day_hours: 12.0, ..Default::default() }.is_daytime());
-        assert!(!SkyParams { time_of_day_hours: 0.0, ..Default::default() }.is_daytime());
+        assert!(SkyParams {
+            time_of_day_hours: 12.0,
+            ..Default::default()
+        }
+        .is_daytime());
+        assert!(!SkyParams {
+            time_of_day_hours: 0.0,
+            ..Default::default()
+        }
+        .is_daytime());
     }
 
     #[test]
     fn clouds_grey_the_sky() {
-        let clear = sky_colors(SkyParams { time_of_day_hours: 12.0, cloud_coverage: 0.0, turbidity: 0.0 });
-        let overcast = sky_colors(SkyParams { time_of_day_hours: 12.0, cloud_coverage: 1.0, turbidity: 0.0 });
+        let clear = sky_colors(SkyParams {
+            time_of_day_hours: 12.0,
+            cloud_coverage: 0.0,
+            turbidity: 0.0,
+        });
+        let overcast = sky_colors(SkyParams {
+            time_of_day_hours: 12.0,
+            cloud_coverage: 1.0,
+            turbidity: 0.0,
+        });
         // Overcast zenith is greyer: R/G/B closer together than clear blue.
-        let spread = |c: Rgb| c.iter().fold(0.0f32, |m, v| m.max(*v)) - c.iter().fold(1.0f32, |m, v| m.min(*v));
+        let spread = |c: Rgb| {
+            c.iter().fold(0.0f32, |m, v| m.max(*v)) - c.iter().fold(1.0f32, |m, v| m.min(*v))
+        };
         assert!(spread(overcast.zenith) < spread(clear.zenith));
         assert!(brightness(overcast.sun_color) < brightness(clear.sun_color));
     }
@@ -362,43 +474,142 @@ mod tests {
             }
         }
         // The sea actually moves: height changes with time and place.
-        assert_ne!(ocean_height_at(0.0, 0.0, 0.0, p), ocean_height_at(0.0, 0.0, 2.0, p));
-        assert_ne!(ocean_height_at(0.0, 0.0, 0.0, p), ocean_height_at(5.0, 0.0, 0.0, p));
+        assert_ne!(
+            ocean_height_at(0.0, 0.0, 0.0, p),
+            ocean_height_at(0.0, 0.0, 2.0, p)
+        );
+        assert_ne!(
+            ocean_height_at(0.0, 0.0, 0.0, p),
+            ocean_height_at(5.0, 0.0, 0.0, p)
+        );
         // Calm sea (zero height) is flat.
-        let calm = OceanParams { wave_height: 0.0, ..OceanParams::default() };
+        let calm = OceanParams {
+            wave_height: 0.0,
+            ..OceanParams::default()
+        };
         assert_eq!(ocean_height_at(1.0, 2.0, 3.0, calm), 0.0);
     }
 
     #[test]
+    fn ocean_negative_wave_height_has_zero_bound_and_height() {
+        let negative = OceanParams {
+            wave_height: -1.0,
+            ..OceanParams::default()
+        };
+        let max = negative.max_height();
+        let height = ocean_height_at(1.0, 2.0, 3.0, negative);
+        assert_eq!(max, 0.0);
+        assert_eq!(height, 0.0);
+        assert!(height.abs() <= max);
+    }
+
+    #[test]
     fn weather_intensity_scales_particle_counts() {
-        let rain = |i: f32| particle_count(Weather { kind: WeatherKind::Rain, intensity: i }, 10_000.0);
+        let rain = |i: f32| {
+            particle_count(
+                Weather {
+                    kind: WeatherKind::Rain,
+                    intensity: i,
+                },
+                10_000.0,
+            )
+        };
         assert_eq!(rain(0.0), 0);
         assert_eq!(rain(0.5), 2000);
         assert_eq!(rain(1.0), 4000);
         // Snow is lighter than rain at the same intensity.
-        assert!(particle_count(Weather { kind: WeatherKind::Snow, intensity: 1.0 }, 10_000.0) < rain(1.0));
+        assert!(
+            particle_count(
+                Weather {
+                    kind: WeatherKind::Snow,
+                    intensity: 1.0
+                },
+                10_000.0
+            ) < rain(1.0)
+        );
         // Storm is heaviest.
-        assert!(particle_count(Weather { kind: WeatherKind::Storm, intensity: 1.0 }, 10_000.0) > rain(1.0));
+        assert!(
+            particle_count(
+                Weather {
+                    kind: WeatherKind::Storm,
+                    intensity: 1.0
+                },
+                10_000.0
+            ) > rain(1.0)
+        );
         // Fog and Clear spawn no particles; counts scale with area.
-        assert_eq!(particle_count(Weather { kind: WeatherKind::Fog, intensity: 1.0 }, 10_000.0), 0);
-        assert_eq!(rain(1.0), 2 * particle_count(Weather { kind: WeatherKind::Rain, intensity: 1.0 }, 5_000.0));
+        assert_eq!(
+            particle_count(
+                Weather {
+                    kind: WeatherKind::Fog,
+                    intensity: 1.0
+                },
+                10_000.0
+            ),
+            0
+        );
+        assert_eq!(
+            rain(1.0),
+            2 * particle_count(
+                Weather {
+                    kind: WeatherKind::Rain,
+                    intensity: 1.0
+                },
+                5_000.0
+            )
+        );
         // Clear ignores its intensity value.
-        assert_eq!(particle_count(Weather { kind: WeatherKind::Clear, intensity: 1.0 }, 10_000.0), 0);
+        assert_eq!(
+            particle_count(
+                Weather {
+                    kind: WeatherKind::Clear,
+                    intensity: 1.0
+                },
+                10_000.0
+            ),
+            0
+        );
     }
 
     #[test]
     fn fog_density_follows_kind_and_intensity() {
         assert_eq!(fog_density(Weather::default()), 0.0);
-        let fog = |i: f32| fog_density(Weather { kind: WeatherKind::Fog, intensity: i });
+        let fog = |i: f32| {
+            fog_density(Weather {
+                kind: WeatherKind::Fog,
+                intensity: i,
+            })
+        };
+        assert_eq!(fog(0.0), 0.0);
+        assert!((fog(1.0) - 0.10).abs() < 1e-6);
         assert!(fog(0.0) < fog(0.5));
         assert!(fog(0.5) < fog(1.0));
-        assert!(fog_density(Weather { kind: WeatherKind::Fog, intensity: 1.0 })
-            > fog_density(Weather { kind: WeatherKind::Rain, intensity: 1.0 }));
+        let storm = |i: f32| {
+            fog_density(Weather {
+                kind: WeatherKind::Storm,
+                intensity: i,
+            })
+        };
+        assert_eq!(storm(0.0), 0.0);
+        assert!((storm(0.5) - 0.025).abs() < 1e-6);
+        assert!((storm(1.0) - 0.05).abs() < 1e-6);
+        assert!(
+            fog_density(Weather {
+                kind: WeatherKind::Fog,
+                intensity: 1.0
+            }) > fog_density(Weather {
+                kind: WeatherKind::Rain,
+                intensity: 1.0
+            })
+        );
     }
 
     #[test]
     fn environment_preset_serde_round_trips() {
-        for preset in [EnvironmentPreset::sunny_day(), EnvironmentPreset::stormy_night()] {
+        for preset in [
+            EnvironmentPreset::sunny_day(),
+            EnvironmentPreset::stormy_night(),
+        ] {
             let json = serde_json::to_string(&preset).unwrap();
             let back: EnvironmentPreset = serde_json::from_str(&json).unwrap();
             assert_eq!(back, preset);
@@ -407,8 +618,85 @@ mod tests {
         let json = serde_json::to_string(&sky).unwrap();
         assert_eq!(serde_json::from_str::<SkyParams>(&json).unwrap(), sky);
         // Sun direction is a unit vector.
-        let dir = SkyParams { time_of_day_hours: 12.0, ..Default::default() }.sun_direction();
+        let dir = SkyParams {
+            time_of_day_hours: 12.0,
+            ..Default::default()
+        }
+        .sun_direction();
         let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
         assert!((len - 1.0).abs() < 1e-6, "sun dir length {len}");
+    }
+
+    #[test]
+    fn sun_azimuth_matches_sunrise_and_sunset_reference() {
+        let azimuth = |hours| {
+            SkyParams {
+                time_of_day_hours: hours,
+                ..Default::default()
+            }
+            .sun_azimuth_deg()
+        };
+        assert!(
+            azimuth(6.0).abs() < 1e-6,
+            "sunrise should be east: {}",
+            azimuth(6.0)
+        );
+        assert!(
+            (azimuth(18.0) - 180.0).abs() < 1e-6,
+            "sunset should be west"
+        );
+        assert!((azimuth(0.0) - 270.0).abs() < 1e-6);
+        assert!((azimuth(24.0) - 270.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extreme_finite_time_of_day_keeps_sun_direction_finite_and_unit() {
+        for hours in [f32::MAX, -f32::MAX, f32::MAX / 2.0, -1.0e30] {
+            let params = SkyParams {
+                time_of_day_hours: hours,
+                ..Default::default()
+            };
+            assert!(params.sun_azimuth_deg().is_finite(), "hours={hours}");
+            let direction = params.sun_direction();
+            assert!(
+                direction.iter().all(|component| component.is_finite()),
+                "hours={hours}, direction={direction:?}"
+            );
+            let length = direction
+                .iter()
+                .map(|component| component * component)
+                .sum::<f32>()
+                .sqrt();
+            assert!(
+                (length - 1.0).abs() < 1e-5,
+                "hours={hours}, length={length}"
+            );
+        }
+    }
+
+    #[test]
+    fn sky_colors_sanitize_non_finite_parameters() {
+        for params in [
+            SkyParams {
+                time_of_day_hours: f32::NAN,
+                cloud_coverage: f32::NAN,
+                turbidity: f32::INFINITY,
+            },
+            SkyParams {
+                time_of_day_hours: f32::NEG_INFINITY,
+                cloud_coverage: f32::INFINITY,
+                turbidity: f32::NAN,
+            },
+        ] {
+            let colors = sky_colors(params);
+            assert!(colors
+                .zenith
+                .iter()
+                .chain(colors.horizon.iter())
+                .chain(colors.sun_color.iter())
+                .all(|v| v.is_finite()));
+            assert!(colors.daylight.is_finite());
+            assert!(params.sun_direction().iter().all(|v| v.is_finite()));
+        }
     }
 }

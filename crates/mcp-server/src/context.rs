@@ -109,7 +109,10 @@ fn default_file_candidates() -> Vec<(BasicRefSource, PathBuf)> {
     // Compile-time manifest dir: crates/mcp-server -> ../scripting/...
     let manifest_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripting/STANBEYOND-BASIC.md");
-    out.push((BasicRefSource::ScriptingCrateFile(manifest_path.clone()), manifest_path.clone()));
+    out.push((
+        BasicRefSource::ScriptingCrateFile(manifest_path.clone()),
+        manifest_path.clone(),
+    ));
     // Walk up from the current working directory.
     if let Ok(cwd) = std::env::current_dir() {
         let mut dir: Option<&Path> = Some(&cwd);
@@ -117,10 +120,7 @@ fn default_file_candidates() -> Vec<(BasicRefSource, PathBuf)> {
             let Some(d) = dir else { break };
             let candidate = d.join(BASIC_REF_REL_PATH);
             if candidate != manifest_path {
-                out.push((
-                    BasicRefSource::WorkspaceFile(candidate.clone()),
-                    candidate,
-                ));
+                out.push((BasicRefSource::WorkspaceFile(candidate.clone()), candidate));
             }
             dir = d.parent();
         }
@@ -238,7 +238,10 @@ impl LuaRefSource {
             LuaRefSource::WorkspaceFile(p) => {
                 format!("workspace file {}", p.display())
             }
-            LuaRefSource::EmbeddedFallback => "embedded fallback cheat-sheet (crates/scripting/LUA-API.md not found at runtime)".to_string(),
+            LuaRefSource::EmbeddedFallback => {
+                "embedded fallback cheat-sheet (crates/scripting/LUA-API.md not found at runtime)"
+                    .to_string()
+            }
         }
     }
 
@@ -266,9 +269,11 @@ pub const LUA_REF_REL_PATH: &str = "crates/scripting/LUA-API.md";
 fn default_lua_file_candidates() -> Vec<(LuaRefSource, PathBuf)> {
     let mut out: Vec<(LuaRefSource, PathBuf)> = Vec::new();
     // Compile-time manifest dir: crates/mcp-server -> ../scripting/...
-    let manifest_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripting/LUA-API.md");
-    out.push((LuaRefSource::ScriptingCrateFile(manifest_path.clone()), manifest_path.clone()));
+    let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripting/LUA-API.md");
+    out.push((
+        LuaRefSource::ScriptingCrateFile(manifest_path.clone()),
+        manifest_path.clone(),
+    ));
     // Walk up from the current working directory.
     if let Ok(cwd) = std::env::current_dir() {
         let mut dir: Option<&Path> = Some(&cwd);
@@ -328,10 +333,7 @@ pub fn load_lua_reference() -> LuaReference {
 /// (each labelled as a workspace file), else the embedded fallback.
 /// `env_override` is taken as given instead of reading the process
 /// environment, so tests never mutate global env state.
-pub fn load_lua_reference_from(
-    env_override: Option<PathBuf>,
-    paths: &[PathBuf],
-) -> LuaReference {
+pub fn load_lua_reference_from(env_override: Option<PathBuf>, paths: &[PathBuf]) -> LuaReference {
     let candidates: Vec<(LuaRefSource, PathBuf)> = paths
         .iter()
         .map(|p| (LuaRefSource::WorkspaceFile(p.clone()), p.clone()))
@@ -835,7 +837,9 @@ mod tests {
         assert!(loaded.text.starts_with("Source: "));
         assert!(loaded.text.contains("fallback"), "text must say fallback");
         // Condensed cheat-sheet content: transpiler-verified keywords.
-        for kw in ["PRINT", "CREATE", "IF", "FOR", "WHILE", "MOVE", "SET", "REM"] {
+        for kw in [
+            "PRINT", "CREATE", "IF", "FOR", "WHILE", "MOVE", "SET", "REM",
+        ] {
             assert!(loaded.text.contains(kw), "fallback missing keyword {kw}");
         }
         // 2D + 3D examples present.
@@ -863,10 +867,7 @@ mod tests {
 
         // A path candidate (no env override) is used and labelled.
         let loaded2 = load_basic_reference_from(None, std::slice::from_ref(&path));
-        assert!(matches!(
-            loaded2.source,
-            BasicRefSource::WorkspaceFile(_)
-        ));
+        assert!(matches!(loaded2.source, BasicRefSource::WorkspaceFile(_)));
         assert!(loaded2.text.contains("# Custom Basic"));
     }
 
@@ -932,12 +933,21 @@ mod tests {
             assert!(loaded.text.contains(name), "fallback missing global {name}");
         }
         // Property keys + kinds + actions, verified from the same file.
-        for key in ["rotation_x", "mass_kg", "bounce", "light_type", "metallic", "base_colour"] {
+        for key in [
+            "rotation_x",
+            "mass_kg",
+            "bounce",
+            "light_type",
+            "metallic",
+            "base_colour",
+        ] {
             assert!(loaded.text.contains(key), "fallback missing key {key}");
         }
         // 2D + 3D examples present.
         assert!(loaded.text.contains("create_object(\"Player\", \"sprite\""));
-        assert!(loaded.text.contains("create_object(\"Oak Tree\", \"model\""));
+        assert!(loaded
+            .text
+            .contains("create_object(\"Oak Tree\", \"model\""));
         // Honesty: the fallback states the Lua import_glb limit.
         assert!(loaded.text.contains("does NOT validate"));
     }
@@ -950,7 +960,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("custom-lua.md");
-        std::fs::write(&path, "# Custom Lua\ncreate_object(\"x\", \"sprite\", 0, 0, 0)\n").unwrap();
+        std::fs::write(
+            &path,
+            "# Custom Lua\ncreate_object(\"x\", \"sprite\", 0, 0, 0)\n",
+        )
+        .unwrap();
 
         let loaded = load_lua_reference_from(Some(path.clone()), &[]);
         assert_eq!(loaded.source, LuaRefSource::EnvOverride(path.clone()));
@@ -960,10 +974,7 @@ mod tests {
 
         // A path candidate (no env override) is used and labelled.
         let loaded2 = load_lua_reference_from(None, std::slice::from_ref(&path));
-        assert!(matches!(
-            loaded2.source,
-            LuaRefSource::WorkspaceFile(_)
-        ));
+        assert!(matches!(loaded2.source, LuaRefSource::WorkspaceFile(_)));
         assert!(loaded2.text.contains("# Custom Lua"));
     }
 }

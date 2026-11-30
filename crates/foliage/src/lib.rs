@@ -40,6 +40,10 @@ pub enum FoliageError {
     BadGustFrequency(f32),
     #[error("instances per draw must be >= 1, got {0}")]
     BadInstancesPerDraw(u32),
+    #[error("draw-call estimate overflow while summing {0}")]
+    EstimateOverflow(&'static str),
+    #[error("invalid non-finite or inconsistent numeric state: {0}")]
+    InvalidNumericState(&'static str),
 }
 
 // ---------------------------------------------------------------- RNG
@@ -84,6 +88,7 @@ impl SeededRng {
 /// One vegetation type: one mesh, one instanced draw call (per
 /// LOD band). A forest is several types, each with its own list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "VegetationTypeRaw")]
 pub struct VegetationType {
     /// Stable id, e.g. `"oak"`, `"pine"`, `"grass_tuft"`.
     pub id: String,
@@ -121,6 +126,58 @@ fn default_height_max() -> f32 {
     10_000.0
 }
 
+#[derive(Deserialize)]
+struct VegetationTypeRaw {
+    id: String,
+    mesh_ref: String,
+    target_count: u32,
+    scale_min: f32,
+    scale_max: f32,
+    #[serde(default = "default_true")]
+    random_rotation: bool,
+    #[serde(default = "default_slope")]
+    max_slope: f32,
+    #[serde(default)]
+    height_min: f32,
+    #[serde(default = "default_height_max")]
+    height_max: f32,
+}
+
+impl TryFrom<VegetationTypeRaw> for VegetationType {
+    type Error = FoliageError;
+
+    fn try_from(raw: VegetationTypeRaw) -> Result<Self, Self::Error> {
+        let limits = [
+            raw.scale_min,
+            raw.scale_max,
+            raw.max_slope,
+            raw.height_min,
+            raw.height_max,
+        ];
+        if limits.iter().any(|v| !v.is_finite())
+            || raw.scale_min < 0.0
+            || raw.scale_min > raw.scale_max
+            || raw.max_slope < 0.0
+            || raw.height_min > raw.height_max
+        {
+            return Err(FoliageError::InvalidNumericState(
+                "vegetation limits must be finite and ordered",
+            ));
+        }
+        Ok(Self {
+            id: raw.id,
+            mesh_ref: raw.mesh_ref,
+            target_count: raw.target_count,
+            scale_min: raw.scale_min,
+            scale_max: raw.scale_max,
+            random_rotation: raw.random_rotation,
+            max_slope: raw.max_slope,
+            height_min: raw.height_min,
+            height_max: raw.height_max,
+        })
+    }
+}
+
 impl VegetationType {
     pub fn new(
         id: impl Into<String>,
@@ -146,6 +203,7 @@ impl VegetationType {
 /// One placed plant: position + per-instance variation. This is
 /// the instance-buffer row the renderer uploads.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "InstanceRaw")]
 pub struct Instance {
     /// World position (x = east, y = up = terrain height, z = south).
     pub position: [f32; 3],
@@ -158,6 +216,36 @@ pub struct Instance {
     /// as one rigid sheet. Derived from position + seed, so it
     /// is stable across frames.
     pub sway_phase: f32,
+}
+
+#[derive(Deserialize)]
+struct InstanceRaw {
+    position: [f32; 3],
+    scale: f32,
+    rotation_y: f32,
+    sway_phase: f32,
+}
+
+impl TryFrom<InstanceRaw> for Instance {
+    type Error = FoliageError;
+
+    fn try_from(raw: InstanceRaw) -> Result<Self, Self::Error> {
+        if raw.position.iter().any(|v| !v.is_finite())
+            || !raw.scale.is_finite()
+            || !raw.rotation_y.is_finite()
+            || !raw.sway_phase.is_finite()
+        {
+            return Err(FoliageError::InvalidNumericState(
+                "instance values must be finite",
+            ));
+        }
+        Ok(Self {
+            position: raw.position,
+            scale: raw.scale,
+            rotation_y: raw.rotation_y,
+            sway_phase: raw.sway_phase,
+        })
+    }
 }
 
 /// Scatter configuration: the rectangle + terrain rules for one
@@ -215,26 +303,79 @@ pub fn scatter(
     if config.count == 0 {
         return Err(FoliageError::ZeroCount(0));
     }
+    if config
+        .area_min
+        .iter()
+        .chain(config.area_max.iter())
+        .any(|v| !v.is_finite())
+    {
+        return Err(FoliageError::InvalidNumericState(
+            "scatter area bounds must be finite",
+        ));
+    }
     if config.area_min[0] >= config.area_max[0] || config.area_min[1] >= config.area_max[1] {
         return Err(FoliageError::BadArea(config.area_min, config.area_max));
     }
+    if [
+        veg.scale_min,
+        veg.scale_max,
+        veg.max_slope,
+        veg.height_min,
+        veg.height_max,
+    ]
+    .iter()
+    .any(|v| !v.is_finite())
+        || veg.scale_min < 0.0
+        || veg.scale_min > veg.scale_max
+        || veg.max_slope < 0.0
+        || veg.height_min > veg.height_max
+    {
+        return Err(FoliageError::InvalidNumericState(
+            "vegetation limits must be finite and ordered",
+        ));
+    }
     let mut rng = SeededRng::new(config.seed);
-    let mut out = Vec::with_capacity(config.count as usize);
+    // Grow only as placements are accepted: a large requested count may
+    // produce no instances when terrain filters reject every candidate.
+    let mut out = Vec::new();
     let mut attempts = 0u32;
     let budget = config
         .count
         .saturating_mul(config.max_attempts_per_instance.max(1));
     while out.len() < config.count as usize && attempts < budget {
         attempts += 1;
-        let x = rng.range(config.area_min[0], config.area_max[0]);
-        let z = rng.range(config.area_min[1], config.area_max[1]);
+        // Compute the span in f64: finite f32 endpoints can have a
+        // difference larger than f32::MAX, even though every sampled
+        // point between them is representable as f32.
+        let sample_axis = |min: f32, max: f32, unit: f32| {
+            (f64::from(min) + f64::from(unit) * (f64::from(max) - f64::from(min))) as f32
+        };
+        let x = sample_axis(config.area_min[0], config.area_max[0], rng.next_f32());
+        let z = sample_axis(config.area_min[1], config.area_max[1], rng.next_f32());
         let h = height_at(x, z);
+        if !h.is_finite() {
+            return Err(FoliageError::InvalidNumericState(
+                "terrain height must be finite",
+            ));
+        }
         if h < veg.height_min || h > veg.height_max {
             continue;
         }
         // Slope from a 1 m central difference of the height fn.
-        let hx = height_at(x + 1.0, z) - height_at(x - 1.0, z);
-        let hz = height_at(x, z + 1.0) - height_at(x, z - 1.0);
+        let hx_plus = height_at(x + 1.0, z);
+        let hx_minus = height_at(x - 1.0, z);
+        let hz_plus = height_at(x, z + 1.0);
+        let hz_minus = height_at(x, z - 1.0);
+        if [hx_plus, hx_minus, hz_plus, hz_minus]
+            .iter()
+            .any(|v| !v.is_finite())
+        {
+            return Err(FoliageError::InvalidNumericState(
+                "terrain samples must be finite",
+            ));
+        }
+        let hx = hx_plus - hx_minus;
+        let hz = hz_plus - hz_minus;
         let slope = (hx * hx + hz * hz).sqrt() / 2.0;
         if slope > veg.max_slope {
             continue;
@@ -266,6 +407,7 @@ pub fn scatter(
 /// position + time, so the renderer can evaluate it per frame
 /// (or bake it into a shader uniform + per-instance phase).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "WindRaw")]
 pub struct Wind {
     /// Horizontal wind direction, [x, z]. Need not be unit
     /// length — it is normalized on construction.
@@ -289,6 +431,58 @@ fn default_gust_wave() -> f32 {
     0.05
 }
 
+#[derive(Deserialize)]
+struct WindRaw {
+    direction: [f32; 2],
+    strength: f32,
+    gust_strength: f32,
+    gust_frequency: f32,
+    #[serde(default = "default_gust_wave")]
+    gust_wave_number: f32,
+}
+
+impl TryFrom<WindRaw> for Wind {
+    type Error = FoliageError;
+
+    fn try_from(raw: WindRaw) -> Result<Self, Self::Error> {
+        if raw.direction.iter().any(|v| !v.is_finite())
+            || [
+                raw.strength,
+                raw.gust_strength,
+                raw.gust_frequency,
+                raw.gust_wave_number,
+            ]
+            .iter()
+            .any(|v| !v.is_finite())
+        {
+            return Err(FoliageError::InvalidNumericState(
+                "wind values must be finite",
+            ));
+        }
+        if raw.strength < 0.0 || raw.gust_strength < 0.0 || raw.gust_wave_number < 0.0 {
+            return Err(FoliageError::InvalidNumericState(
+                "wind magnitudes must be non-negative",
+            ));
+        }
+        if raw.gust_frequency <= 0.0 {
+            return Err(FoliageError::BadGustFrequency(raw.gust_frequency));
+        }
+        let length = raw.direction[0].hypot(raw.direction[1]);
+        let direction = if length < 1e-9 {
+            [1.0, 0.0]
+        } else {
+            [raw.direction[0] / length, raw.direction[1] / length]
+        };
+        Ok(Self {
+            direction,
+            strength: raw.strength,
+            gust_strength: raw.gust_strength,
+            gust_frequency: raw.gust_frequency,
+            gust_wave_number: raw.gust_wave_number,
+        })
+    }
+}
+
 impl Wind {
     pub fn new(
         direction: [f32; 2],
@@ -296,6 +490,20 @@ impl Wind {
         gust_strength: f32,
         gust_frequency: f32,
     ) -> Result<Self, FoliageError> {
+        if direction.iter().any(|v| !v.is_finite()) {
+            return Err(FoliageError::InvalidNumericState(
+                "wind direction must be finite",
+            ));
+        }
+        for (name, value) in [
+            ("strength", strength),
+            ("gust strength", gust_strength),
+            ("gust frequency", gust_frequency),
+        ] {
+            if !value.is_finite() {
+                return Err(FoliageError::InvalidNumericState(name));
+            }
+        }
         if strength < 0.0 {
             return Err(FoliageError::NegativeStrength(strength));
         }
@@ -305,7 +513,7 @@ impl Wind {
         if gust_frequency <= 0.0 || !gust_frequency.is_finite() {
             return Err(FoliageError::BadGustFrequency(gust_frequency));
         }
-        let len = (direction[0] * direction[0] + direction[1] * direction[1]).sqrt();
+        let len = direction[0].hypot(direction[1]);
         let direction = if len < 1e-9 {
             [1.0, 0.0]
         } else {
@@ -350,21 +558,44 @@ impl Wind {
 /// inputs -> same offset, and `|offset| <= wind.max_sway()`
 /// always (proven by the bound test below).
 pub fn sway_offset(wind: &Wind, instance: &Instance, time_secs: f32) -> [f32; 2] {
+    if wind.direction.iter().any(|v| !v.is_finite())
+        || !wind.strength.is_finite()
+        || !wind.gust_strength.is_finite()
+        || !wind.gust_frequency.is_finite()
+        || !wind.gust_wave_number.is_finite()
+        || instance.position.iter().any(|v| !v.is_finite())
+        || !instance.sway_phase.is_finite()
+        || !time_secs.is_finite()
+        || !wind.max_sway().is_finite()
+    {
+        return [0.0, 0.0];
+    }
     if wind.max_sway() <= 0.0 {
         return [0.0, 0.0];
     }
-    let steady = 0.5 + 0.5 * (time_secs + instance.sway_phase).sin();
-    let along = instance.position[0] * wind.direction[0]
-        + instance.position[2] * wind.direction[1];
-    let gust_phase = std::f32::consts::TAU * wind.gust_frequency * time_secs
-        + wind.gust_wave_number * along
-        + instance.sway_phase;
+    let direction_length = f64::from(wind.direction[0]).hypot(f64::from(wind.direction[1]));
+    let direction = if direction_length < 1e-9 {
+        [1.0, 0.0]
+    } else {
+        [
+            (f64::from(wind.direction[0]) / direction_length) as f32,
+            (f64::from(wind.direction[1]) / direction_length) as f32,
+        ]
+    };
+    // Every accepted f32 is finite, but the products/sums used for phases
+    // can overflow f32. f64 comfortably holds their full finite-f32 range.
+    let time = f64::from(time_secs);
+    let phase = f64::from(instance.sway_phase);
+    let steady = 0.5 + 0.5 * (time + phase).sin();
+    let along = f64::from(instance.position[0]) * f64::from(direction[0])
+        + f64::from(instance.position[2]) * f64::from(direction[1]);
+    let gust_phase = std::f64::consts::TAU * f64::from(wind.gust_frequency) * time
+        + f64::from(wind.gust_wave_number) * along
+        + phase;
     let gust = 0.5 + 0.5 * gust_phase.sin();
-    let magnitude = wind.strength * steady + wind.gust_strength * gust;
-    [
-        wind.direction[0] * magnitude,
-        wind.direction[1] * magnitude,
-    ]
+    let magnitude =
+        (f64::from(wind.strength) * steady + f64::from(wind.gust_strength) * gust) as f32;
+    [direction[0] * magnitude, direction[1] * magnitude]
 }
 
 // ---------------------------------------------------------------- cost
@@ -374,6 +605,7 @@ pub fn sway_offset(wind: &Wind, instance: &Instance, time_secs: f32) -> [f32; 2]
 /// the claim "costs almost nothing" is about call count, and
 /// the profiler worker measures the time side.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "DrawCostEstimateRaw")]
 pub struct DrawCostEstimate {
     /// Total instances across all types.
     pub instance_count: u32,
@@ -389,6 +621,36 @@ pub struct DrawCostEstimate {
     pub reduction_factor: f32,
     /// Instances per draw call with instancing (0 when empty).
     pub instances_per_draw_call: f32,
+}
+
+#[derive(Deserialize)]
+struct DrawCostEstimateRaw {
+    instance_count: u32,
+    type_count: u32,
+    draw_calls_without_instancing: u32,
+    draw_calls_with_instancing: u32,
+    reduction_factor: f32,
+    instances_per_draw_call: f32,
+}
+
+impl TryFrom<DrawCostEstimateRaw> for DrawCostEstimate {
+    type Error = FoliageError;
+
+    fn try_from(raw: DrawCostEstimateRaw) -> Result<Self, Self::Error> {
+        if !raw.reduction_factor.is_finite() || !raw.instances_per_draw_call.is_finite() {
+            return Err(FoliageError::InvalidNumericState(
+                "draw estimate values must be finite",
+            ));
+        }
+        Ok(Self {
+            instance_count: raw.instance_count,
+            type_count: raw.type_count,
+            draw_calls_without_instancing: raw.draw_calls_without_instancing,
+            draw_calls_with_instancing: raw.draw_calls_with_instancing,
+            reduction_factor: raw.reduction_factor,
+            instances_per_draw_call: raw.instances_per_draw_call,
+        })
+    }
 }
 
 /// Estimate draw calls for `instance_count` instances spread
@@ -411,22 +673,41 @@ pub fn estimate_draw_calls(
     if instances_per_draw == 0 {
         return Err(FoliageError::BadInstancesPerDraw(0));
     }
-    let per_type = vec![instance_count / type_count.max(1); type_count.max(1) as usize];
-    // Distribute the remainder one each so the total is exact.
-    let mut counts = per_type;
-    let mut rem = if type_count > 0 {
-        instance_count % type_count
-    } else {
-        0
-    };
-    for c in counts.iter_mut() {
-        if rem == 0 {
-            break;
-        }
-        *c += 1;
-        rem -= 1;
+    if type_count == 0 {
+        return Ok(DrawCostEstimate {
+            instance_count,
+            type_count: 0,
+            draw_calls_without_instancing: instance_count,
+            draw_calls_with_instancing: 0,
+            reduction_factor: 1.0,
+            instances_per_draw_call: 0.0,
+        });
     }
-    estimate_draw_calls_per_type(&counts, instances_per_draw)
+    let quotient = instance_count / type_count;
+    let remainder = instance_count % type_count;
+    let per_type_draws = |count: u32| u64::from(count.div_ceil(instances_per_draw));
+    let with = u64::from(remainder) * per_type_draws(quotient.saturating_add(1))
+        + u64::from(type_count - remainder) * per_type_draws(quotient);
+    let with =
+        u32::try_from(with).map_err(|_| FoliageError::EstimateOverflow("instanced draw calls"))?;
+    let active_types = instance_count.min(type_count);
+    let reduction = if with == 0 {
+        1.0
+    } else {
+        instance_count as f32 / with as f32
+    };
+    Ok(DrawCostEstimate {
+        instance_count,
+        type_count: active_types,
+        draw_calls_without_instancing: instance_count,
+        draw_calls_with_instancing: with,
+        reduction_factor: reduction,
+        instances_per_draw_call: if with == 0 {
+            0.0
+        } else {
+            instance_count as f32 / with as f32
+        },
+    })
 }
 
 /// Exact version: one entry per type with its real instance
@@ -438,15 +719,16 @@ pub fn estimate_draw_calls_per_type(
     if instances_per_draw == 0 {
         return Err(FoliageError::BadInstancesPerDraw(0));
     }
-    let instance_count: u32 = instances_per_type.iter().sum();
-    let type_count = instances_per_type
-        .iter()
-        .filter(|&&c| c > 0)
-        .count() as u32;
-    let with: u32 = instances_per_type
+    let type_count = instances_per_type.iter().filter(|&&c| c > 0).count() as u32;
+    let with = instances_per_type
         .iter()
         .map(|&c| c.div_ceil(instances_per_draw))
-        .sum();
+        .try_fold(0u32, |total, draws| total.checked_add(draws))
+        .ok_or(FoliageError::EstimateOverflow("instanced draw calls"))?;
+    let instance_count = instances_per_type
+        .iter()
+        .try_fold(0u32, |total, &count| total.checked_add(count))
+        .ok_or(FoliageError::EstimateOverflow("instance counts"))?;
     let without = instance_count;
     let reduction = if with == 0 {
         1.0
@@ -551,6 +833,59 @@ mod tests {
             ),
             Err(FoliageError::BadArea([10.0, 0.0], [10.0, 10.0]))
         );
+        assert!(matches!(
+            scatter(
+                &oak(),
+                &ScatterConfig::new([f32::NAN, 0.0], [10.0, 10.0], 5, 1),
+                &flat
+            ),
+            Err(FoliageError::InvalidNumericState(_))
+        ));
+        assert!(matches!(
+            scatter(
+                &oak(),
+                &ScatterConfig::new([0.0, 0.0], [10.0, 10.0], 5, 1),
+                &|_, _| f32::NAN
+            ),
+            Err(FoliageError::InvalidNumericState(_))
+        ));
+        let mut bad_veg = oak();
+        bad_veg.max_slope = f32::INFINITY;
+        assert!(matches!(
+            scatter(
+                &bad_veg,
+                &ScatterConfig::new([0.0, 0.0], [10.0, 10.0], 5, 1),
+                &flat
+            ),
+            Err(FoliageError::InvalidNumericState(_))
+        ));
+    }
+
+    #[test]
+    fn scatter_handles_finite_bounds_with_overflowing_f32_span() {
+        let config = ScatterConfig::new([-f32::MAX, 0.0], [f32::MAX, 1.0], 32, 7);
+        let instances = scatter(&oak(), &config, &flat).unwrap();
+        assert_eq!(instances.len(), 32);
+        for instance in instances {
+            assert!(instance.position[0].is_finite());
+            assert!((-f32::MAX..=f32::MAX).contains(&instance.position[0]));
+            assert!(instance.position[2].is_finite());
+            assert!((0.0..1.0).contains(&instance.position[2]));
+        }
+    }
+
+    #[test]
+    fn scatter_rejected_large_request_returns_empty() {
+        let mut config = ScatterConfig::new([0.0, 0.0], [1.0, 1.0], 100_000, 7);
+        config.max_attempts_per_instance = 1;
+        let attempts = std::cell::Cell::new(0u32);
+        let rejected = |_: f32, _: f32| {
+            attempts.set(attempts.get() + 1);
+            20_000.0
+        };
+        let instances = scatter(&oak(), &config, &rejected).unwrap();
+        assert!(instances.is_empty());
+        assert_eq!(attempts.get(), config.count);
     }
 
     #[test]
@@ -614,6 +949,26 @@ mod tests {
     }
 
     #[test]
+    fn sway_phases_remain_finite_for_extreme_finite_inputs() {
+        let wind = Wind {
+            direction: [1.0, 0.0],
+            strength: 1.0,
+            gust_strength: 1.0,
+            gust_frequency: f32::MAX,
+            gust_wave_number: f32::MAX,
+        };
+        let instance = Instance {
+            position: [f32::MAX, 0.0, -f32::MAX],
+            scale: 1.0,
+            rotation_y: 0.0,
+            sway_phase: f32::MAX,
+        };
+        let offset = sway_offset(&wind, &instance, f32::MAX);
+        assert!(offset.iter().all(|value| value.is_finite()));
+        assert!(offset[0] >= 0.0 && offset[0] <= wind.max_sway());
+    }
+
+    #[test]
     fn wind_rejects_bad_params() {
         assert_eq!(
             Wind::new([1.0, 0.0], -0.1, 0.0, 1.0),
@@ -627,9 +982,45 @@ mod tests {
             Wind::new([1.0, 0.0], 0.1, 0.0, 0.0),
             Err(FoliageError::BadGustFrequency(0.0))
         );
+        assert!(matches!(
+            Wind::new([1.0, 0.0], f32::NAN, 0.0, 1.0),
+            Err(FoliageError::InvalidNumericState(_))
+        ));
+        assert!(matches!(
+            Wind::new([1.0, 0.0], 0.1, f32::INFINITY, 1.0),
+            Err(FoliageError::InvalidNumericState(_))
+        ));
+        assert!(matches!(
+            Wind::new([f32::NAN, 0.0], 0.1, 0.0, 1.0),
+            Err(FoliageError::InvalidNumericState(_))
+        ));
         // A zero direction is normalised to east instead of failing.
         let w = Wind::new([0.0, 0.0], 0.1, 0.0, 1.0).unwrap();
         assert_eq!(w.direction, [1.0, 0.0]);
+        let invalid_wind = Wind {
+            gust_wave_number: f32::INFINITY,
+            ..w
+        };
+        let instance = Instance {
+            position: [0.0; 3],
+            scale: 1.0,
+            rotation_y: 0.0,
+            sway_phase: 0.0,
+        };
+        assert_eq!(sway_offset(&invalid_wind, &instance, 1.0), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn wind_normalizes_maximum_finite_direction_on_construction_and_deserialization() {
+        let wind = Wind::new([f32::MAX, 0.0], 0.1, 0.0, 1.0).unwrap();
+        assert_eq!(wind.direction, [1.0, 0.0]);
+
+        let encoded = format!(
+            r#"{{"direction":[{},0.0],"strength":0.1,"gust_strength":0.0,"gust_frequency":1.0}}"#,
+            f32::MAX
+        );
+        let decoded: Wind = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.direction, [1.0, 0.0]);
     }
 
     #[test]
@@ -650,6 +1041,12 @@ mod tests {
         assert_eq!(empty.draw_calls_with_instancing, 0);
         assert_eq!(empty.draw_calls_without_instancing, 0);
         assert_eq!(empty.reduction_factor, 1.0);
+        let huge_empty_types = estimate_draw_calls(0, u32::MAX, 1024).unwrap();
+        assert_eq!(huge_empty_types.instance_count, 0);
+        assert_eq!(huge_empty_types.type_count, 0);
+        assert_eq!(huge_empty_types.draw_calls_with_instancing, 0);
+        assert_eq!(huge_empty_types.draw_calls_without_instancing, 0);
+        assert_eq!(huge_empty_types.reduction_factor, 1.0);
         // Per-type version: empty types draw nothing.
         let per = estimate_draw_calls_per_type(&[1000, 0, 250], 1024).unwrap();
         assert_eq!(per.draw_calls_with_instancing, 2);
@@ -658,6 +1055,31 @@ mod tests {
         assert_eq!(
             estimate_draw_calls(10, 2, 0),
             Err(FoliageError::BadInstancesPerDraw(0))
+        );
+        for (instances, expected_without) in [(10, 10), (0, 0)] {
+            let no_types = estimate_draw_calls(instances, 0, 1024).unwrap();
+            assert_eq!(no_types.instance_count, instances);
+            assert_eq!(no_types.type_count, 0);
+            assert_eq!(no_types.draw_calls_without_instancing, expected_without);
+            assert_eq!(no_types.draw_calls_with_instancing, 0);
+            assert_eq!(no_types.reduction_factor, 1.0);
+            assert_eq!(no_types.instances_per_draw_call, 0.0);
+        }
+    }
+
+    #[test]
+    fn per_type_estimator_rejects_overflowing_instance_total() {
+        assert_eq!(
+            estimate_draw_calls_per_type(&[u32::MAX, 1], u32::MAX),
+            Err(FoliageError::EstimateOverflow("instance counts"))
+        );
+    }
+
+    #[test]
+    fn per_type_estimator_rejects_overflowing_draw_call_total() {
+        assert_eq!(
+            estimate_draw_calls_per_type(&[u32::MAX, u32::MAX], 1),
+            Err(FoliageError::EstimateOverflow("instanced draw calls"))
         );
     }
 
@@ -687,6 +1109,27 @@ mod tests {
     }
 
     #[test]
+    fn deserialization_rejects_invalid_numeric_rules() {
+        let mut veg = serde_json::to_value(oak()).unwrap();
+        veg["scale_min"] = serde_json::json!(-1.0);
+        assert!(serde_json::from_value::<VegetationType>(veg).is_err());
+
+        let mut wind = serde_json::to_value(Wind::calm()).unwrap();
+        wind["gust_wave_number"] = serde_json::json!(-0.1);
+        assert!(serde_json::from_value::<Wind>(wind).is_err());
+
+        let mut instance = serde_json::to_value(Instance {
+            position: [1.0, 2.0, 3.0],
+            scale: 1.0,
+            rotation_y: 0.0,
+            sway_phase: 0.0,
+        })
+        .unwrap();
+        instance["rotation_y"] = serde_json::json!("NaN");
+        assert!(serde_json::from_value::<Instance>(instance).is_err());
+    }
+
+    #[test]
     fn rng_stream_is_stable_across_constructions() {
         let mut a = SeededRng::new(1234);
         let mut b = SeededRng::new(1234);
@@ -696,5 +1139,25 @@ mod tests {
         }
         let mut c = SeededRng::new(1235);
         assert_ne!(a.next_u64(), c.next_u64());
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+
+    #[test]
+    fn non_unit_public_wind_direction_preserves_sway_bound() {
+        let mut wind = Wind::new([1.0, 0.0], 0.3, 0.5, 0.5).unwrap();
+        wind.direction = [2.0, 0.0];
+        let instance = Instance {
+            position: [0.0, 0.0, 0.0],
+            scale: 1.0,
+            rotation_y: 0.0,
+            sway_phase: std::f32::consts::FRAC_PI_2,
+        };
+        let offset = sway_offset(&wind, &instance, 0.0);
+        let magnitude = offset[0].hypot(offset[1]);
+        assert!(magnitude <= wind.max_sway() + 1e-6);
     }
 }

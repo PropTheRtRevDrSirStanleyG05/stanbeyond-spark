@@ -102,7 +102,10 @@ mod tests {
     use crate::config::AiAssist;
     use crate::testing::{frozen_script, MockInterpreter, ScriptedDriver};
 
-    fn tools_for<'a>(cfg: &'a AiAssist, driver: &'a ScriptedDriver) -> PlaytestTools<'a, ScriptedDriver> {
+    fn tools_for<'a>(
+        cfg: &'a AiAssist,
+        driver: &'a ScriptedDriver,
+    ) -> PlaytestTools<'a, ScriptedDriver> {
         PlaytestTools::new(cfg, driver)
     }
 
@@ -118,9 +121,16 @@ mod tests {
         let err = tools_for(&cfg, &driver)
             .call(TOOL_NAME, &json!({}), Some(&mock))
             .unwrap_err();
-        assert!(err.contains("disabled — enable AI, then enable this feature"), "got: {err}");
+        assert!(
+            err.contains("disabled — enable AI, then enable this feature"),
+            "got: {err}"
+        );
         assert_eq!(mock.calls(), 0, "gate 1 off must mean zero BYOK calls");
-        assert_eq!(driver.steps(), 0, "gate 1 off must mean no MCP play session");
+        assert_eq!(
+            driver.steps(),
+            0,
+            "gate 1 off must mean no MCP play session"
+        );
         assert_eq!(driver.moves(), 0);
     }
 
@@ -136,9 +146,16 @@ mod tests {
         let err = tools_for(&cfg, &driver)
             .call(TOOL_NAME, &json!({}), Some(&mock))
             .unwrap_err();
-        assert!(err.contains("disabled — enable AI, then enable this feature"), "got: {err}");
+        assert!(
+            err.contains("disabled — enable AI, then enable this feature"),
+            "got: {err}"
+        );
         assert_eq!(mock.calls(), 0, "gate 2 off must mean zero BYOK calls");
-        assert_eq!(driver.steps(), 0, "gate 2 off must mean no MCP play session");
+        assert_eq!(
+            driver.steps(),
+            0,
+            "gate 2 off must mean no MCP play session"
+        );
     }
 
     #[test]

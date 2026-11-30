@@ -128,8 +128,7 @@ mod tests {
             stall_ticks: 60,
             ..AiAssist::default()
         };
-        let back: AiAssist =
-            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        let back: AiAssist = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(back.playtest_on());
         assert_eq!(back.stall_ticks, 60);
     }

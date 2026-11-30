@@ -141,7 +141,9 @@ impl CollabPanelState {
         }
         let parsed: Result<std::net::SocketAddr, _> = addr.parse();
         if let Err(e) = parsed {
-            return Err(format!("join address {addr:?} is not a valid host:port ({e})"));
+            return Err(format!(
+                "join address {addr:?} is not a valid host:port ({e})"
+            ));
         }
         if self.display_name.trim().is_empty() {
             return Err("display name must not be empty".to_string());
@@ -323,7 +325,9 @@ mod tests {
         });
         assert!(panel.pending_join.is_some());
         // The panel shows the confirmation line before any accept.
-        assert!(panel.status_line().contains("replaces your current project"));
+        assert!(panel
+            .status_line()
+            .contains("replaces your current project"));
         assert!(!panel.join_accepted);
 
         // Decline: offer gone, local project untouched (the panel
@@ -362,10 +366,7 @@ mod tests {
         // Refresh in place, no duplicate.
         panel.note_peer(peer("bob-1", "Bob", Some("obj-tree")));
         assert_eq!(panel.peers.len(), 2);
-        assert_eq!(
-            panel.peers[1].selected_object.as_deref(),
-            Some("obj-tree")
-        );
+        assert_eq!(panel.peers[1].selected_object.as_deref(), Some("obj-tree"));
         assert!(panel.remove_peer("bob-1"));
         assert!(!panel.remove_peer("bob-1"));
         assert_eq!(panel.peers.len(), 1);

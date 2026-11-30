@@ -43,6 +43,8 @@ pub enum StreamingError {
     UnknownPage(u32),
     #[error("page {0} is already queued for loading")]
     AlreadyQueued(u32),
+    #[error("multiple texture-scoped requests require run_frame_with_request")]
+    TextureIdentityRequired,
     #[error("per-frame budget must be > 0 work units, got {0}")]
     BadBudget(u32),
     #[error("shader job id {0} is unknown")]
@@ -127,7 +129,14 @@ pub fn page_priority(page: &TexturePage) -> f32 {
     if !page.visible {
         return 0.0;
     }
-    let coverage = page.screen_coverage.clamp(0.0, 1.0);
+    // Coverage comes from public, serializable page data. NaN
+    // propagates through `clamp` and makes priority comparisons
+    // unordered, so treat any non-finite value as no coverage.
+    let coverage = if page.screen_coverage.is_finite() {
+        page.screen_coverage.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let detail = 1.0 / (page.mip_level as f32 + 1.0);
     coverage + detail
 }
@@ -227,8 +236,12 @@ impl VirtualTexture {
 // ---------------------------------------------------------------- scheduler
 
 /// One load request in the scheduler's queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadRequest {
+    /// Asset id for texture pages; `None` for generic requests queued
+    /// through [`StreamingScheduler::request`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_id: Option<String>,
     pub page_id: u32,
     /// Work units this load costs (copied from the page at
     /// queue time so the budget math stays stable).
@@ -239,11 +252,9 @@ pub struct LoadRequest {
 /// per-frame work budget — the same pattern as world
 /// streaming, so a huge texture can never hitch a frame.
 ///
-/// The loader is a caller-supplied `FnMut(page_id) -> bool`
-/// (the renderer's real uploader, or a fake in tests) that
-/// reports whether the load finished this call. A load that
-/// reports `false` stays Loading and is retried next frame;
-/// the budget is still spent for the attempt.
+/// Use [`StreamingScheduler::run_frame_with_request`] when the queue
+/// contains pages from multiple textures, so the loader receives the
+/// asset id as well as the page id.
 #[derive(Debug, Default)]
 pub struct StreamingScheduler {
     queue: VecDeque<LoadRequest>,
@@ -263,24 +274,73 @@ impl StreamingScheduler {
     /// Queue a page for loading. Duplicate requests are
     /// refused: the page is already on its way.
     pub fn request(&mut self, page_id: u32, cost: u32) -> Result<(), StreamingError> {
-        if self.queue.iter().any(|r| r.page_id == page_id) {
+        if self
+            .queue
+            .iter()
+            .any(|r| r.texture_id.is_none() && r.page_id == page_id)
+        {
             return Err(StreamingError::AlreadyQueued(page_id));
         }
         self.queue.push_back(LoadRequest {
+            texture_id: None,
             page_id,
             cost: cost.max(1),
         });
         Ok(())
     }
 
-    /// Queue every page of `texture` that needs loading, in
-    /// priority order (highest first). Already-queued pages
-    /// are skipped, not duplicated.
-    pub fn request_texture(&mut self, texture: &VirtualTexture) {
-        for id in texture.prioritized_load_order() {
-            let cost = texture.page(id).map(|p| p.load_cost).unwrap_or(4);
-            let _ = self.request(id, cost);
+    /// Queue one page of a named texture. Page ids are local to a
+    /// texture, so requests from different texture ids remain distinct.
+    pub fn request_for_texture(
+        &mut self,
+        texture_id: &str,
+        page_id: u32,
+        cost: u32,
+    ) -> Result<(), StreamingError> {
+        if self.queue.iter().any(|request| {
+            request.texture_id.as_deref() == Some(texture_id) && request.page_id == page_id
+        }) {
+            return Err(StreamingError::AlreadyQueued(page_id));
         }
+        self.queue.push_back(LoadRequest {
+            texture_id: Some(texture_id.to_string()),
+            page_id,
+            cost: cost.max(1),
+        });
+        Ok(())
+    }
+
+    /// Refresh the queued pages of `texture` that need loading, in
+    /// current priority order (highest first). Existing requests for
+    /// this texture are reordered and repriced; pages no longer Evicted
+    /// are removed. Requests for other textures keep their relative order.
+    pub fn request_texture(&mut self, texture: &VirtualTexture) {
+        let refreshed: Vec<LoadRequest> = texture
+            .prioritized_load_order()
+            .into_iter()
+            .filter_map(|id| {
+                texture.page(id).map(|page| LoadRequest {
+                    texture_id: Some(texture.id.clone()),
+                    page_id: id,
+                    cost: page.load_cost.max(1),
+                })
+            })
+            .collect();
+
+        let mut retained = VecDeque::with_capacity(self.queue.len() + refreshed.len());
+        let mut insertion_index = None;
+        while let Some(request) = self.queue.pop_front() {
+            if request.texture_id.as_deref() == Some(texture.id.as_str()) {
+                insertion_index.get_or_insert(retained.len());
+            } else {
+                retained.push_back(request);
+            }
+        }
+        let insertion_index = insertion_index.unwrap_or(retained.len());
+        for (offset, request) in refreshed.into_iter().enumerate() {
+            retained.insert(insertion_index + offset, request);
+        }
+        self.queue = retained;
     }
 
     pub fn queued_count(&self) -> usize {
@@ -289,6 +349,11 @@ impl StreamingScheduler {
 
     pub fn queued_ids(&self) -> Vec<u32> {
         self.queue.iter().map(|r| r.page_id).collect()
+    }
+
+    /// Queued requests with their texture identity and work cost.
+    pub fn queued_requests(&self) -> Vec<LoadRequest> {
+        self.queue.iter().cloned().collect()
     }
 
     /// Drain the queue for one frame under `budget_units` of
@@ -311,20 +376,77 @@ impl StreamingScheduler {
         if budget_units == 0 {
             return Err(StreamingError::BadBudget(0));
         }
+        let mut texture_id = None;
+        let mut has_unscoped_request = false;
+        for request in &self.queue {
+            match request.texture_id.as_deref() {
+                Some(id) if texture_id.is_none() => texture_id = Some(id),
+                Some(id) if texture_id != Some(id) => {
+                    return Err(StreamingError::TextureIdentityRequired);
+                }
+                None => has_unscoped_request = true,
+                _ => {}
+            }
+        }
+        if texture_id.is_some() && has_unscoped_request {
+            return Err(StreamingError::TextureIdentityRequired);
+        }
+        let mut page_loader = |request: &LoadRequest| loader(request.page_id);
+        self.run_frame_with_request(budget_units, &mut page_loader)
+            .map(|completed| {
+                completed
+                    .into_iter()
+                    .map(|request| request.page_id)
+                    .collect()
+            })
+    }
+
+    /// Drain the queue with full request identity. The loader receives a
+    /// reference to each request, including `texture_id`, so one scheduler
+    /// can safely serve several textures whose pages share local ids.
+    /// A `false` result stays queued for the next frame; its cost is still
+    /// charged for the current attempt.
+    /// If the loader panics, its current request is restored to the front
+    /// of the queue and the panic resumes.
+    pub fn run_frame_with_request(
+        &mut self,
+        budget_units: u32,
+        loader: &mut dyn FnMut(&LoadRequest) -> bool,
+    ) -> Result<Vec<LoadRequest>, StreamingError> {
+        if budget_units == 0 {
+            return Err(StreamingError::BadBudget(0));
+        }
         let mut spent = 0u32;
         let mut completed = Vec::new();
-        while let Some(req) = self.queue.front().copied() {
-            if spent + req.cost > budget_units {
+        // Visit only requests that were queued at frame start. An
+        // unfinished request is put back at the tail for the next frame.
+        let mut remaining = self.queue.len();
+        while remaining > 0 {
+            let Some(req) = self.queue.front().cloned() else {
+                break;
+            };
+            if req.cost > budget_units - spent {
                 break;
             }
             self.queue.pop_front();
+            remaining -= 1;
             spent += req.cost;
-            if loader(req.page_id) {
-                completed.push(req.page_id);
+            let loaded =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader(&req))) {
+                    Ok(loaded) => loaded,
+                    Err(payload) => {
+                        self.queue.push_front(req);
+                        self.last_frame_spent = spent;
+                        self.last_frame_completed = completed.len() as u32;
+                        self.last_frame_deferred = self.queue.len();
+                        std::panic::resume_unwind(payload);
+                    }
+                };
+            if loaded {
+                completed.push(req);
+            } else {
+                self.queue.push_back(req);
             }
-            // A failed attempt stays out of the queue: the
-            // caller re-requests it (its page is still
-            // Evicted, so `request_texture` picks it up again).
         }
         self.last_frame_spent = spent;
         self.last_frame_completed = completed.len() as u32;
@@ -669,19 +791,175 @@ mod tests {
     }
 
     #[test]
+    fn shared_scheduler_keeps_texture_identity_for_duplicate_local_page_ids() {
+        let a = VirtualTexture::new("albedo", 128, &[1]);
+        let b = VirtualTexture::new("normal", 128, &[1]);
+        let mut scheduler = StreamingScheduler::new();
+        scheduler.request_texture(&a);
+        scheduler.request_texture(&b);
+
+        assert_eq!(scheduler.queued_count(), 2);
+        assert_eq!(
+            scheduler.queued_requests(),
+            vec![
+                LoadRequest {
+                    texture_id: Some("albedo".into()),
+                    page_id: 0,
+                    cost: 4,
+                },
+                LoadRequest {
+                    texture_id: Some("normal".into()),
+                    page_id: 0,
+                    cost: 4,
+                },
+            ]
+        );
+        assert_eq!(
+            scheduler.run_frame(8, &mut |_| true),
+            Err(StreamingError::TextureIdentityRequired)
+        );
+        assert_eq!(
+            scheduler.queued_count(),
+            2,
+            "failed legacy call must not drain"
+        );
+
+        let mut loaded = Vec::new();
+        let completed = scheduler
+            .run_frame_with_request(8, &mut |request| {
+                loaded.push((request.texture_id.clone(), request.page_id));
+                true
+            })
+            .unwrap();
+        assert_eq!(
+            loaded,
+            vec![(Some("albedo".into()), 0), (Some("normal".into()), 0)]
+        );
+        assert_eq!(completed.len(), 2);
+        assert_eq!(scheduler.queued_count(), 0);
+    }
+
+    #[test]
+    fn request_texture_refreshes_priority_cost_and_residency() {
+        let mut texture = VirtualTexture::new("terrain", 128, &[4]);
+        for (page, coverage) in texture.pages.iter_mut().zip([0.9, 0.6, 0.3, 0.1]) {
+            page.visible = true;
+            page.screen_coverage = coverage;
+        }
+        let mut scheduler = StreamingScheduler::new();
+        scheduler.request_texture(&texture);
+        assert_eq!(scheduler.queued_ids(), vec![0, 1, 2, 3]);
+
+        // The renderer updates coverage and residency every frame. A
+        // page that became resident must leave the queue, while the
+        // remaining pages must follow their new priorities and costs.
+        texture.pages[0].residency = Residency::Resident;
+        texture.pages[1].screen_coverage = 0.2;
+        texture.pages[2].screen_coverage = 0.9;
+        texture.pages[3].screen_coverage = 0.5;
+        texture.pages[2].load_cost = 2;
+        scheduler.request_texture(&texture);
+
+        assert_eq!(
+            scheduler.queued_requests(),
+            vec![
+                LoadRequest {
+                    texture_id: Some("terrain".into()),
+                    page_id: 2,
+                    cost: 2,
+                },
+                LoadRequest {
+                    texture_id: Some("terrain".into()),
+                    page_id: 3,
+                    cost: 4,
+                },
+                LoadRequest {
+                    texture_id: Some("terrain".into()),
+                    page_id: 1,
+                    cost: 4,
+                },
+            ]
+        );
+
+        let refreshed = scheduler.queued_requests();
+        scheduler.request_texture(&texture);
+        assert_eq!(
+            scheduler.queued_requests(),
+            refreshed,
+            "refresh is idempotent"
+        );
+    }
+
+    #[test]
+    fn loader_panic_restores_request_for_a_later_frame() {
+        let mut scheduler = StreamingScheduler::new();
+        scheduler.request(7, 2).unwrap();
+        let request = LoadRequest {
+            texture_id: None,
+            page_id: 7,
+            cost: 2,
+        };
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ =
+                scheduler.run_frame_with_request(2, &mut |_| panic!("simulated loader failure"));
+        }));
+        assert!(panic.is_err());
+        assert_eq!(scheduler.queued_requests(), vec![request.clone()]);
+        assert_eq!(scheduler.last_frame_spent, 2);
+        assert_eq!(scheduler.last_frame_completed, 0);
+        assert_eq!(scheduler.last_frame_deferred, 1);
+
+        let completed = scheduler.run_frame_with_request(2, &mut |_| true).unwrap();
+        assert_eq!(completed, vec![request]);
+        assert_eq!(scheduler.queued_count(), 0);
+    }
+
+    #[test]
+    fn max_budget_does_not_overflow_on_next_request() {
+        let mut sched = StreamingScheduler::new();
+        sched.request(1, u32::MAX).unwrap();
+        sched.request(2, 1).unwrap();
+        let mut loaded = Vec::new();
+
+        let done = sched
+            .run_frame(u32::MAX, &mut |id| {
+                loaded.push(id);
+                true
+            })
+            .unwrap();
+
+        assert_eq!(done, vec![1]);
+        assert_eq!(loaded, vec![1]);
+        assert_eq!(sched.last_frame_spent, u32::MAX);
+        assert_eq!(sched.queued_count(), 1);
+        assert_eq!(sched.queued_ids(), vec![2]);
+    }
+
+    #[test]
     fn budget_rejects_zero_and_duplicate_requests() {
         let mut s = StreamingScheduler::new();
-        assert_eq!(s.run_frame(0, &mut |_| true), Err(StreamingError::BadBudget(0)));
+        assert_eq!(
+            s.run_frame(0, &mut |_| true),
+            Err(StreamingError::BadBudget(0))
+        );
         s.request(5, 2).unwrap();
         assert_eq!(s.request(5, 2), Err(StreamingError::AlreadyQueued(5)));
-        // A failed loader attempt still spends budget and drops
-        // the request; the page can be re-requested next frame.
-        let done = s.run_frame(10, &mut |_| false).unwrap();
+        // An incomplete load still spends budget and stays queued for
+        // one retry on the next frame, not repeated attempts this frame.
+        let mut attempts = 0;
+        let done = s
+            .run_frame(10, &mut |_| {
+                attempts += 1;
+                false
+            })
+            .unwrap();
         assert!(done.is_empty());
-        assert_eq!(s.queued_count(), 0);
-        s.request(5, 2).unwrap();
+        assert_eq!(attempts, 1);
+        assert_eq!(s.queued_count(), 1);
         let done = s.run_frame(10, &mut |_| true).unwrap();
         assert_eq!(done, vec![5]);
+        assert_eq!(s.queued_count(), 0);
     }
 
     #[test]
@@ -700,8 +978,12 @@ mod tests {
     #[test]
     fn shader_jobs_complete_without_blocking_the_frame() {
         let mut compiler = ShaderCompiler::new(2);
-        compiler.queue(1, "pbr_lit", "shaders/pbr.wgsl", 2, false).unwrap();
-        compiler.queue(2, "sky", "shaders/sky.wgsl", 1, false).unwrap();
+        compiler
+            .queue(1, "pbr_lit", "shaders/pbr.wgsl", 2, false)
+            .unwrap();
+        compiler
+            .queue(2, "sky", "shaders/sky.wgsl", 1, false)
+            .unwrap();
         // Before any poll: both Queued, both draw the placeholder.
         assert_eq!(compiler.state(1), Some(ShaderState::Queued));
         assert!(matches!(compiler.shader(1), ShaderRef::Placeholder(_)));
@@ -801,6 +1083,7 @@ mod tests {
         let back: ShaderJob = serde_json::from_str(&json).unwrap();
         assert_eq!(job, back);
         let req = LoadRequest {
+            texture_id: None,
             page_id: 3,
             cost: 4,
         };

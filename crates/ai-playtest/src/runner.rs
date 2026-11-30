@@ -91,13 +91,15 @@ impl<'a, D: PlayDriver> PlaytestRunner<'a, D> {
         let mut completed = false;
         let mut ticks_to_complete = None;
         let mut live_physics = false;
-        let deaths = 0u32;
-        let damage = 0.0f32;
+        let mut deaths = 0u32;
+        let mut damage = 0.0f32;
         let mut initial_dist: Option<f32> = None;
 
         for _ in 0..self.config.max_ticks {
             let snap = self.driver.snapshot().map_err(PlaytestError::Driver)?;
             ticks_run += 1;
+            deaths = snap.deaths;
+            damage = snap.damage_taken;
 
             // Objective progress = 1 - (current distance / initial distance).
             let progress = match (snap.player_pos, snap.objective_pos) {
@@ -261,7 +263,10 @@ mod tests {
     use crate::config::AiAssist;
     use crate::testing::{frozen_script, ScriptedDriver};
 
-    fn runner_for<'a>(cfg: &'a AiAssist, driver: &'a ScriptedDriver) -> PlaytestRunner<'a, ScriptedDriver> {
+    fn runner_for<'a>(
+        cfg: &'a AiAssist,
+        driver: &'a ScriptedDriver,
+    ) -> PlaytestRunner<'a, ScriptedDriver> {
         PlaytestRunner::new(cfg, driver)
     }
 
@@ -301,5 +306,34 @@ mod tests {
         assert_eq!(report.ticks_run, 30);
         assert!(report.model_notes.is_none());
         assert!(driver.steps() > 0);
+    }
+
+    #[test]
+    fn report_uses_cumulative_driver_counters() {
+        let cfg = AiAssist {
+            ai_enabled: true,
+            playtest_enabled: true,
+            max_ticks: 3,
+            stall_ticks: 30,
+            ..AiAssist::default()
+        };
+        let mut script = frozen_script(3, [1.0, 0.0, 0.0]);
+        script[0].deaths = 0;
+        script[0].damage_taken = 0.0;
+        script[1].deaths = 1;
+        script[1].damage_taken = 2.5;
+        script[2].deaths = 2;
+        script[2].damage_taken = 7.5;
+        let driver = ScriptedDriver::new(script);
+
+        let report = runner_for(&cfg, &driver).run(None).unwrap();
+
+        assert_eq!(report.deaths, 2);
+        assert_eq!(report.damage_taken, 7.5);
+        assert!(
+            report.summary.contains("died 2 time(s)"),
+            "{}",
+            report.summary
+        );
     }
 }

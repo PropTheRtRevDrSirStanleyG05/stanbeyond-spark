@@ -27,6 +27,9 @@
 //! CREATE LIGHT "name"[, TYPE, intensity]
 //! CREATE CAMERA "name"         CREATE TEXT "name"
 //! MOVE obj, x, y[, z]          (obj = variable id or "Name")
+//! DRAW RECT x,y,w,h,r,g,b,a    DRAW CIRCLE x,y,radius,r,g,b,a
+//! DRAW LINE x1,y1,x2,y2,width,r,g,b,a
+//! DRAW BEZIER x0,y0,c1x,c1y,c2x,c2y,x3,y3,width,r,g,b,a
 //! SET obj, "key", value
 //! SET PHYSICS obj, "mass", 2.0    (also: mass, friction, bounce,
 //!                                  gravity, static, enabled, ccd, shape)
@@ -40,7 +43,7 @@
 //!   | EVERY FRAME
 //!   IF VISIBLE "obj" THEN | IF SCORE > n THEN | IF ALWAYS THEN
 //!     ADD SCORE n
-//!     PLAY SOUND "file"
+//!     PLAY SOUND "name"
 //!     MOVE "obj", x, y
 //!     DESTROY "obj"
 //!     SET "obj", "key", value
@@ -81,6 +84,8 @@ impl std::error::Error for BasicError {}
 /// One event-row action collected inside an `ON ... ENDON` block.
 #[derive(Debug, Clone, PartialEq)]
 struct EventAction {
+    /// 1-based Basic source line for debugger/source mapping.
+    line: usize,
     action: String,
     target: Option<String>,
     arg: Option<String>,
@@ -158,11 +163,15 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
         let (keyword, rest) = split_keyword(&line);
         let kw = keyword.to_ascii_uppercase();
 
+        // Reserve one generated line for every event-block source line.
+        // Event actions are filled with their registration calls at ENDON.
+        if in_event(&stack) {
+            out.push("--".to_string());
+        }
         // Inside an ON block only event syntax is allowed.
         if in_event(&stack) {
             match kw.as_str() {
-                "IF" | "ENDIF" | "ENDON" | "ADD" | "PLAY" | "DESTROY" | "MOVE"
-                | "SET" => {}
+                "IF" | "ENDIF" | "ENDON" | "ADD" | "PLAY" | "DESTROY" | "MOVE" | "SET" => {}
                 _ => {
                     return Err(BasicError {
                         line: line_no,
@@ -179,7 +188,11 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
 
         match kw.as_str() {
             "PRINT" => {
-                out.push(format!("{}print({})", indent(stack.len()), print_args(&rest)));
+                out.push(format!(
+                    "{}print({})",
+                    indent(stack.len()),
+                    print_args(&rest)
+                ));
             }
             "LET" => {
                 out.push(format!(
@@ -196,7 +209,8 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                             message: "nested IF inside an ON event block is not supported (one condition per block)".to_string(),
                         });
                     }
-                    let cond = strip_trailing_then(rest.trim());
+                    let header = strip_inline_comment(rest.trim());
+                    let cond = strip_trailing_then(header.trim());
                     let (condition, arg) = translate_event_condition(cond, line_no)?;
                     let ctx = event_ctx(&mut stack).ok_or_else(|| BasicError {
                         line: line_no,
@@ -207,7 +221,8 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                     stack.push(Block::EventIf);
                 } else {
                     // `IF cond THEN` — strip a trailing THEN keyword (case-insensitive).
-                    let cond = strip_trailing_then(rest.trim());
+                    let header = strip_inline_comment(rest.trim());
+                    let cond = strip_trailing_then(header.trim());
                     out.push(format!(
                         "{}if {} then",
                         indent(stack.len()),
@@ -223,7 +238,8 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                         message: "ELSEIF without a matching IF".to_string(),
                     });
                 }
-                let cond = strip_trailing_then(rest.trim());
+                let header = strip_inline_comment(rest.trim());
+                let cond = strip_trailing_then(header.trim());
                 out.push(format!(
                     "{}elseif {} then",
                     indent(stack.len().saturating_sub(1)),
@@ -255,7 +271,8 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                 }
             },
             "FOR" => {
-                let header = translate_for(&rest, line_no)?;
+                let header = strip_inline_comment(rest.trim());
+                let header = translate_for(&header, line_no)?;
                 out.push(format!("{}{}", indent(stack.len()), header));
                 stack.push(Block::For);
             }
@@ -269,10 +286,11 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                 out.push(format!("{}end", indent(stack.len())));
             }
             "WHILE" => {
+                let condition = strip_inline_comment(rest.trim());
                 out.push(format!(
                     "{}while {} do",
                     indent(stack.len()),
-                    translate_condition(rest.trim())
+                    translate_condition(condition.trim())
                 ));
                 stack.push(Block::While);
             }
@@ -346,6 +364,7 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                         .expect("in_event implies an Event on the stack")
                         .actions
                         .push(EventAction {
+                            line: line_no,
                             action: "move_to".to_string(),
                             target: Some(strip_quotes(&target)),
                             arg: Some(coords),
@@ -357,6 +376,14 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                         translate_move(&rest, line_no)?
                     ));
                 }
+            }
+            "DRAW" => {
+                let (kind, arguments) = split_keyword(rest.trim());
+                out.push(format!(
+                    "{}{}",
+                    indent(stack.len()),
+                    translate_draw(&kind, &arguments, line_no)?
+                ));
             }
             "SET" => {
                 if in_event(&stack) {
@@ -374,12 +401,12 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                         _ => {}
                     }
                     let parts = split_outside_strings(&rest, ',');
-                    let args: Vec<String> =
-                        parts.iter().map(|p| p.trim().to_string()).collect();
+                    let args: Vec<String> = parts.iter().map(|p| p.trim().to_string()).collect();
                     if args.len() != 3 {
                         return Err(BasicError {
                             line: line_no,
-                            message: "inside an ON block, SET needs an object, a key and a value".to_string(),
+                            message: "inside an ON block, SET needs an object, a key and a value"
+                                .to_string(),
                         });
                     }
                     let target = strip_quotes(&args[0]);
@@ -388,6 +415,7 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                         .expect("in_event implies an Event on the stack")
                         .actions
                         .push(EventAction {
+                            line: line_no,
                             action: "set_property".to_string(),
                             target: Some(target),
                             arg: Some(format!("{}={}", key, args[2])),
@@ -413,6 +441,7 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                         .expect("in_event implies an Event on the stack")
                         .actions
                         .push(EventAction {
+                            line: line_no,
                             action: "destroy_object".to_string(),
                             target: Some(strip_quotes(target)),
                             arg: None,
@@ -429,7 +458,8 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                 if !in_event(&stack) {
                     return Err(BasicError {
                         line: line_no,
-                        message: "ADD is only available inside an ON event block (ADD SCORE n)".to_string(),
+                        message: "ADD is only available inside an ON event block (ADD SCORE n)"
+                            .to_string(),
                     });
                 }
                 let (first, tail) = split_keyword(rest.trim());
@@ -450,6 +480,7 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                     .expect("in_event implies an Event on the stack")
                     .actions
                     .push(EventAction {
+                        line: line_no,
                         action: "add_score".to_string(),
                         target: None,
                         arg: Some(n.to_string()),
@@ -459,27 +490,30 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                 if !in_event(&stack) {
                     return Err(BasicError {
                         line: line_no,
-                        message: "PLAY SOUND is only available inside an ON event block in v0.1 (there is no audio system yet)".to_string(),
+                        message: "PLAY SOUND is only available inside an ON event block in v0.1"
+                            .to_string(),
                     });
                 }
                 let (first, tail) = split_keyword(rest.trim());
                 if !first.eq_ignore_ascii_case("SOUND") {
                     return Err(BasicError {
                         line: line_no,
-                        message: "inside an ON block, PLAY only supports PLAY SOUND \"file\"".to_string(),
+                        message: "inside an ON block, PLAY only supports PLAY SOUND \"name\""
+                            .to_string(),
                     });
                 }
                 let file = strip_quotes(tail.trim());
                 if file.is_empty() {
                     return Err(BasicError {
                         line: line_no,
-                        message: "PLAY SOUND needs a file".to_string(),
+                        message: "PLAY SOUND needs a non-empty sound name".to_string(),
                     });
                 }
                 event_ctx(&mut stack)
                     .expect("in_event implies an Event on the stack")
                     .actions
                     .push(EventAction {
+                        line: line_no,
                         action: "play_sound".to_string(),
                         target: None,
                         arg: Some(file),
@@ -494,6 +528,7 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                 }
                 let ctx = translate_on(rest.trim(), line_no)?;
                 stack.push(Block::Event(ctx));
+                out.push("--".to_string());
             }
             "EVERY" => {
                 if in_event(&stack) {
@@ -509,32 +544,37 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                     });
                 }
                 stack.push(Block::Event(EventCtx::new("every_frame", None)));
+                out.push("--".to_string());
             }
-            "ENDON" => match stack.pop() {
-                Some(Block::Event(ctx)) => {
-                    if ctx.actions.is_empty() {
-                        return Err(BasicError {
+            "ENDON" => {
+                match stack.pop() {
+                    Some(Block::Event(ctx)) => {
+                        if ctx.actions.is_empty() {
+                            return Err(BasicError {
                             line: line_no,
                             message: "ON block has no actions (add at least one of ADD SCORE, PLAY SOUND, MOVE, DESTROY, SET)".to_string(),
                         });
+                        }
+                        for (source_line, row) in emit_event_rows(&ctx) {
+                            if let Some(output_line) = out.get_mut(source_line - 1) {
+                                *output_line = format!("{}{}", indent(stack.len()), row);
+                            }
+                        }
                     }
-                    for row in emit_event_rows(&ctx) {
-                        out.push(format!("{}{}", indent(stack.len()), row));
-                    }
-                }
-                Some(Block::EventIf) => {
-                    return Err(BasicError {
+                    Some(Block::EventIf) => {
+                        return Err(BasicError {
                         line: line_no,
                         message: "ENDON while an IF inside the ON block is still open (missing ENDIF)".to_string(),
                     });
+                    }
+                    _ => {
+                        return Err(BasicError {
+                            line: line_no,
+                            message: "ENDON without a matching ON".to_string(),
+                        });
+                    }
                 }
-                _ => {
-                    return Err(BasicError {
-                        line: line_no,
-                        message: "ENDON without a matching ON".to_string(),
-                    });
-                }
-            },
+            }
             "IMPORT" => {
                 let (what, tail) = split_keyword(rest.trim());
                 if !what.eq_ignore_ascii_case("GLB") {
@@ -585,7 +625,11 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                         message: "BIND needs an action and an input (e.g. BIND \"jump\", \"Space\"; BIND ADD \"jump\", \"Pad A\")".to_string(),
                     });
                 }
-                let f = if add { "bind_control_add" } else { "bind_control" };
+                let f = if add {
+                    "bind_control_add"
+                } else {
+                    "bind_control"
+                };
                 out.push(format!(
                     "{}{}({}, {})",
                     indent(stack.len()),
@@ -602,11 +646,7 @@ pub fn transpile(source: &str) -> Result<String, BasicError> {
                         message: "UNBIND needs an action (e.g. UNBIND \"jump\")".to_string(),
                     });
                 }
-                out.push(format!(
-                    "{}unbind_control({})",
-                    indent(stack.len()),
-                    action
-                ));
+                out.push(format!("{}unbind_control({})", indent(stack.len()), action));
             }
             "RESET" => {
                 if !rest.trim().eq_ignore_ascii_case("CONTROLS") {
@@ -673,6 +713,46 @@ fn indent(depth: usize) -> String {
     "    ".repeat(depth)
 }
 
+/// Translate a bounded screen-space drawing statement to the same Lua globals
+/// available to Lua scripts: `DRAW RECT ...`, `DRAW CIRCLE ...`,
+/// `DRAW LINE ...`, or `DRAW BEZIER ...` (a cubic Bézier stroke).
+fn translate_draw(kind: &str, arguments: &str, line_no: usize) -> Result<String, BasicError> {
+    let (function, expected, usage) = match kind.to_ascii_uppercase().as_str() {
+        "RECT" => ("draw_rect", 8, "DRAW RECT x, y, width, height, r, g, b, a"),
+        "CIRCLE" => ("draw_circle", 7, "DRAW CIRCLE x, y, radius, r, g, b, a"),
+        "LINE" => (
+            "draw_line",
+            9,
+            "DRAW LINE x1, y1, x2, y2, width, r, g, b, a",
+        ),
+        "BEZIER" => (
+            "draw_cubic_bezier",
+            13,
+            "DRAW BEZIER x0, y0, c1x, c1y, c2x, c2y, x3, y3, width, r, g, b, a",
+        ),
+        _ => {
+            return Err(BasicError {
+                line: line_no,
+                message: "DRAW supports RECT, CIRCLE, LINE, or BEZIER".to_string(),
+            });
+        }
+    };
+    let cleaned = strip_inline_comment(arguments);
+    let parts = split_outside_strings(&cleaned, ',');
+    let args: Vec<String> = parts
+        .iter()
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if args.len() != expected {
+        return Err(BasicError {
+            line: line_no,
+            message: format!("{usage} (got {} arguments)", args.len()),
+        });
+    }
+    Ok(format!("{function}({})", args.join(", ")))
+}
+
 /// True while the top of the block stack is inside an `ON` block
 /// (directly, or inside its `IF`).
 fn in_event(stack: &[Block]) -> bool {
@@ -691,11 +771,24 @@ fn event_ctx(stack: &mut [Block]) -> Option<&mut EventCtx> {
 /// respecting nothing else. `line` must already be trimmed.
 fn split_keyword(line: &str) -> (String, String) {
     match line.find(|c: char| c.is_whitespace()) {
-        Some(i) => (
-            line[..i].to_string(),
-            line[i..].trim_start().to_string(),
-        ),
+        Some(i) => (line[..i].to_string(), line[i..].trim_start().to_string()),
         None => (line.to_string(), String::new()),
+    }
+}
+
+/// Advance quote state while respecting backslash escapes inside strings.
+fn update_string_state(in_string: &mut bool, escaped: &mut bool, c: char) {
+    if *in_string {
+        if *escaped {
+            *escaped = false;
+        } else if c == '\\' {
+            *escaped = true;
+        } else if c == '"' {
+            *in_string = false;
+        }
+    } else if c == '"' {
+        *in_string = true;
+        *escaped = false;
     }
 }
 
@@ -710,12 +803,12 @@ fn translate_booleans(s: &str) -> String {
         if c == '"' {
             out.push(c);
             i += 1;
-            while i < chars.len() {
-                out.push(chars[i]);
-                if chars[i] == '"' {
-                    i += 1;
-                    break;
-                }
+            let mut in_string = true;
+            let mut escaped = false;
+            while i < chars.len() && in_string {
+                let next = chars[i];
+                out.push(next);
+                update_string_state(&mut in_string, &mut escaped, next);
                 i += 1;
             }
             continue;
@@ -751,10 +844,7 @@ fn strip_quotes(s: &str) -> String {
 
 /// A Lua string literal for `s` (with `\` and `"` escaped).
 fn lua_string(s: &str) -> String {
-    format!(
-        "\"{}\"",
-        s.replace('\\', "\\\\").replace('"', "\\\"")
-    )
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn lua_opt_string(o: &Option<String>) -> String {
@@ -781,13 +871,12 @@ fn translate_assignment(code: &str, line_no: usize) -> Result<String, BasicError
     // Find a top-level `=` outside strings, not part of ==, >=, <=, ~=.
     let bytes: Vec<char> = code.chars().collect();
     let mut in_str = false;
+    let mut escaped = false;
     let mut eq_at: Option<usize> = None;
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
-        if c == '"' {
-            in_str = !in_str;
-        } else if !in_str && c == '=' {
+        if !in_str && c == '=' {
             let prev = if i > 0 { bytes[i - 1] } else { ' ' };
             let next = bytes.get(i + 1).copied().unwrap_or(' ');
             if prev != '=' && prev != '<' && prev != '>' && prev != '~' && next != '=' {
@@ -795,6 +884,7 @@ fn translate_assignment(code: &str, line_no: usize) -> Result<String, BasicError
                 break;
             }
         }
+        update_string_state(&mut in_str, &mut escaped, c);
         i += 1;
     }
     let Some(eq) = eq_at else {
@@ -848,7 +938,7 @@ fn translate_create(rest: &str, line_no: usize) -> Result<String, BasicError> {
                     "unknown CREATE kind `{}` (expected SPRITE, MODEL, BOX, LIGHT, CAMERA or TEXT)",
                     kind
                 ),
-            })
+            });
         }
     };
     let parts = split_outside_strings(&args, ',');
@@ -916,10 +1006,7 @@ fn translate_create(rest: &str, line_no: usize) -> Result<String, BasicError> {
             if nums.len() > 3 {
                 return Err(BasicError {
                     line: line_no,
-                    message: format!(
-                        "CREATE {} takes at most x, y, z after the asset",
-                        kind_up
-                    ),
+                    message: format!("CREATE {} takes at most x, y, z after the asset", kind_up),
                 });
             }
             let x = nums.first().cloned().unwrap_or_else(|| "0".to_string());
@@ -997,16 +1084,14 @@ fn translate_set(rest: &str, line_no: usize) -> Result<String, BasicError> {
             if mode.is_empty() {
                 return Err(BasicError {
                     line: line_no,
-                    message: "SET QUALITY needs a mode (AUTO, RASTER, RAYTRACED or PATHTRACING)".to_string(),
+                    message: "SET QUALITY needs a mode (AUTO, RASTER, RAYTRACED or PATHTRACING)"
+                        .to_string(),
                 });
             }
             if mode.contains(char::is_whitespace) {
                 return Err(BasicError {
                     line: line_no,
-                    message: format!(
-                        "SET QUALITY takes one mode, got `{}`",
-                        mode
-                    ),
+                    message: format!("SET QUALITY takes one mode, got `{}`", mode),
                 });
             }
             match crate::engine::parse_quality_mode(mode) {
@@ -1025,12 +1110,17 @@ fn translate_set(rest: &str, line_no: usize) -> Result<String, BasicError> {
         }
         _ => {
             let parts = split_outside_strings(rest, ',');
-            let args: Vec<String> =
-                parts.iter().map(|p| p.trim().to_string()).collect();
+            let args: Vec<String> = parts.iter().map(|p| p.trim().to_string()).collect();
             if args.len() < 3 {
                 return Err(BasicError {
                     line: line_no,
                     message: "SET needs an object, a key and a value".to_string(),
+                });
+            }
+            if args.len() > 3 {
+                return Err(BasicError {
+                    line: line_no,
+                    message: "SET accepts exactly an object, a key and a value".to_string(),
                 });
             }
             Ok(format!(
@@ -1081,7 +1171,11 @@ fn translate_set_category(
                 let key_l = key.to_ascii_lowercase();
                 if matches!(
                     key_l.as_str(),
-                    "colour" | "color" | "base_colour" | "base_color" | "light_colour"
+                    "colour"
+                        | "color"
+                        | "base_colour"
+                        | "base_color"
+                        | "light_colour"
                         | "light_color"
                 ) {
                     format!("\"{}\"", args[2..].join(", "))
@@ -1144,9 +1238,11 @@ fn translate_destroy(rest: &str, line_no: usize) -> Result<String, BasicError> {
 /// `ON START` / `ON COLLISION "a", "b"` / `ON KEY "Space"` /
 /// `ON CLICK "obj"` -> an [`EventCtx`].
 fn translate_on(rest: &str, line_no: usize) -> Result<EventCtx, BasicError> {
-    let err = || BasicError {
+    let err = || {
+        BasicError {
         line: line_no,
         message: "ON needs a trigger: ON START, ON COLLISION \"a\", \"b\", ON KEY \"Space\", ON CLICK \"obj\", or EVERY FRAME".to_string(),
+    }
     };
     let (trigger, tail) = split_keyword(rest.trim());
     match trigger.to_ascii_uppercase().as_str() {
@@ -1204,7 +1300,12 @@ fn translate_event_condition(
         return Ok(("always".to_string(), None));
     }
     if upper.starts_with("VISIBLE")
-        && (upper.len() == 7 || upper.as_bytes().get(7).map(|b| b.is_ascii_whitespace()).unwrap_or(false))
+        && (upper.len() == 7
+            || upper
+                .as_bytes()
+                .get(7)
+                .map(|b| b.is_ascii_whitespace())
+                .unwrap_or(false))
     {
         let name = strip_quotes(cond[7..].trim());
         if name.is_empty() {
@@ -1213,29 +1314,42 @@ fn translate_event_condition(
         return Ok(("is_visible".to_string(), Some(name)));
     }
     if upper.starts_with("SCORE") {
-        let rest = cond[5..].trim().trim_start_matches('>').trim();
-        if rest.is_empty() {
+        let rest = cond[5..].trim();
+        let Some(threshold) = rest.strip_prefix('>') else {
+            return Err(err());
+        };
+        let threshold = threshold.trim();
+        let Ok(value) = threshold.parse::<f32>() else {
+            return Err(err());
+        };
+        if !value.is_finite() {
             return Err(err());
         }
-        return Ok(("score_greater_than".to_string(), Some(rest.to_string())));
+        return Ok((
+            "score_greater_than".to_string(),
+            Some(threshold.to_string()),
+        ));
     }
     Err(err())
 }
 
 /// One `add_event_row(...)` call per collected action.
-fn emit_event_rows(ctx: &EventCtx) -> Vec<String> {
+fn emit_event_rows(ctx: &EventCtx) -> Vec<(usize, String)> {
     ctx.actions
         .iter()
         .map(|a| {
-            format!(
-                "add_event_row({}, {}, {}, {}, {}, {}, {})",
-                lua_string(&ctx.when),
-                lua_string(&ctx.condition),
-                lua_string(&a.action),
-                lua_opt_string(&ctx.when_arg),
-                lua_opt_string(&ctx.condition_arg),
-                lua_opt_string(&a.target),
-                lua_opt_string(&a.arg),
+            (
+                a.line,
+                format!(
+                    "add_event_row({}, {}, {}, {}, {}, {}, {})",
+                    lua_string(&ctx.when),
+                    lua_string(&ctx.condition),
+                    lua_string(&a.action),
+                    lua_opt_string(&ctx.when_arg),
+                    lua_opt_string(&ctx.condition_arg),
+                    lua_opt_string(&a.target),
+                    lua_opt_string(&a.arg),
+                ),
             )
         })
         .collect()
@@ -1293,13 +1407,9 @@ fn translate_for(rest: &str, line_no: usize) -> Result<String, BasicError> {
         return Err(err());
     }
     match step {
-        Some(s) if !s.is_empty() => Ok(format!(
-            "for {} = {}, {}, {} do",
-            var,
-            start.trim(),
-            end,
-            s
-        )),
+        Some(s) if !s.is_empty() => {
+            Ok(format!("for {} = {}, {}, {} do", var, start.trim(), end, s))
+        }
         _ => Ok(format!("for {} = {}, {} do", var, start.trim(), end)),
     }
 }
@@ -1316,12 +1426,12 @@ fn translate_condition(cond: &str) -> String {
             // Copy the whole string literal verbatim.
             out.push(c);
             i += 1;
-            while i < chars.len() {
-                out.push(chars[i]);
-                if chars[i] == '"' {
-                    i += 1;
-                    break;
-                }
+            let mut in_string = true;
+            let mut escaped = false;
+            while i < chars.len() && in_string {
+                let next = chars[i];
+                out.push(next);
+                update_string_state(&mut in_string, &mut escaped, next);
                 i += 1;
             }
             continue;
@@ -1380,16 +1490,15 @@ fn split_outside_strings(s: &str, delim: char) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
     let mut in_str = false;
+    let mut escaped = false;
     for c in s.chars() {
-        if c == '"' {
-            in_str = !in_str;
-            cur.push(c);
-        } else if c == delim && !in_str {
+        if c == delim && !in_str {
             parts.push(cur);
             cur = String::new();
         } else {
             cur.push(c);
         }
+        update_string_state(&mut in_str, &mut escaped, c);
     }
     parts.push(cur);
     parts
@@ -1398,12 +1507,12 @@ fn split_outside_strings(s: &str, delim: char) -> Vec<String> {
 /// Strip a `;` comment (outside strings) from a non-PRINT line.
 fn strip_inline_comment(line: &str) -> String {
     let mut in_str = false;
+    let mut escaped = false;
     for (i, c) in line.char_indices() {
-        if c == '"' {
-            in_str = !in_str;
-        } else if c == ';' && !in_str {
+        if c == ';' && !in_str {
             return line[..i].to_string();
         }
+        update_string_state(&mut in_str, &mut escaped, c);
     }
     line.to_string()
 }
@@ -1414,20 +1523,20 @@ fn split_word_ci(s: &str, word: &str) -> Option<(String, String)> {
     let chars: Vec<char> = s.chars().collect();
     let w: Vec<char> = word.chars().collect();
     let mut in_str = false;
+    let mut escaped = false;
     let mut i = 0;
     while i + w.len() <= chars.len() {
         let c = chars[i];
         if c == '"' {
-            in_str = !in_str;
+            update_string_state(&mut in_str, &mut escaped, c);
             i += 1;
             continue;
         }
         if !in_str {
-            let before_ok = i == 0
-                || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_');
+            let before_ok =
+                i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_');
             let after_ok = i + w.len() == chars.len()
-                || !(chars[i + w.len()].is_ascii_alphanumeric()
-                    || chars[i + w.len()] == '_');
+                || !(chars[i + w.len()].is_ascii_alphanumeric() || chars[i + w.len()] == '_');
             if before_ok
                 && after_ok
                 && chars[i..i + w.len()]
@@ -1440,6 +1549,7 @@ fn split_word_ci(s: &str, word: &str) -> Option<(String, String)> {
                 return Some((before, after));
             }
         }
+        update_string_state(&mut in_str, &mut escaped, c);
         i += 1;
     }
     None
@@ -1447,9 +1557,9 @@ fn split_word_ci(s: &str, word: &str) -> Option<(String, String)> {
 
 fn is_identifier(s: &str) -> bool {
     !s.is_empty()
-        && s.chars().enumerate().all(|(i, c)| {
-            c.is_ascii_alphabetic() || c == '_' || (i > 0 && c.is_ascii_digit())
-        })
+        && s.chars()
+            .enumerate()
+            .all(|(i, c)| c.is_ascii_alphabetic() || c == '_' || (i > 0 && c.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -1509,16 +1619,16 @@ mod tests {
 
     #[test]
     fn print_string_and_items() {
-        assert_eq!(
-            transpile("PRINT \"hello\"").unwrap(),
-            "print(\"hello\")"
-        );
+        assert_eq!(transpile("PRINT \"hello\"").unwrap(), "print(\"hello\")");
         assert_eq!(
             transpile("PRINT \"Score: \"; score").unwrap(),
             "print(\"Score: \", score)"
         );
         assert_eq!(transpile("PRINT").unwrap(), "print()");
-        assert_eq!(transpile("print \"lowercase works\"").unwrap(), "print(\"lowercase works\")");
+        assert_eq!(
+            transpile("print \"lowercase works\"").unwrap(),
+            "print(\"lowercase works\")"
+        );
     }
 
     #[test]
@@ -1531,7 +1641,10 @@ mod tests {
     #[test]
     fn booleans_translate_everywhere() {
         assert_eq!(transpile("x = TRUE").unwrap(), "x = true");
-        assert_eq!(transpile("SET hero, \"visible\", FALSE").unwrap(), "set_property(hero, \"visible\", false)");
+        assert_eq!(
+            transpile("SET hero, \"visible\", FALSE").unwrap(),
+            "set_property(hero, \"visible\", false)"
+        );
         // Inside a string literal TRUE/FALSE are untouched.
         assert_eq!(
             transpile("PRINT \"TRUE or FALSE?\"").unwrap(),
@@ -1543,7 +1656,8 @@ mod tests {
 
     #[test]
     fn if_then_else_endif() {
-        let lua = transpile("IF x = 5 THEN\n  PRINT \"five\"\nELSE\n  PRINT \"other\"\nENDIF").unwrap();
+        let lua =
+            transpile("IF x = 5 THEN\n  PRINT \"five\"\nELSE\n  PRINT \"other\"\nENDIF").unwrap();
         assert_eq!(
             lua,
             "if x == 5 then\n    print(\"five\")\nelse\n    print(\"other\")\nend"
@@ -1553,7 +1667,10 @@ mod tests {
     #[test]
     fn condition_operators_translate() {
         let lua = transpile("IF a <> b AND c >= 2 OR NOT d THEN\nENDIF").unwrap();
-        assert!(lua.contains("if a ~= b and c >= 2 or not d then"), "got: {lua}");
+        assert!(
+            lua.contains("if a ~= b and c >= 2 or not d then"),
+            "got: {lua}"
+        );
         // `=` inside a string literal is untouched.
         let lua = transpile("IF name = \"a=b\" THEN\nENDIF").unwrap();
         assert!(lua.contains("if name == \"a=b\" then"), "got: {lua}");
@@ -1561,8 +1678,22 @@ mod tests {
 
     #[test]
     fn elseif_translates() {
-        let lua = transpile("IF x = 1 THEN\n  PRINT \"one\"\nELSEIF x = 2 THEN\n  PRINT \"two\"\nENDIF").unwrap();
+        let lua =
+            transpile("IF x = 1 THEN\n  PRINT \"one\"\nELSEIF x = 2 THEN\n  PRINT \"two\"\nENDIF")
+                .unwrap();
         assert!(lua.contains("elseif x == 2 then"), "got: {lua}");
+    }
+
+    #[test]
+    fn condition_headers_strip_inline_comments_outside_strings() {
+        let lua = transpile(
+            "IF TRUE THEN ; if comment\nELSEIF name = \"a;b\" THEN ; elseif comment\nENDIF\nWHILE FALSE ; while comment\nWEND",
+        )
+        .unwrap();
+        assert_eq!(
+            lua,
+            "if true then\nelseif name == \"a;b\" then\nend\nwhile false do\nend"
+        );
     }
 
     #[test]
@@ -1571,6 +1702,40 @@ mod tests {
         assert_eq!(lua, "for i = 1, 10 do\n    print(i)\nend");
         let lua = transpile("FOR i = 10 TO 1 STEP -1\nNEXT").unwrap();
         assert_eq!(lua, "for i = 10, 1, -1 do\nend");
+    }
+
+    #[test]
+    fn for_headers_strip_inline_comments() {
+        let lua = transpile("FOR i = 1 TO 2 ; loop\nNEXT").unwrap();
+        assert_eq!(lua, "for i = 1, 2 do\nend");
+        let lua = transpile("FOR i = 2 TO 1 STEP -1 ; reverse\nNEXT").unwrap();
+        assert_eq!(lua, "for i = 2, 1, -1 do\nend");
+    }
+
+    #[test]
+    fn escaped_quotes_are_respected_by_string_scanners() {
+        let lua = transpile(
+            r#"IF label = "THEN \"AND\"" THEN
+PRINT "say \"TRUE\"; FALSE"
+ENDIF"#,
+        )
+        .unwrap();
+        assert_eq!(
+            lua,
+            r#"if label == "THEN \"AND\"" then
+    print("say \"TRUE\"; FALSE")
+end"#
+        );
+
+        let non_assignment = r#"call "equals \"= inside""#;
+        assert_eq!(
+            strip_inline_comment(r#"x = "say \"TRUE\"; FALSE"; trailing comment"#),
+            r#"x = "say \"TRUE\"; FALSE""#
+        );
+        assert_eq!(
+            translate_assignment(non_assignment, 1).unwrap(),
+            non_assignment
+        );
     }
 
     #[test]
@@ -1627,14 +1792,26 @@ mod tests {
             lua.contains("create_object(\"Sun\", \"light\", 0, 0, 0)"),
             "got: {lua}"
         );
-        assert!(lua.contains("set_property(_id, \"light_type\", \"directional\")"), "got: {lua}");
-        assert!(lua.contains("set_property(_id, \"intensity\", 1.5)"), "got: {lua}");
+        assert!(
+            lua.contains("set_property(_id, \"light_type\", \"directional\")"),
+            "got: {lua}"
+        );
+        assert!(
+            lua.contains("set_property(_id, \"intensity\", 1.5)"),
+            "got: {lua}"
+        );
         assert_eq!(
             transpile("CREATE LIGHT \"Lamp\"").unwrap(),
             "create_object(\"Lamp\", \"light\", 0, 0, 0)"
         );
-        assert!(transpile("CREATE LIGHT \"X\", LASER, 1.0").is_err(), "unknown light type");
-        assert!(transpile("CREATE LIGHT \"X\", POINT, 1.0, 2.0").is_err(), "too many args");
+        assert!(
+            transpile("CREATE LIGHT \"X\", LASER, 1.0").is_err(),
+            "unknown light type"
+        );
+        assert!(
+            transpile("CREATE LIGHT \"X\", POINT, 1.0, 2.0").is_err(),
+            "too many args"
+        );
     }
 
     #[test]
@@ -1655,6 +1832,36 @@ mod tests {
             transpile("SET hero, \"visible\", true").unwrap(),
             "set_property(hero, \"visible\", true)"
         );
+    }
+
+    #[test]
+    fn draw_primitives_map_to_shared_lua_globals() {
+        assert_eq!(
+            transpile("DRAW RECT 10, 20, 30, 40, 1, 0.5, 0, 1").unwrap(),
+            "draw_rect(10, 20, 30, 40, 1, 0.5, 0, 1)"
+        );
+        assert_eq!(
+            transpile("DRAW CIRCLE 50, 60, 8, 0.2, 0.4, 0.8, 1").unwrap(),
+            "draw_circle(50, 60, 8, 0.2, 0.4, 0.8, 1)"
+        );
+        assert_eq!(
+            transpile("DRAW LINE 1, 2, 3, 4, 2, 0, 1, 0, 1").unwrap(),
+            "draw_line(1, 2, 3, 4, 2, 0, 1, 0, 1)"
+        );
+        assert_eq!(
+            transpile("DRAW BEZIER 0, 0, 10, 0, 10, 10, 20, 10, 2, 0.5, 0.25, 1, 1").unwrap(),
+            "draw_cubic_bezier(0, 0, 10, 0, 10, 10, 20, 10, 2, 0.5, 0.25, 1, 1)"
+        );
+        assert!(transpile("DRAW CIRCLE 1, 2, 3").is_err());
+        assert!(transpile("DRAW RECT 1, 2").is_err());
+        assert!(transpile("DRAW BEZIER 0, 0, 1").is_err());
+        assert!(transpile("ON START\nDRAW RECT 1, 2, 3, 4, 1, 1, 1, 1\nENDON").is_err());
+    }
+
+    #[test]
+    fn plain_set_rejects_extra_arguments() {
+        let error = transpile("SET \"Player\", \"visible\", FALSE, TRUE").unwrap_err();
+        assert!(error.message.contains("exactly"));
     }
 
     #[test]
@@ -1706,8 +1913,14 @@ mod tests {
             transpile("set quality pathtracing").unwrap(),
             "set_quality(\"full_path_tracing\")"
         );
-        assert_eq!(transpile("SET QUALITY AUTO").unwrap(), "set_quality(\"auto\")");
-        assert_eq!(transpile("SET QUALITY RASTER").unwrap(), "set_quality(\"raster\")");
+        assert_eq!(
+            transpile("SET QUALITY AUTO").unwrap(),
+            "set_quality(\"auto\")"
+        );
+        assert_eq!(
+            transpile("SET QUALITY RASTER").unwrap(),
+            "set_quality(\"raster\")"
+        );
         let err = transpile("SET QUALITY ULTRA").unwrap_err();
         assert!(err.message.contains("ULTRA"), "got: {err}");
         assert!(transpile("SET QUALITY").is_err());
@@ -1744,8 +1957,14 @@ mod tests {
         assert_eq!(transpile("RETURN 5").unwrap(), "do return end");
         assert!(transpile("ENDFUNCTION").is_err());
         assert!(transpile("FUNCTION bad-name()").is_err());
-        assert!(transpile("FUNCTION f()\nFUNCTION g()\nENDFUNCTION\nENDFUNCTION").is_err(), "nested functions rejected");
-        assert!(transpile("FUNCTION f()\nPRINT 1").is_err(), "unclosed FUNCTION");
+        assert!(
+            transpile("FUNCTION f()\nFUNCTION g()\nENDFUNCTION\nENDFUNCTION").is_err(),
+            "nested functions rejected"
+        );
+        assert!(
+            transpile("FUNCTION f()\nPRINT 1").is_err(),
+            "unclosed FUNCTION"
+        );
     }
 
     #[test]
@@ -1760,23 +1979,58 @@ mod tests {
         let lua = transpile(basic).unwrap();
         assert_eq!(
             lua,
-            "add_event_row(\"on_collision\", \"is_visible\", \"add_score\", \"Player,Coin\", \"Coin\", nil, \"10\")\n\
+            "--\n\
+             --\n\
+             add_event_row(\"on_collision\", \"is_visible\", \"add_score\", \"Player,Coin\", \"Coin\", nil, \"10\")\n\
              add_event_row(\"on_collision\", \"is_visible\", \"play_sound\", \"Player,Coin\", \"Coin\", nil, \"sounds/coin.wav\")\n\
-             add_event_row(\"on_collision\", \"is_visible\", \"destroy_object\", \"Player,Coin\", \"Coin\", \"Coin\", nil)"
+             add_event_row(\"on_collision\", \"is_visible\", \"destroy_object\", \"Player,Coin\", \"Coin\", \"Coin\", nil)\n\
+             --\n\
+             --"
         );
+        assert_eq!(lua.split('\n').count(), basic.lines().count());
     }
 
     #[test]
     fn on_triggers_and_conditions() {
         // No IF -> condition is "always".
         let lua = transpile("ON START\n  ADD SCORE 1\nENDON").unwrap();
-        assert!(lua.contains("add_event_row(\"on_start\", \"always\", \"add_score\", nil, nil, nil, \"1\")"), "got: {lua}");
+        assert!(
+            lua.contains(
+                "add_event_row(\"on_start\", \"always\", \"add_score\", nil, nil, nil, \"1\")"
+            ),
+            "got: {lua}"
+        );
         let lua = transpile("EVERY FRAME\n  MOVE \"Player\", 1, 0\nENDON").unwrap();
         assert!(lua.contains("add_event_row(\"every_frame\", \"always\", \"move_to\", nil, nil, \"Player\", \"1, 0\")"), "got: {lua}");
-        let lua = transpile("ON KEY \"Space\"\n  IF ALWAYS THEN\n    PRINT \"x\"\n  ENDIF\nENDON").is_err();
+        let lua = transpile("ON KEY \"Space\"\n  IF ALWAYS THEN\n    PRINT \"x\"\n  ENDIF\nENDON")
+            .is_err();
         assert!(lua, "PRINT is not an event action");
         let lua = transpile("ON CLICK \"Button\"\n  IF SCORE > 5 THEN\n    SET \"Player\", \"visible\", FALSE\n  ENDIF\nENDON").unwrap();
         assert!(lua.contains("add_event_row(\"on_click\", \"score_greater_than\", \"set_property\", \"Button\", \"5\", \"Player\", \"visible=false\")"), "got: {lua}");
+    }
+
+    #[test]
+    fn score_event_condition_requires_greater_than_and_finite_number() {
+        for condition in [
+            "SCORE < 5",
+            "SCORE >= 5",
+            "SCORE",
+            "SCORE 5",
+            "SCORE >",
+            "SCORE > NaN",
+            "SCORELESS > 5",
+        ] {
+            let basic = format!("ON START\nIF {condition} THEN\nADD SCORE 1\nENDIF\nENDON");
+            assert!(
+                transpile(&basic).is_err(),
+                "invalid event condition was accepted: {condition}"
+            );
+        }
+
+        let compact = transpile("ON START\nIF SCORE>5.5 THEN\nADD SCORE 1\nENDIF\nENDON")
+            .expect("the documented operator may touch SCORE");
+        assert!(compact.contains("\"score_greater_than\""));
+        assert!(compact.contains("\"5.5\""));
     }
 
     #[test]
@@ -1785,16 +2039,43 @@ mod tests {
         assert!(transpile("ON START\nADD SCORE 1").is_err(), "unclosed ON");
         assert!(transpile("ON START\nADD SCORE 1\nENDON\nENDON").is_err());
         assert!(transpile("ON BOGUS\nADD SCORE 1\nENDON").is_err());
-        assert!(transpile("ON START\nIF VISIBLE \"x\" THEN\nIF ALWAYS THEN\nADD SCORE 1\nENDIF\nENDIF\nENDON").is_err(), "nested IF");
-        assert!(transpile("ON START\nADD SCORE 1\nENDIF\nENDON").is_err(), "ENDIF without event IF");
-        assert!(transpile("ON START\nELSE\nADD SCORE 1\nENDON").is_err(), "ELSE in event");
+        assert!(
+            transpile(
+                "ON START\nIF VISIBLE \"x\" THEN\nIF ALWAYS THEN\nADD SCORE 1\nENDIF\nENDIF\nENDON"
+            )
+            .is_err(),
+            "nested IF"
+        );
+        assert!(
+            transpile("ON START\nADD SCORE 1\nENDIF\nENDON").is_err(),
+            "ENDIF without event IF"
+        );
+        assert!(
+            transpile("ON START\nELSE\nADD SCORE 1\nENDON").is_err(),
+            "ELSE in event"
+        );
         assert!(transpile("ON START\nENDON").is_err(), "empty ON block");
-        assert!(transpile("ON START\nON CLICK \"x\"\nADD SCORE 1\nENDON\nENDON").is_err(), "nested ON");
-        assert!(transpile("PLAY SOUND \"x.wav\"").is_err(), "PLAY outside event");
+        assert!(
+            transpile("ON START\nON CLICK \"x\"\nADD SCORE 1\nENDON\nENDON").is_err(),
+            "nested ON"
+        );
+        assert!(
+            transpile("PLAY SOUND \"x.wav\"").is_err(),
+            "PLAY outside event"
+        );
         assert!(transpile("ADD SCORE 5").is_err(), "ADD outside event");
-        assert!(transpile("ON START\nPLAY MUSIC \"x\"\nENDON").is_err(), "PLAY MUSIC not supported");
-        assert!(transpile("ON START\nIF HEALTHY THEN\nADD SCORE 1\nENDIF\nENDON").is_err(), "unknown condition");
-        assert!(transpile("ON START\nPRINT \"hi\"\nENDON").is_err(), "PRINT in event");
+        assert!(
+            transpile("ON START\nPLAY MUSIC \"x\"\nENDON").is_err(),
+            "PLAY MUSIC not supported"
+        );
+        assert!(
+            transpile("ON START\nIF HEALTHY THEN\nADD SCORE 1\nENDIF\nENDON").is_err(),
+            "unknown condition"
+        );
+        assert!(
+            transpile("ON START\nPRINT \"hi\"\nENDON").is_err(),
+            "PRINT in event"
+        );
     }
 
     #[test]

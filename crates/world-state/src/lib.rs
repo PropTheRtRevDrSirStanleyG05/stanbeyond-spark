@@ -14,8 +14,8 @@
 //! applied. A delta for an object that no longer exists in the scene
 //! is ignored cleanly (no error, no panic).
 
-use serde::{Deserialize, Serialize};
 use save_system::GameSave;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -34,8 +34,14 @@ pub enum WorldStateError {
     Io(#[from] std::io::Error),
     #[error("serde error: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("unsupported world-state format version: {0}")]
+    UnsupportedFormatVersion(u32),
     #[error("world state in save is not a valid delta set: {0}")]
     BadSaveData(String),
+    #[error("position for object `{0}` contains a non-finite coordinate")]
+    InvalidPosition(String),
+    #[error("delta map key `{key}` does not match delta object id `{object_id}`")]
+    DeltaKeyMismatch { key: String, object_id: String },
 }
 
 /// A 3D position. Local copy (not engine-core's Vec3) so this crate
@@ -50,6 +56,18 @@ pub struct Vec3 {
 impl Vec3 {
     pub fn new(x: f32, y: f32, z: f32) -> Self {
         Self { x, y, z }
+    }
+
+    fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+}
+
+fn validate_position(object_id: &str, position: Vec3) -> Result<(), WorldStateError> {
+    if position.is_finite() {
+        Ok(())
+    } else {
+        Err(WorldStateError::InvalidPosition(object_id.to_string()))
     }
 }
 
@@ -85,12 +103,15 @@ impl ObjectDelta {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.destroyed && !self.looted && self.moved_position.is_none() && self.npc_position.is_none()
+        !self.destroyed
+            && !self.looted
+            && self.moved_position.is_none()
+            && self.npc_position.is_none()
     }
 }
 
 /// The whole persistent delta set for one world / save.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldState {
     #[serde(default = "default_format_version")]
     pub format_version: u32,
@@ -102,9 +123,18 @@ fn default_format_version() -> u32 {
     FORMAT_VERSION
 }
 
+impl Default for WorldState {
+    fn default() -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            deltas: HashMap::new(),
+        }
+    }
+}
+
 impl WorldState {
     pub fn new() -> Self {
-        Self { format_version: FORMAT_VERSION, deltas: HashMap::new() }
+        Self::default()
     }
 
     fn entry(&mut self, object_id: &str) -> &mut ObjectDelta {
@@ -121,12 +151,20 @@ impl WorldState {
         self.entry(object_id).looted = true;
     }
 
-    pub fn move_object(&mut self, object_id: &str, position: Vec3) {
+    pub fn move_object(&mut self, object_id: &str, position: Vec3) -> Result<(), WorldStateError> {
+        validate_position(object_id, position)?;
         self.entry(object_id).moved_position = Some(position);
+        Ok(())
     }
 
-    pub fn set_npc_position(&mut self, npc_id: &str, position: Vec3) {
+    pub fn set_npc_position(
+        &mut self,
+        npc_id: &str,
+        position: Vec3,
+    ) -> Result<(), WorldStateError> {
+        validate_position(npc_id, position)?;
         self.entry(npc_id).npc_position = Some(position);
+        Ok(())
     }
 
     pub fn delta(&self, object_id: &str) -> Option<&ObjectDelta> {
@@ -147,19 +185,52 @@ impl WorldState {
     }
 
     pub fn to_json(&self) -> Result<String, WorldStateError> {
+        self.validate_format_version()?;
+        self.validate()?;
         Ok(serde_json::to_string_pretty(self)?)
     }
 
     pub fn from_json(text: &str) -> Result<Self, WorldStateError> {
-        Ok(serde_json::from_str(text)?)
+        let state: Self = serde_json::from_str(text)?;
+        state.validate_format_version()?;
+        state.validate()?;
+        Ok(state)
+    }
+
+    fn validate(&self) -> Result<(), WorldStateError> {
+        for (key, delta) in &self.deltas {
+            if key != &delta.object_id {
+                return Err(WorldStateError::DeltaKeyMismatch {
+                    key: key.clone(),
+                    object_id: delta.object_id.clone(),
+                });
+            }
+            if delta.moved_position.is_some_and(|p| !p.is_finite())
+                || delta.npc_position.is_some_and(|p| !p.is_finite())
+            {
+                return Err(WorldStateError::InvalidPosition(key.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_format_version(&self) -> Result<(), WorldStateError> {
+        if self.format_version != FORMAT_VERSION {
+            return Err(WorldStateError::UnsupportedFormatVersion(
+                self.format_version,
+            ));
+        }
+        Ok(())
     }
 
     // -- save-system integration (read-only use of its public API) -----
 
     /// Serialise this delta set as the JSON value stored in a
     /// `GameSave`'s `variables` map under [`SAVE_VARIABLE_KEY`].
-    pub fn to_save_variable(&self) -> serde_json::Value {
-        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    pub fn to_save_variable(&self) -> Result<serde_json::Value, WorldStateError> {
+        self.validate_format_version()?;
+        self.validate()?;
+        Ok(serde_json::to_value(self)?)
     }
 
     /// Read a delta set back out of a `GameSave`'s variables.
@@ -168,16 +239,26 @@ impl WorldState {
     pub fn from_save(save: &GameSave) -> Result<Option<Self>, WorldStateError> {
         match save.variables.get(SAVE_VARIABLE_KEY) {
             None => Ok(None),
-            Some(value) => serde_json::from_value(value.clone())
-                .map(Some)
-                .map_err(|e| WorldStateError::BadSaveData(e.to_string())),
+            Some(value) => {
+                let state: Self = serde_json::from_value(value.clone())
+                    .map_err(|e| WorldStateError::BadSaveData(e.to_string()))?;
+                state
+                    .validate_format_version()
+                    .map_err(|e| WorldStateError::BadSaveData(e.to_string()))?;
+                state
+                    .validate()
+                    .map_err(|e| WorldStateError::BadSaveData(e.to_string()))?;
+                Ok(Some(state))
+            }
         }
     }
 
     /// Attach this delta set to a `GameSave` (mutates only the save's
     /// `variables` map — no `save-system` internals touched).
-    pub fn attach_to_save(&self, save: &mut GameSave) {
-        save.variables.insert(SAVE_VARIABLE_KEY.to_string(), self.to_save_variable());
+    pub fn attach_to_save(&self, save: &mut GameSave) -> Result<(), WorldStateError> {
+        save.variables
+            .insert(SAVE_VARIABLE_KEY.to_string(), self.to_save_variable()?);
+        Ok(())
     }
 }
 
@@ -234,7 +315,13 @@ pub struct SceneObject {
 
 impl SceneObject {
     pub fn new(id: impl Into<String>, kind: impl Into<String>, position: Vec3) -> Self {
-        Self { id: id.into(), kind: kind.into(), position, destroyed: false, looted: false }
+        Self {
+            id: id.into(),
+            kind: kind.into(),
+            position,
+            destroyed: false,
+            looted: false,
+        }
     }
 }
 
@@ -260,6 +347,12 @@ impl Scene {
 /// NPCs at their last-known position. A delta whose object id is not
 /// in the scene is ignored cleanly.
 pub fn apply_on_load(scene: &Scene, state: &WorldState) -> Scene {
+    // The fields are public, so callers can construct invalid states without
+    // going through from_json/from_save. Never apply a mismatched or invalid
+    // delta set to a scene through this infallible API.
+    if state.validate_format_version().is_err() || state.validate().is_err() {
+        return scene.clone();
+    }
     let mut out = scene.clone();
     for obj in &mut out.objects {
         if let Some(delta) = state.delta(&obj.id) {
@@ -316,7 +409,10 @@ mod tests {
         let loaded = store.load().unwrap();
         let scene = apply_on_load(&fresh_scene(), &loaded);
         assert!(scene.get("barrel-1").unwrap().destroyed);
-        assert!(!scene.get("rock-1").unwrap().destroyed, "untouched objects stay intact");
+        assert!(
+            !scene.get("rock-1").unwrap().destroyed,
+            "untouched objects stay intact"
+        );
     }
 
     #[test]
@@ -330,7 +426,10 @@ mod tests {
         let loaded = store.load().unwrap();
         let scene = apply_on_load(&fresh_scene(), &loaded);
         assert!(scene.get("chest-1").unwrap().looted);
-        assert!(!scene.get("chest-1").unwrap().destroyed, "looting is not destroying");
+        assert!(
+            !scene.get("chest-1").unwrap().destroyed,
+            "looting is not destroying"
+        );
     }
 
     #[test]
@@ -338,14 +437,24 @@ mod tests {
         let dir = temp_dir("npc");
         let store = WorldStateStore::new(&dir);
         let mut state = WorldState::new();
-        state.set_npc_position("npc-mara", Vec3::new(42.0, 0.0, 7.0));
-        state.move_object("rock-1", Vec3::new(21.0, 0.0, 19.0));
+        state
+            .set_npc_position("npc-mara", Vec3::new(42.0, 0.0, 7.0))
+            .unwrap();
+        state
+            .move_object("rock-1", Vec3::new(21.0, 0.0, 19.0))
+            .unwrap();
         store.save(&state).unwrap();
 
         let loaded = store.load().unwrap();
         let scene = apply_on_load(&fresh_scene(), &loaded);
-        assert_eq!(scene.get("npc-mara").unwrap().position, Vec3::new(42.0, 0.0, 7.0));
-        assert_eq!(scene.get("rock-1").unwrap().position, Vec3::new(21.0, 0.0, 19.0));
+        assert_eq!(
+            scene.get("npc-mara").unwrap().position,
+            Vec3::new(42.0, 0.0, 7.0)
+        );
+        assert_eq!(
+            scene.get("rock-1").unwrap().position,
+            Vec3::new(21.0, 0.0, 19.0)
+        );
     }
 
     #[test]
@@ -378,19 +487,32 @@ mod tests {
         let mut state = WorldState::new();
         state.destroy("barrel-1");
         state.loot("chest-1");
-        state.set_npc_position("npc-mara", Vec3::new(42.0, 0.0, 7.0));
+        state
+            .set_npc_position("npc-mara", Vec3::new(42.0, 0.0, 7.0))
+            .unwrap();
 
         let mut save = GameSave::new(3, "village");
-        state.attach_to_save(&mut save);
+        state.attach_to_save(&mut save).unwrap();
         mgr.save(3, &save).unwrap();
 
         // New session: load the slot, extract the world, apply it.
         let loaded_save = mgr.load(3).unwrap();
-        let restored = WorldState::from_save(&loaded_save).unwrap().expect("world state in save");
+        let restored = WorldState::from_save(&loaded_save)
+            .unwrap()
+            .expect("world state in save");
         let scene = apply_on_load(&fresh_scene(), &restored);
-        assert!(scene.get("barrel-1").unwrap().destroyed, "destroyed stays destroyed via slot");
-        assert!(scene.get("chest-1").unwrap().looted, "looted stays looted via slot");
-        assert_eq!(scene.get("npc-mara").unwrap().position, Vec3::new(42.0, 0.0, 7.0));
+        assert!(
+            scene.get("barrel-1").unwrap().destroyed,
+            "destroyed stays destroyed via slot"
+        );
+        assert!(
+            scene.get("chest-1").unwrap().looted,
+            "looted stays looted via slot"
+        );
+        assert_eq!(
+            scene.get("npc-mara").unwrap().position,
+            Vec3::new(42.0, 0.0, 7.0)
+        );
 
         // A save with no world state reads back as None, not an error.
         let plain = GameSave::new(1, "village");
@@ -404,14 +526,42 @@ mod tests {
             SAVE_VARIABLE_KEY.to_string(),
             serde_json::json!({"format_version": "not-a-number", "deltas": []}),
         );
-        assert!(matches!(WorldState::from_save(&save), Err(WorldStateError::BadSaveData(_))));
+        assert!(matches!(
+            WorldState::from_save(&save),
+            Err(WorldStateError::BadSaveData(_))
+        ));
+    }
+
+    #[test]
+    fn unsupported_format_version_is_rejected_before_use() {
+        let json = serde_json::json!({
+            "format_version": FORMAT_VERSION + 1,
+            "deltas": {}
+        })
+        .to_string();
+        assert!(matches!(
+            WorldState::from_json(&json),
+            Err(WorldStateError::UnsupportedFormatVersion(version)) if version == FORMAT_VERSION + 1
+        ));
+
+        let mut save = GameSave::new(1, "village");
+        save.variables.insert(
+            SAVE_VARIABLE_KEY.to_string(),
+            serde_json::json!({"format_version": FORMAT_VERSION + 1, "deltas": {}}),
+        );
+        assert!(matches!(
+            WorldState::from_save(&save),
+            Err(WorldStateError::BadSaveData(_))
+        ));
     }
 
     #[test]
     fn json_round_trip_and_prune() {
         let mut state = WorldState::new();
         state.destroy("barrel-1");
-        state.deltas.insert("empty".to_string(), ObjectDelta::new("empty"));
+        state
+            .deltas
+            .insert("empty".to_string(), ObjectDelta::new("empty"));
         state.prune_empty();
         assert!(!state.deltas.contains_key("empty"));
         let json = state.to_json().unwrap();
@@ -419,5 +569,109 @@ mod tests {
         assert_eq!(state, back);
         assert!(state.is_destroyed("barrel-1"));
         assert!(!state.is_looted("barrel-1"));
+    }
+
+    #[test]
+    fn default_world_state_uses_the_current_format_version() {
+        let state = WorldState::default();
+        assert_eq!(state.format_version, FORMAT_VERSION);
+        assert!(state.deltas.is_empty());
+
+        let save = GameSave::new(1, "village");
+        let restored = WorldState::from_save(&save).unwrap().unwrap_or_default();
+        assert_eq!(restored.format_version, FORMAT_VERSION);
+        assert!(restored.deltas.is_empty());
+    }
+
+    #[test]
+    fn non_finite_positions_are_rejected_and_never_persisted() {
+        let dir = temp_dir("non-finite");
+        let store = WorldStateStore::new(&dir);
+        let mut state = WorldState::new();
+        assert!(matches!(
+            state.move_object("rock-1", Vec3::new(f32::NAN, 0.0, 0.0)),
+            Err(WorldStateError::InvalidPosition(id)) if id == "rock-1"
+        ));
+        assert!(matches!(
+            state.set_npc_position("npc-mara", Vec3::new(0.0, f32::INFINITY, 0.0)),
+            Err(WorldStateError::InvalidPosition(id)) if id == "npc-mara"
+        ));
+        assert!(
+            state.deltas.is_empty(),
+            "rejected mutations are not recorded"
+        );
+
+        state.deltas.insert(
+            "rock-1".to_string(),
+            ObjectDelta {
+                moved_position: Some(Vec3::new(0.0, 0.0, f32::NEG_INFINITY)),
+                ..ObjectDelta::new("rock-1")
+            },
+        );
+        assert!(matches!(
+            store.save(&state),
+            Err(WorldStateError::InvalidPosition(_))
+        ));
+        assert!(
+            !store.path().exists(),
+            "invalid coordinates cannot be persisted"
+        );
+    }
+
+    #[test]
+    fn mismatched_delta_key_is_rejected_before_it_can_destroy_another_object() {
+        let json = serde_json::json!({
+            "format_version": FORMAT_VERSION,
+            "deltas": {
+                "barrel-1": {"object_id": "ghost-object", "destroyed": true}
+            }
+        })
+        .to_string();
+        assert!(matches!(
+            WorldState::from_json(&json),
+            Err(WorldStateError::DeltaKeyMismatch { key, object_id })
+                if key == "barrel-1" && object_id == "ghost-object"
+        ));
+        assert!(!fresh_scene().get("barrel-1").unwrap().destroyed);
+    }
+
+    #[test]
+    fn apply_on_load_fails_closed_for_directly_constructed_mismatched_state() {
+        let mut state = WorldState::new();
+        state.deltas.insert(
+            "barrel-1".to_string(),
+            ObjectDelta {
+                object_id: "ghost-object".to_string(),
+                destroyed: true,
+                ..ObjectDelta::new("ghost-object")
+            },
+        );
+
+        assert_eq!(apply_on_load(&fresh_scene(), &state), fresh_scene());
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+    use save_system::GameSave;
+
+    #[test]
+    fn unsupported_versions_are_rejected_by_all_write_paths() {
+        let mut state = WorldState::new();
+        state.format_version = FORMAT_VERSION + 1;
+        assert!(state.to_json().is_err());
+        assert!(state.to_save_variable().is_err());
+
+        let mut save = GameSave::new(1, "village");
+        assert!(state.attach_to_save(&mut save).is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("world-state-bad-version-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = WorldStateStore::new(&dir);
+        assert!(store.save(&state).is_err());
+        assert!(!store.path().exists());
+        let _ = fs::remove_dir_all(dir);
     }
 }

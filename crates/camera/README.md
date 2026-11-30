@@ -29,8 +29,8 @@ or the renderer.
 - `Camera::add_trauma(amount)` — clamped to 0.0–1.0 (a hit adds ~0.3,
   an explosion ~0.8).
 - `ViewTransform { center_x, center_y, zoom, shake_x, shake_y, viewport }`
-  — plain numbers; the renderer adds the shake offset to the centre and
-  builds the view matrix.
+  — plain numbers for a caller to consume; this crate does not build a
+  renderer view matrix or connect to the scene/3D renderer today.
 - `SplitScreen::viewports() -> Vec<Rect>` — tiles `frame` exactly: no
   overlaps, no gaps (the last rect in each row/column absorbs float
   remainder). `Horizontal` = side-by-side columns, `Vertical` = stacked
@@ -38,13 +38,16 @@ or the renderer.
   below. `SplitScreen::update_all(dt, targets)` steps every camera.
 - Serde round-trips for `Camera` and `SplitScreen`.
 
-## UI seam (for the editor / shell worker)
+## Intended UI seam (not wired to the renderer yet)
 
 - Inspector: mode dropdown (`CameraMode`), target dropdown (scene
   object ids → `target_id`), smoothing / trauma / zoom number fields.
-- Renderer: per frame, look up each camera's target position, call
-  `update(dt, target)`, and build the view matrix from the returned
+- Intended renderer integration: per frame, look up each camera's target
+  position, call `update(dt, target)`, and build a view from the returned
   `ViewTransform` (centre + shake, zoom, viewport as the scissor rect).
+  This 2D follow/shake/zoom model is not currently wired. The 3D renderer
+  has a separate active scene-camera path; its public `RenderCamera`
+  override remains perspective-only.
 - Split-screen: `SplitScreen::new(layout, cameras, frame)` on entering
   local multiplayer; `update_all` per frame; each camera's `viewport`
   is its scissor/viewport rect. Layout is a `SplitScreenLayout`
@@ -71,7 +74,8 @@ serde round-trips.
 ## Gaps / honest limits
 
 - 2D camera math only (centre + zoom + shake). A 3D orbit / pitch /
-  yaw camera is not modelled — the renderer owns 3D camera orientation.
+  yaw camera is not modelled, and this crate is not integrated with the
+  3D renderer or scene-level active-camera selection.
 - Shake is a deterministic pseudo-noise, not a recorded or physics-based
   trauma curve; no per-axis trauma.
 - No camera collision (walls / level bounds) — follow can show outside

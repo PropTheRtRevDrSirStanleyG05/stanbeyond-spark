@@ -7,12 +7,22 @@ headless VM and in CI.
 ## API
 
 ```rust
-use renderer::Renderer;
-use engine_core::example_scene;
+use renderer::{RenderCamera, Renderer};
+use engine_core::{example_scene, GameObject, Vec3};
 
 let renderer = Renderer::new()?;                       // headless wgpu init
-let pixels: Vec<u8> = renderer.render_to_image(&example_scene(), 640, 360)?;
+let mut scene = example_scene();
+let mut camera_object = GameObject::camera_object("main-camera", "Main Camera");
+camera_object.position = Vec3::new(0.0, 3.5, 9.0);
+scene.objects.push(camera_object);
+scene.active_camera_id = Some("main-camera".to_string());
+let pixels: Vec<u8> = renderer.render_to_image(&scene, 640, 360)?;
 // pixels: row-major RGBA8, top row first, 4 bytes per pixel.
+let camera = RenderCamera {
+    position: [0.0, 3.5, 9.0], target: [0.0, 0.5, 0.0], up: [0.0, 1.0, 0.0],
+    vertical_fov_degrees: 55.0, near_plane: 0.1, far_plane: 100.0,
+};
+let custom_view = renderer.render_to_image_with_camera(&scene, 640, 360, &camera)?;
 let info = renderer.adapter_info();                    // name / backend / type
 ```
 
@@ -45,6 +55,28 @@ selected on this VM.
   plane at the object's position/rotation/scale.
 - **3D objects** (`Model3d`, `Box3d`): coloured cubes with per-face
   shading + normals, at the object's position/rotation/scale.
+- **Deformed FEM surfaces**: `render_to_image_with_deformed_surface` and
+  `render_presented_with_deformed_surface` upload a validated
+  `softbody::DeformedSurfaceMesh` each frame and draw it with the supplied
+  `GameObject` transform/material. A scene object with the same ID is replaced
+  by the deforming triangle mesh; the surface participates in depth testing,
+  lighting, and directional shadow rendering. A focused GPU-backed test checks
+  both visible output and changed pixels after a valid node deformation.
+- **glTF material maps, tangent-space normal maps, and alpha modes:** imported
+  `.glb`/`.gltf` primitives carry independently selected UV sets, decoded
+  texture images and samplers, PBR factors, and OPAQUE/MASK/BLEND settings.
+  Base-colour RGB is sampled as sRGB while alpha remains linear; the packed
+  metallic-roughness and normal maps are sampled as linear data. Metallic-roughness
+  G modulates roughness and B modulates metallic; the normal map is transformed
+  through a tangent frame reconstructed from triangle geometry and its selected
+  UV set, with glTF `normalTexture.scale` applied to tangent-space X/Y. Source
+  glTF normals are transformed with the inverse-transpose node transform and
+  preferred over generated normals. Each map's selected `TEXCOORD_n` is used
+  independently (UV0 by default); samplers preserve wrap and nearest/linear
+  texel filtering. MASK fragments are discarded in both the colour and shadow
+  passes. BLEND geometry is depth-tested, sorted back-to-front, alpha-blended,
+  and does not write depth; it is not used as a shadow caster. External image
+  sidecars participate in the model cache fingerprint.
 - **Automatic lighting** (see `src/lighting.rs`): every visible
   `Light` object is uploaded to the shader (up to 8) and evaluated
   per fragment against the object's material. Dispatch is
@@ -72,40 +104,50 @@ selected on this VM.
   (bias 0.005). Tested: a frame with shadows on differs from
   shadows off by >200 bytes and is darker behind the occluder.
   Point/spot lights do NOT cast shadows in v0.1.
-- **Depth-tested** rendering (24-bit depth buffer), fixed
-  perspective camera (eye `(0, 3.5, 9)`, 55° FOV). Scene cameras
-  are a later phase.
+- **Depth-tested** rendering (24-bit depth buffer). The default
+  perspective camera is eye `(0, 3.5, 9)` with a 55° vertical FOV;
+  every standard surface and image API uses `Scene.active_camera_id` when
+  it names exactly one `Camera` object, otherwise it preserves this legacy
+  view. `render_to_image_with_camera` remains an explicit perspective-only
+  override. Camera transforms use world position and Euler radians in
+  `Rz * Ry * Rx` order, local -Z forward and local +Y up; scale is ignored.
+  Scene cameras can use perspective projection (55° vertical FOV by default)
+  or orthographic projection (10-world-unit vertical span by default); both use
+  near 0.1 and far 100. Missing, duplicate, or non-camera IDs and invalid projection or
+  transform values return an error; there is no implicit first-camera fallback.
 - **Pixel readback**: texture → staging buffer → mapped RGBA8
   bytes, with 256-byte row alignment handled.
-- **UI overlay rects**: `render_to_image_with_overlay(scene, w, h,
-  &[UiRect])` draws solid-colour screen-space rects on top of the
-  frame (no depth test, drawn in order). The Android wgpu UI uses
-  this for panel backgrounds, tab bars and control swatches — the
-  scene is wgpu-rendered, the chrome is wgpu-drawn rects on the
-  same texture.
+- **UI overlays**: `render_to_image_with_overlay` draws solid-colour
+  screen-space rects; the additive `render_to_image_with_overlay_and_vector_paths`
+  API draws Lyon-tessellated `UiPath` fills and `UiStrokePath` outlines
+  through the same no-depth overlay pass. Strokes support open or closed
+  contours, bounded pixel width, cap and join styles, and curve tolerance.
+  Rectangles draw first, then fills, then strokes. Equivalent surface-present
+  APIs are available. Geometry is bounded and has no antialiasing or SVG parser.
 
 ### Lighting tiers — per-tier, per-platform status
 
-`Scene.lighting_quality` (Auto default) resolves via
-`engine_core::tier_for_quality(mode, rt_supported)`; the adapter's
-RT support comes from its wgpu features
-(`EXPERIMENTAL_RAY_TRACING_PIPELINES` / `EXPERIMENTAL_RAY_QUERY`).
+`Scene.lighting_quality` (Auto default) resolves against two distinct
+facts: adapter hardware support and renderer paths actually implemented.
+`Renderer::hardware_lighting_tier` reports the former;
+`Renderer::effective_lighting_tier` reports what is actually rendered.
+The adapter's RT support comes from its wgpu feature
+`EXPERIMENTAL_RAY_TRACING_PIPELINES`.
 
 | Tier | What it is | Desktop Vulkan/DX12 | Android / HTML |
 |---|---|---|---|
 | 1 RasterPbr | Raster PBR + shadow maps | **Real in v0.1** | **Real in v0.1** (raster fallback) |
-| 2 RayTracedShadowsReflections | RT shadows + reflections | Scaffolded — dispatch + detection only; raster fallback draws the frame | Raster fallback |
+| 2 RayTracedShadowsReflections | RT shadows + reflections | Scaffolded — dispatch + hardware detection only; effective tier remains raster | Raster fallback |
 | 3 RayTracedGlobalIllumination | RT global illumination | Scaffolded — same as tier 2 | Raster fallback |
 | 4 FullPathTracing | Full path tracing | Scaffolded — same as tier 2 | Raster fallback |
 
-**Hardware finding (this VM, 2026-11-27):** lavapipe DOES expose
+**Hardware finding (this VM, 2026-11-27):** lavapipe exposes
 `Features::EXPERIMENTAL_RAY_TRACING_PIPELINES`, so `rt_supported()`
-is TRUE here and Auto resolves to tier 2 — but the renderer still
-draws the tier-1 raster path in v0.1 (no RT pipeline exists yet).
-The tier is a dispatch/routing decision; the raster fallback draws
-the frame. No tier is claimed to ray-trace until it is actually
-run on RT-capable hardware. Forced modes fall back gracefully to
-raster when the hardware cannot do RT — never an error.
+may be TRUE here. That only describes the adapter: no RT pipeline is
+implemented, so `effective_lighting_tier()` stays at `RasterPbr` for
+Auto and forced RT modes. `hardware_lighting_tier()` may report a
+higher theoretical ceiling for diagnostics. Forced modes always render
+the raster fallback until their actual paths exist.
 
 ### Frame generation — per-vendor, per-platform status
 
@@ -143,36 +185,66 @@ direction 48, range 60, angle_cos 64, shadows 68).
 
 ## What is placeholder in v0.1 (honest list)
 
-- **No textures**: sprites are coloured quads. The colour is a
-  deterministic hash of the object name × the material's
-  `base_colour`. Real PNG texture loading from the `asset` path
-  is a later phase.
-- **No glTF meshes**: 3D models are cubes with the correct
-  transform, not their mesh. Full glTF mesh rendering is a later
-  phase.
+- **Remaining imported-material limits:** occlusion and emissive texture maps,
+  glTF emissive factors, and OBJ/FBX material properties are not consumed.
+  Base-colour, metallic-roughness, and tangent-space normal maps are supported;
+  each uses its own selected UV set (UV0 when none is specified). Tangents are
+  reconstructed rather than imported from glTF `TANGENT`; degenerate UV triangles
+  fall back to a stable tangent basis. Images currently use one mip level, so
+  mipmap minification modes are reduced to their nearest/linear texel filter.
+  Primitives without an assigned glTF material retain the deterministic
+  name-colour tint. Sprites remain coloured quads.
+- **Imported triangle geometry**: `Model3d` assets in `.glb`, `.gltf`, `.obj`,
+  or `.fbx` are imported on first render and their GPU buffers are cached.
+  Imported source normals are preferred; glTF normals are transformed with the
+  inverse-transpose node transform, while missing normals are generated from
+  triangle indices. Missing assets or models with no triangle primitives keep
+  the cube placeholder. Importer-provided positions are model-space geometry;
+  glTF node transforms from the selected scene are baked during import. Skinning
+  and animation are not applied.
 - **No ray tracing**: tiers 2–4 are scaffolded (dispatch +
   detection); only tier 1 renders.
 - **No frame generation**: FSR/DLSS detection + resolution only;
   no SDK integration, no generated frames.
 - **Simplified PBR**: Lambert + Blinn-Phong, not Cook-Torrance.
-- **Fixed camera**: scene `Camera` objects are not used yet;
-  `Light` objects are not drawn (not visible geometry).
+- **Scene camera limits**: the desktop and Android inspectors can switch
+  perspective/orthographic modes and edit the current FOV or orthographic height
+  through validated step controls. Parent-transform resolution and stereo
+  presentation remain unimplemented. The separate `camera::Camera` crate remains
+  a 2D follow/shake/zoom model. The VR layer updates scene camera transforms,
+  but OpenXR still has no stereo submitter. The editor Play viewport intentionally
+  uses its own explicit orbit/dolly view.
+  `Light` and `Camera` objects are not
+  drawn as geometry.
 - **8-light cap**: extra scene lights are ignored.
 - **Point/spot shadows**: only directional lights cast shadows.
 
 ## Tests
 
-`CARGO_BUILD_JOBS=1 cargo test -p renderer` — **38 tests,
-headless, no display, 0 failed** (2026-11-27).
+`CARGO_BUILD_JOBS=1 cargo test -p renderer` — **79 tests,
+headless, no display, 0 failed** (2026-11-29).
 
-- Lib (13): headless device init, backend order is Vulkan-then-DX12-then-GL,
+- Lib (38): headless device init, backend order is Vulkan-then-DX12-then-GL,
   Vulkan adapter selected on this VM, blank frame = background
   colour (sRGB-aware), scene with objects draws non-background
   pixels, hidden objects not drawn, sprite + box both drawn,
-  invalid sizes rejected, deterministic distinct colours, overlay
-  rects on top of scene, shadow on vs off differs, tier resolves
-  against adapter support, frame-gen off renders normally.
-- Lighting (`src/lighting.rs`, 16): all 15 (light, material)
+  invalid sizes rejected, imported Goblin geometry differs from the
+  cube fallback, glTF base-colour factors change rendered pixels and
+  metallic/roughness factors update per-instance surface values; base-colour
+  textures verify UV sampling, clamp/nearest sampler behavior, sRGB conversion,
+  and external-image cache invalidation; metallic-roughness maps verify linear
+  sampling, packed G/B channel response, and independent UV-set selection; normal
+  map tests verify PBR pixel changes and normal-strength response; MASK tests
+  verify transparent fragments and shadow texels are discarded; BLEND
+  tests verify compositing and sorted, scene-order-independent rendering. Also
+  deterministic distinct colours,
+  overlay rects on top of scene, shadow on vs off differs, hardware/effective
+  lighting tiers are distinct, frame-gen off renders normally, actual
+  draw-call counts, camera-aware rendering (changed target changes pixels,
+  explicit default is byte-identical to the legacy entry point, invalid camera
+  rejected), selected scene-camera transform/projection and invalid-reference
+  behavior, and surface creation/presentation/resize paths.
+- Lighting (`src/lighting.rs`, 13): all 15 (light, material)
   pairs resolve, all 60 (light, material, tier) triples resolve,
   tier fallback (forced RT without support → raster), shadow
   caster selection (directional only), light-space matrix,
@@ -186,9 +258,10 @@ headless, no display, 0 failed** (2026-11-27).
   fallback, capabilities default to unsupported in v0.1, Auto
   prefers DLSS on NVIDIA / FSR otherwise / off when unsupported,
   forced DLSS without support returns None.
-- Math (`src/math.rs`, 5): identity/translation, perspective
+- Math (`src/math.rs`, 8): identity/translation, perspective
   near/far planes, look-at, orthographic screen corners → NDC,
-  camera-style orthographic (near→0, far→1).
+  camera-style orthographic (near→0, far→1), and normal-matrix
+  behavior under uniform and non-uniform scaling.
 
 ## Android
 

@@ -21,6 +21,9 @@ pub mod presets;
 pub mod synth;
 pub mod wav;
 
+#[cfg(all(feature = "kira-output", not(target_family = "wasm")))]
+pub mod kira_output;
+
 pub use mixer::Mixer;
 pub use presets::{coin, explosion, hit, jump};
 pub use synth::{Envelope, Oscillator, SfxParams};

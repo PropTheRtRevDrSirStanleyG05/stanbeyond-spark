@@ -178,9 +178,9 @@ GPUI probe: window opened, ran, and exited cleanly
 GPUI 0.2.2 builds and runs in this workspace. The real shell is
 `crates/editor/src/shell.rs` (feature `gpui`): object list,
 inspector (catalog dropdowns + checkboxes), linear When/If/Do
-event sheet, scene view, chat panel (auto-started in-process MCP
-with the live physics stepper), script panel, GLB tab
-placeholder, mods panel. Smoke run: `cargo run -p
+event sheet, scene/object list, a live Play scene viewport, chat
+panel (auto-started in-process MCP with the live physics stepper),
+script panel, GLB tab placeholder, mods panel. Smoke run: `cargo run -p
 stanbeyond-engine -- --smoke-secs 5` (auto-quits, prints
 `STANBEYOND Spark editor: window closed, exiting cleanly`).
 
@@ -189,9 +189,28 @@ stanbeyond-engine -- --smoke-secs 5` (auto-quits, prints
 The editor shell is built on it: object list panel, inspector
 panel (dropdown option lists + checkbox toggles from
 `engine-core` types), event sheet panel (linear When/If/Do rows,
-dropdown option lists — NO node graph, NO wires, ever), scene
-view placeholder, GLB tab placeholder. Touch target rule:
+dropdown option lists — NO node graph, NO wires, ever), scene/object
+list for editing, and a native Play scene viewport. During desktop
+Play, the viewport renders `PlaySession.scene` through the existing
+`renderer::Renderer::render_to_image_with_camera` API into a clipped
+320×180 image. It refreshes every four Play ticks on a background
+worker with one replaceable pending snapshot; stale generations are
+discarded after Play stops or restarts. The separate script-shapes
+preview is not this scene image. The Play view follows the editor's
+3D orbit/dolly controls and aims at the world origin; scene Camera
+objects are intentionally not selected because this preview passes an
+explicit perspective `RenderCamera`. Standard scene rendering separately
+honors the active scene camera; its inspector exposes a perspective/
+orthographic selector, while FOV and orthographic height remain display-only.
+Asset support and placeholders follow the existing renderer. Touch target rule:
 44px minimum tap targets (desktop and Android alike).
+
+The GPUI-enabled editor library suite passed **185 tests**. The app
+library suite passed **18 tests with default features** and **18 with
+`--no-default-features`**. Focused viewport tests verify that scene
+changes and orbit-camera changes alter the rendered image, stopping
+Play clears it, and stale generations are discarded. This is code-level
+validation, not visual verification in a running desktop window.
 
 ## If GPUI does NOT build (desktop)
 

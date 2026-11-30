@@ -11,7 +11,7 @@ path) via `ImportedModel::to_game_object`.
 |---|---|---|---|
 | GLB / glTF | ✅ Supported | `gltf` crate 1.4.1 (MIT OR Apache-2.0, checked on crates.io 2026-11-27) | Parses a minimal synthetic GLB (mesh/node/material/vertex/triangle counts asserted), the real dataset Goblin GLB (`tests/fixtures/goblin.glb`, asset-000002, 177,628 bytes), and a real three.js-exported GLB (`tests/fixtures/three_exported_cube.glb`) |
 | OBJ | ✅ Supported | Small **hand parser** in `src/lib.rs` (no extra dependency): `v`/`f` (+ fan triangulation, negative indices), `o`/`g` names, `mtllib`/`usemtl` + `.mtl` `newmtl` names | Fixture OBJ (4 verts, 2 tris, RedMat), n-gon case, `.mtl` sidecar case |
-| FBX | ✅ Supported | `ufbx` crate 0.11.5 (MIT OR Unlicense bindings over the MIT ufbx C library, checked on crates.io 2026-11-27) — `ufbx::load_file` / `load_memory`, nodes/meshes/materials read off the scene | **No real .fbx fixture was available in this VM**, so FBX is proven only negatively so far: garbage bytes are rejected, not mis-parsed. A real-FBX positive test is still open — see below |
+| FBX | ✅ Supported | `ufbx` crate 0.11.5 (MIT OR Unlicense bindings over the MIT ufbx C library, checked on crates.io 2026-11-27) — `ufbx::load_file` / `load_memory`, nodes/meshes/materials read off the scene | Synthetic ASCII FBX fixture verifies translated, repeated, and mirrored mesh instances; garbage bytes are also rejected |
 | DAE | ❌ Roadmap | Not implemented in v0.1 | — |
 | USD / USDZ | ❌ Roadmap | Not implemented in v0.1 | — |
 | .blend | ❌ Roadmap | Not implemented in v0.1 (Blender files need a Blender-linked reader; out of scope for v0.1) | `import_file("model.blend")` returns `ImportError::Unsupported` (tested) |
@@ -38,7 +38,27 @@ let obj = m.to_game_object("obj-goblin"); // engine_core::GameObject, Model3d
 
 `ImportedModel` fields: `source_path`, `format` (`Glb`/`Gltf`/`Obj`/`Fbx`),
 `name`, `mesh_count`, `node_names`, `material_count`, `material_names`,
-`vertex_count`, `triangle_count`.
+`vertex_count`, `triangle_count`, `mesh_info`, `primitives`, `images`, and
+`textures`. Images are decoded to row-major RGBA8 pixels without gamma
+conversion; renderers should interpret base-colour RGB as sRGB while keeping
+alpha linear. Each texture entry maps to an image and retains its sampler's
+wrap and texel-filter settings.
+
+`primitives` is a serde-defaulted `Vec<ImportedPrimitive>` for downstream
+renderers and asset tools. Each primitive retains its own model-space
+`positions`, triangle-list `indices` (indices refer only to that primitive's
+positions), source normals when available, optional source `material_index`,
+optional glTF `pbr_factors`, and base-colour, metallic-roughness, and normal-map
+texture-table indices. Each map retains its selected coordinate set and matching
+UVs; normal maps also retain glTF `normalTexture.scale`. For glTF, source normals
+are transformed by the inverse-transpose of the selected scene node transform,
+which is baked into positions. OBJ homogeneous positions are normalized by
+their optional `w`; FBX instance geometry is baked into scene space.
+The renderer generates normals when source normals are absent and reconstructs
+tangent frames from triangle geometry and the normal-map UV set. All added
+geometry and material fields use serde defaults, so older serialized models and
+primitives remain deserializable. Unsupported primitive modes that do not
+describe triangles are not emitted as renderable triangle geometry.
 
 ## Mesh analysis — auto-colliders from the imported mesh
 
@@ -62,18 +82,43 @@ first (static concave → `Trimesh`, same mesh dynamic → `ConvexHull`).
 
 ### Per-format notes
 
-- **GLB/glTF:** positions + indices collected across all primitives
-  (indices rebased per primitive); unindexed primitives get sequential
-  triangles. `mesh_info` is `None` only when no POSITION data exists.
-- **OBJ:** `v` positions parsed as floats (a 4th `w` is ignored);
-  faces resolve negative indices and fan-triangulate. Malformed `v`
-  lines and out-of-range face indices are errors now (previously
-  silently counted).
-- **FBX:** positions from `vertex_position` (skipped per-mesh when
-  `exists` is false); faces fan-triangulated over `vertex_indices`.
-  No real `.fbx` fixture exists in this VM, so FBX mesh analysis is
-  compiled + garbage-tested but has no positive real-file test yet
-  (see Open items).
+- **GLB/glTF:** `primitives` preserves triangle-list geometry (or sequential
+  indices for unindexed triangle primitives); triangle strips and fans are
+  expanded to triangle lists. The default scene is imported, or the first
+  scene when no default is set; nested node transforms are composed and baked
+  into positions, and each mesh instance is emitted separately. Mirrored
+  transforms reverse triangle winding. Without scenes, top-level nodes are
+  traversed; mesh-only documents fall back to importing each mesh once with
+  identity transform. `mesh_count` counts unique mesh definitions, while
+  vertex/triangle counts and `mesh_info` describe emitted instances. Assigned
+  material `baseColorFactor`, `metallicFactor` and `roughnessFactor` values are
+  retained per primitive. Base-colour, metallic-roughness, and normal-texture
+  references retain their independently selected `TEXCOORD_n` sets and per-vertex
+  UVs; normal textures also retain `scale`. Decoded images, sampler settings,
+  source normals, `alphaMode`, and `alphaCutoff` are preserved as applicable.
+  glTF source normals are inverse-transpose transformed with the baked node
+  transform. Added fields default when reading older serialized primitives.
+  `import_gltf(path)` resolves
+  URI-backed external buffers and images relative to the `.gltf`; the
+  `external_gltf_image_paths` helper reports external image sidecars for
+  cache/dependency tracking. Embedded GLB images and data-URI images do not
+  have sidecar paths. OBJ and FBX do not yet preserve all source material
+  assignments.
+- **OBJ:** `v` positions are parsed as floats; a four-value `v x y z w` record
+  is divided by its finite, non-zero homogeneous `w`. Longer vertex records
+  retain the parser's existing extension-field behavior.
+  faces resolve negative indices and fan-triangulate into a primitive with
+  local positions/indices. Malformed `v` lines and out-of-range face indices
+  are errors now (previously silently counted). Material names are read, but
+  per-face `usemtl` associations are not preserved yet, so the primitive's
+  `material_index` is `None`.
+- **FBX:** every mesh-bearing node emits an instance primitive; positions are
+  transformed by `geometry_to_world`, and mirrored transforms reverse triangle
+  winding. A mesh not referenced by a node falls back to one identity-space
+  primitive. `mesh_count` counts unique definitions; vertex and triangle counts
+  include emitted instances. FBX material assignments are not preserved yet.
+  The fixture is synthetic; an exporter-generated production asset remains
+  useful additional coverage.
 
 ### Measured on real fixtures (2026-11-27)
 
@@ -92,10 +137,10 @@ first (static concave → `Trimesh`, same mesh dynamic → `ConvexHull`).
 
 ## Tests
 
-`CARGO_BUILD_JOBS=1 cargo test -p importers` — **22 tests, all passing**
-(2026-11-27), in two groups:
+`cargo test --offline -p importers` — **38 tests, all passing** in the
+current suite. Coverage includes:
 
-Core (11):
+Core import/geometry behavior (24):
 
 - GLB: minimal synthetic GLB (1 mesh, node `CubeNode`, material `RedMat`,
   3 verts, 1 tri), garbage rejection, file round-trip via `import_file`,
@@ -104,8 +149,17 @@ Core (11):
 - FBX: garbage rejection (positive real-file test still open).
 - Unsupported extension errors; `ImportedModel` → `GameObject` conversion
   (id/name/kind `Model3d`/asset path asserted).
+- Geometry and material regressions: GLB triangle-list and strip/fan
+  normalization, OBJ primitive positions/indices, source material indices,
+  glTF base-colour/metallic/roughness factor extraction, embedded GLB image
+  decoding, UV/material/sampler/alpha metadata, normal-texture UV set and scale,
+  inverse-transpose transformed source normals, external image sidecar resolution,
+  and backward-compatible deserialization without geometry, PBR, or new texture
+  fields. glTF coverage also checks external buffer URI
+  resolution, nested node transforms, repeated mesh instances, and winding
+  under mirrored transforms.
 
-MeshInfo (11, scope addition 2026-11-27):
+MeshInfo and collider selection (14):
 
 - Box prism convex (extents/counts asserted, pick `Box` both static
   and dynamic); L-prism concave (static `Trimesh`, dynamic

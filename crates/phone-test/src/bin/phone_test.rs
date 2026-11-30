@@ -29,32 +29,34 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     };
     match cmd.as_str() {
-        "status" => {
-            match pt.status() {
-                PhoneStatus::AdbMissing => {
-                    println!("adb missing — install Android platform-tools and put `adb` on PATH");
-                    ExitCode::from(1)
-                }
-                PhoneStatus::NoDevice => {
-                    println!("adb found, no device connected — run `adb connect <phone-ip>:5555`");
-                    ExitCode::from(1)
-                }
-                PhoneStatus::DevicesNotReady { devices } => {
-                    println!("devices found but none ready:");
-                    for d in devices {
-                        println!("  {}  {}", d.serial, d.state);
-                    }
-                    ExitCode::from(1)
-                }
-                PhoneStatus::Connected { devices } => {
-                    println!("connected:");
-                    for d in devices {
-                        println!("  {}  {}", d.serial, d.state);
-                    }
-                    ExitCode::SUCCESS
-                }
+        "status" => match pt.status() {
+            PhoneStatus::AdbMissing => {
+                println!("adb missing — install Android platform-tools and put `adb` on PATH");
+                ExitCode::from(1)
             }
-        }
+            PhoneStatus::NoDevice => {
+                println!("adb found, no device connected — run `adb connect <phone-ip>:5555`");
+                ExitCode::from(1)
+            }
+            PhoneStatus::AdbError { detail } => {
+                eprintln!("adb device discovery failed: {detail}");
+                ExitCode::from(1)
+            }
+            PhoneStatus::DevicesNotReady { devices } => {
+                println!("devices found but none ready:");
+                for d in devices {
+                    println!("  {}  {}", d.serial, d.state);
+                }
+                ExitCode::from(1)
+            }
+            PhoneStatus::Connected { devices } => {
+                println!("connected:");
+                for d in devices {
+                    println!("  {}  {}", d.serial, d.state);
+                }
+                ExitCode::SUCCESS
+            }
+        },
         "connect" => {
             let Some(ip) = args.get(1) else {
                 eprintln!("usage: phone-test connect <phone-ip>");
@@ -72,7 +74,9 @@ fn main() -> ExitCode {
             }
         }
         "push" => {
-            let (Some(apk), Some(package), Some(activity)) = (args.get(1), args.get(2), args.get(3)) else {
+            let (Some(apk), Some(package), Some(activity)) =
+                (args.get(1), args.get(2), args.get(3))
+            else {
                 eprintln!("usage: phone-test push <apk> <package> <activity> [--serial S]");
                 return ExitCode::from(1);
             };
@@ -80,13 +84,21 @@ fn main() -> ExitCode {
             match pt.install_and_launch(Path::new(apk), package, activity, serial.as_deref()) {
                 Ok(report) => {
                     for step in &report.steps {
-                        println!("== {}: {} ==", step.name, if step.success { "ok" } else { "FAILED" });
+                        println!(
+                            "== {}: {} ==",
+                            step.name,
+                            if step.success { "ok" } else { "FAILED" }
+                        );
                         println!("$ {}", step.command);
                         print!("{}", step.stdout);
                         eprint!("{}", step.stderr);
                     }
                     println!("{}", report.summary);
-                    if report.success { ExitCode::SUCCESS } else { ExitCode::from(1) }
+                    if report.success {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
                 }
                 Err(e) => {
                     eprintln!("{e}");
@@ -96,7 +108,9 @@ fn main() -> ExitCode {
         }
         "full" => {
             let (Some(package), Some(activity)) = (args.get(1), args.get(2)) else {
-                eprintln!("usage: phone-test full <package> <activity> [--serial S] [--phone-ip IP]");
+                eprintln!(
+                    "usage: phone-test full <package> <activity> [--serial S] [--phone-ip IP]"
+                );
                 return ExitCode::from(1);
             };
             let serial = flag_value(&args, "--serial");
@@ -120,12 +134,20 @@ fn main() -> ExitCode {
             match pt.install_and_launch(&apk, package, activity, serial.as_deref()) {
                 Ok(report) => {
                     for step in &report.steps {
-                        println!("== {}: {} ==", step.name, if step.success { "ok" } else { "FAILED" });
+                        println!(
+                            "== {}: {} ==",
+                            step.name,
+                            if step.success { "ok" } else { "FAILED" }
+                        );
                         print!("{}", step.stdout);
                         eprint!("{}", step.stderr);
                     }
                     println!("{}", report.summary);
-                    if report.success { ExitCode::SUCCESS } else { ExitCode::from(1) }
+                    if report.success {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
                 }
                 Err(e) => {
                     eprintln!("{e}");

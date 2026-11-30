@@ -25,7 +25,7 @@ thiserror = "2"
 # `openxr` feature is inert and the crate builds with the
 # feature-off path (probe reports unavailable, mock covers
 # tests) — same as --no-default-features on native.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.openxr]
+[target.'cfg(not(target_family = "wasm"))'.dependencies.openxr]
 version = "0.19"
 optional = true
 

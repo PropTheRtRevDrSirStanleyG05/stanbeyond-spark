@@ -178,7 +178,11 @@ impl BuildPreset {
     }
     /// All three presets, in dropdown order.
     pub fn all() -> Vec<Self> {
-        vec![Self::mobile_low(), Self::desktop_ultra(), Self::web_balanced()]
+        vec![
+            Self::mobile_low(),
+            Self::desktop_ultra(),
+            Self::web_balanced(),
+        ]
     }
     /// Dropdown-friendly option list: (name, one-line summary).
     pub fn options() -> Vec<(String, String)> {
@@ -202,7 +206,9 @@ impl BuildPreset {
 /// with `target: deb`, not `target: exe`).
 pub fn preset_for_target(target: ExportTarget) -> BuildPreset {
     let mut preset = match target {
-        ExportTarget::Exe | ExportTarget::Deb | ExportTarget::AppImage => BuildPreset::desktop_ultra(),
+        ExportTarget::Exe | ExportTarget::Deb | ExportTarget::AppImage => {
+            BuildPreset::desktop_ultra()
+        }
         ExportTarget::Apk => BuildPreset::mobile_low(),
         ExportTarget::Html => BuildPreset::web_balanced(),
     };
@@ -282,12 +288,24 @@ mod tests {
 
     #[test]
     fn unknown_target_returns_clean_error() {
-        assert!(matches!(ExportTarget::parse("macos"), Err(PresetError::UnknownTarget(_))));
-        assert!(matches!(ExportTarget::parse(""), Err(PresetError::UnknownTarget(_))));
-        assert!(matches!(preset_for_target_name("ps5"), Err(PresetError::UnknownTarget(_))));
+        assert!(matches!(
+            ExportTarget::parse("macos"),
+            Err(PresetError::UnknownTarget(_))
+        ));
+        assert!(matches!(
+            ExportTarget::parse(""),
+            Err(PresetError::UnknownTarget(_))
+        ));
+        assert!(matches!(
+            preset_for_target_name("ps5"),
+            Err(PresetError::UnknownTarget(_))
+        ));
         // Aliases and case are accepted.
         assert_eq!(ExportTarget::parse("APK").unwrap(), ExportTarget::Apk);
-        assert_eq!(ExportTarget::parse("app-image").unwrap(), ExportTarget::AppImage);
+        assert_eq!(
+            ExportTarget::parse("app-image").unwrap(),
+            ExportTarget::AppImage
+        );
         assert_eq!(ExportTarget::parse("web").unwrap(), ExportTarget::Html);
         assert_eq!(preset_for_target_name("deb").unwrap().name, "Desktop Ultra");
     }

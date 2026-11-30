@@ -45,7 +45,15 @@ fn default_true() -> bool {
 
 impl SpriteAnimation {
     pub fn new(frames: Vec<String>, fps: f32, loop_mode: SpriteLoop) -> Self {
-        Self { frames, fps, loop_mode, timer: 0.0, current_frame: 0, playing: true, finished: false }
+        Self {
+            frames,
+            fps,
+            loop_mode,
+            timer: 0.0,
+            current_frame: 0,
+            playing: true,
+            finished: false,
+        }
     }
 
     /// Identifier of the frame currently shown (`None` when no frames).
@@ -56,25 +64,45 @@ impl SpriteAnimation {
     /// Advance by `dt` seconds; returns the current frame index.
     /// No-op when paused, finished, or when there are no frames.
     pub fn step(&mut self, dt: f32) -> usize {
-        if dt <= 0.0 || !self.playing || self.finished || self.frames.is_empty() {
+        if !dt.is_finite()
+            || !self.fps.is_finite()
+            || dt <= 0.0
+            || !self.playing
+            || self.finished
+            || self.frames.is_empty()
+        {
             return self.current_frame;
         }
+        if self.current_frame >= self.frames.len() {
+            self.current_frame = 0;
+            self.timer = 0.0;
+        }
         let frame_len = 1.0 / self.fps.max(1e-6);
-        self.timer += dt;
-        while self.timer >= frame_len {
-            self.timer -= frame_len;
-            if self.current_frame + 1 < self.frames.len() {
-                self.current_frame += 1;
-            } else {
-                match self.loop_mode {
-                    SpriteLoop::Loop => self.current_frame = 0,
-                    SpriteLoop::Once => {
+        let total = self.timer as f64 + dt as f64;
+        let interval = frame_len as f64;
+        let advances = (total / interval).floor();
+        if advances >= 1.0 {
+            match self.loop_mode {
+                SpriteLoop::Loop => {
+                    let count = self.frames.len() as f64;
+                    let advance_frames = (advances % count) as usize;
+                    self.current_frame = (self.current_frame + advance_frames) % self.frames.len();
+                    self.timer = (total % interval) as f32;
+                }
+                SpriteLoop::Once => {
+                    let until_finished = self.frames.len() - self.current_frame;
+                    if advances >= until_finished as f64 {
+                        self.current_frame = self.frames.len() - 1;
                         self.finished = true;
                         self.timer = 0.0;
-                        break;
+                    } else {
+                        self.current_frame += advances as usize;
+                        self.timer = (total % interval) as f32;
                     }
                 }
             }
+        } else {
+            self.timer = total as f32;
         }
         self.current_frame
     }
@@ -124,7 +152,11 @@ mod tests {
     fn sprite_loops_back_to_first_frame() {
         let mut a = anim();
         a.step(0.4);
-        assert_eq!(a.current(), Some("f0"), "4 frames at 10fps = exactly one loop");
+        assert_eq!(
+            a.current(),
+            Some("f0"),
+            "4 frames at 10fps = exactly one loop"
+        );
         a.step(0.1);
         assert_eq!(a.current(), Some("f1"));
     }
@@ -134,12 +166,48 @@ mod tests {
         let mut a = SpriteAnimation::new(vec!["a".into(), "b".into()], 2.0, SpriteLoop::Once);
         a.step(0.5);
         assert_eq!(a.current(), Some("b"));
-        assert!(!a.finished, "just reached last frame, not finished until its interval elapses");
+        assert!(
+            !a.finished,
+            "just reached last frame, not finished until its interval elapses"
+        );
         a.step(0.5);
         assert!(a.finished);
         assert_eq!(a.current(), Some("b"), "stays on the last frame");
         a.step(5.0);
         assert_eq!(a.current(), Some("b"));
+    }
+
+    #[test]
+    fn sprite_large_delta_loop_advances_in_bounded_time() {
+        let mut a = anim();
+        // 1 / 10 is represented slightly above 0.1 in f32, so the exact
+        // number of elapsed frame intervals is not a multiple of four.
+        assert_eq!(a.step(1.0e9), 2);
+        assert!(a.timer >= 0.0 && a.timer < 0.1);
+    }
+
+    #[test]
+    fn sprite_loop_wraps_when_large_step_starts_from_nonzero_frame() {
+        let mut a = anim();
+        a.current_frame = 3;
+        assert_eq!(a.step(0.2), 1);
+        assert_eq!(a.current(), Some("f1"));
+    }
+
+    #[test]
+    fn sprite_step_recovers_from_invalid_serialized_frame_index() {
+        let mut a = anim();
+        a.current_frame = usize::MAX;
+        assert_eq!(a.step(0.1), 1);
+        assert_eq!(a.current(), Some("f1"));
+    }
+
+    #[test]
+    fn sprite_large_delta_once_finishes_on_last_frame() {
+        let mut a = SpriteAnimation::new(vec!["a".into(), "b".into()], 2.0, SpriteLoop::Once);
+        assert_eq!(a.step(1.0e9), 1);
+        assert!(a.finished);
+        assert_eq!(a.timer, 0.0);
     }
 
     #[test]
@@ -158,6 +226,17 @@ mod tests {
         let mut a = SpriteAnimation::new(vec![], 10.0, SpriteLoop::Loop);
         assert_eq!(a.step(1.0), 0);
         assert_eq!(a.current(), None);
+    }
+
+    #[test]
+    fn sprite_non_finite_fps_or_dt_does_not_advance() {
+        let mut a = anim();
+        a.fps = f32::INFINITY;
+        assert_eq!(a.step(1.0), 0);
+        a.fps = 10.0;
+        assert_eq!(a.step(f32::INFINITY), 0);
+        assert_eq!(a.step(f32::NAN), 0);
+        assert_eq!(a.current_frame, 0);
     }
 
     #[test]

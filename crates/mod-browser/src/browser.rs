@@ -18,11 +18,12 @@
 //! files are plain filesystem reads.
 
 use crate::catalog::{
-    CatalogEntry, CatalogSource, CommunityCatalog, MAX_PACK_DOWNLOAD_BYTES,
+    has_http_scheme, CatalogEntry, CatalogSource, CommunityCatalog, MAX_PACK_DOWNLOAD_BYTES,
 };
 use engine_core::mods::{install_pack, ModEntry, ModManifest, ModPack, ModRegistry};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -161,9 +162,9 @@ pub struct ModBrowserState {
 /// on wasm32 this is a clear error. This is the single HTTP helper
 /// for the crate — used ONLY from user-initiated fetches
 /// (`fetch_remote_catalog`, installing a `download_url` entry).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub fn download_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    if !has_http_scheme(url) {
         return Err(format!("refusing to fetch non-http(s) URL: {url}"));
     }
     let client = reqwest::blocking::Client::builder()
@@ -186,8 +187,9 @@ pub fn download_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
             ));
         }
     }
-    let bytes = resp
-        .bytes()
+    let mut bytes = Vec::new();
+    resp.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read response from {url}: {e}"))?;
     if bytes.len() as u64 > max_bytes {
         return Err(format!(
@@ -195,7 +197,7 @@ pub fn download_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
             bytes.len()
         ));
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 /// Hex-encode bytes (lowercase). Used for SHA-256 comparison so the
@@ -269,7 +271,14 @@ impl ModBrowserState {
             }
         }
         for (name, enabled) in preserved {
-            self.registry.set_enabled(&name, enabled);
+            if self
+                .registry
+                .entries
+                .iter()
+                .any(|entry| entry.manifest.name == name && !entry.manifest.requires_opt_in())
+            {
+                self.registry.set_enabled(&name, enabled);
+            }
         }
     }
 
@@ -288,35 +297,30 @@ impl ModBrowserState {
         let read = match std::fs::read_dir(&self.catalog_dir) {
             Ok(r) => r,
             Err(e) => {
-                self.catalog_errors
-                    .push(format!("cannot read {}: {}", self.catalog_dir.display(), e));
+                self.catalog_errors.push(format!(
+                    "cannot read {}: {}",
+                    self.catalog_dir.display(),
+                    e
+                ));
                 return;
             }
         };
         let mut files: Vec<PathBuf> = read
             .flatten()
             .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension().map(|x| x == "json").unwrap_or(false)
-            })
+            .filter(|p| p.is_file() && p.extension().map(|x| x == "json").unwrap_or(false))
             .collect();
         files.sort();
         for path in files {
             match CommunityCatalog::from_file(&path) {
                 Ok(mut cat) => {
                     for err in cat.entry_errors.drain(..) {
-                        self.catalog_errors.push(format!(
-                            "{}: {err}",
-                            path.display()
-                        ));
+                        self.catalog_errors
+                            .push(format!("{}: {err}", path.display()));
                     }
                     self.catalogs.push(cat);
                 }
-                Err(e) => self.catalog_errors.push(format!(
-                    "{}: {e}",
-                    path.display()
-                )),
+                Err(e) => self.catalog_errors.push(format!("{}: {e}", path.display())),
             }
         }
     }
@@ -330,7 +334,7 @@ impl ModBrowserState {
                 Ok(())
             }
             Some(u) => {
-                if !(u.starts_with("http://") || u.starts_with("https://")) {
+                if !has_http_scheme(u) {
                     return Err(format!(
                         "remote catalog URL must be http:// or https://, got: {u}"
                     ));
@@ -355,9 +359,7 @@ impl ModBrowserState {
         self.catalogs
             .retain(|c| !matches!(c.source, CatalogSource::Remote(_)));
         self.catalogs.push(cat);
-        self.last_fetch = Some(format!(
-            "{url} ({n} entries; never claimed verified)"
-        ));
+        self.last_fetch = Some(format!("{url} ({n} entries; never claimed verified)"));
         Ok(n)
     }
 
@@ -419,10 +421,7 @@ impl ModBrowserState {
             }
         }
         for installed in &self.registry.entries {
-            if out
-                .iter()
-                .any(|l| l.entry.name == installed.manifest.name)
-            {
+            if out.iter().any(|l| l.entry.name == installed.manifest.name) {
                 continue;
             }
             out.push(BrowserListing {
@@ -459,6 +458,39 @@ impl ModBrowserState {
                 ));
             }
         }
+        let manifest = ModPack::inspect(&bytes)?.manifest;
+        let mut mismatches = Vec::new();
+        if entry.name != manifest.name {
+            mismatches.push(format!(
+                "name: catalog {:?}, pack {:?}",
+                entry.name, manifest.name
+            ));
+        }
+        if entry.version != manifest.version {
+            mismatches.push(format!(
+                "version: catalog {:?}, pack {:?}",
+                entry.version, manifest.version
+            ));
+        }
+        if entry.kind != manifest.kind {
+            mismatches.push(format!(
+                "kind: catalog {:?}, pack {:?}",
+                entry.kind, manifest.kind
+            ));
+        }
+        if entry.source != manifest.source {
+            mismatches.push(format!(
+                "source: catalog {:?}, pack {:?}",
+                entry.source, manifest.source
+            ));
+        }
+        if !mismatches.is_empty() {
+            return Err(format!(
+                "catalog entry '{}' does not match pack manifest ({}); refusing to install",
+                entry.id,
+                mismatches.join("; ")
+            ));
+        }
         self.install_pack_bytes(&bytes, overwrite)
     }
 
@@ -477,7 +509,11 @@ impl ModBrowserState {
     /// Install pack bytes via `engine_core::mods::install_pack`,
     /// then rescan installed mods. Guards (traversal, overwrite,
     /// manifest validation) live in engine-core, not here.
-    pub fn install_pack_bytes(&mut self, bytes: &[u8], overwrite: bool) -> Result<ModEntry, String> {
+    pub fn install_pack_bytes(
+        &mut self,
+        bytes: &[u8],
+        overwrite: bool,
+    ) -> Result<ModEntry, String> {
         let entry = install_pack(bytes, &self.mods_dir, overwrite)?;
         self.rescan_installed();
         Ok(entry)
@@ -494,9 +530,9 @@ impl ModBrowserState {
             .iter()
             .find(|e| e.manifest.name == name)
             .ok_or_else(|| format!("no installed mod named '{name}'"))?;
-        let path = std::path::absolute(Path::new(&entry.path))
+        let path = std::fs::canonicalize(Path::new(&entry.path))
             .map_err(|e| format!("cannot resolve path for '{name}': {e}"))?;
-        let mods = std::path::absolute(&self.mods_dir)
+        let mods = std::fs::canonicalize(&self.mods_dir)
             .map_err(|e| format!("cannot resolve mods dir: {e}"))?;
         if !path.starts_with(&mods) || path == mods {
             return Err(format!(
@@ -517,9 +553,7 @@ impl ModBrowserState {
                 path.display()
             ));
         }
-        self.registry
-            .entries
-            .retain(|e| e.manifest.name != name);
+        self.registry.entries.retain(|e| e.manifest.name != name);
         if self.pending_native_confirm.as_deref() == Some(name) {
             self.pending_native_confirm = None;
         }
@@ -597,7 +631,23 @@ impl ModBrowserState {
     ) -> Result<Vec<u8>, String> {
         if let Some(file) = &entry.file {
             let path = catalog.base_dir.join(file);
-            return std::fs::read(&path).map_err(|e| {
+            let base = std::fs::canonicalize(&catalog.base_dir).map_err(|e| {
+                format!(
+                    "cannot resolve catalog directory {}: {e}",
+                    catalog.base_dir.display()
+                )
+            })?;
+            let resolved = std::fs::canonicalize(&path)
+                .map_err(|e| format!("cannot resolve pack file {}: {e}", path.display()))?;
+            if !resolved.starts_with(&base) {
+                return Err(format!(
+                    "refusing pack file {} for '{}': resolved path is outside catalog directory {}",
+                    path.display(),
+                    entry.name,
+                    catalog.base_dir.display()
+                ));
+            }
+            return std::fs::read(&resolved).map_err(|e| {
                 format!(
                     "cannot read pack file {} for '{}': {}",
                     path.display(),
@@ -607,15 +657,15 @@ impl ModBrowserState {
             });
         }
         if let Some(url) = &entry.download_url {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             {
                 return download_bytes(url, MAX_PACK_DOWNLOAD_BYTES);
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_family = "wasm")]
             {
                 let _ = url;
                 return Err(
-                    "downloading a pack from a URL is not available on this target (wasm32) in v0.1; use a local catalog with a `file` entry"
+                    "downloading a pack from a URL is not available on this WebAssembly target in v0.1; use a local catalog with a `file` entry"
                         .to_string(),
                 );
             }
@@ -697,7 +747,63 @@ fn catalog_entry_from_manifest(manifest: &ModManifest) -> CatalogEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn chunked_download_enforces_limit_while_streaming() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            for _ in 0..8 {
+                if stream.write_all(b"1000\r\n").is_err()
+                    || stream.write_all(&vec![b'x'; 4096]).is_err()
+                    || stream.write_all(b"\r\n").is_err()
+                {
+                    return;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        });
+
+        let error = download_bytes(&format!("http://{address}/large"), 1024).unwrap_err();
+        assert!(error.contains("exceeds the 1024-byte limit"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn download_bytes_accepts_uppercase_http_scheme() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+        assert_eq!(
+            download_bytes(&format!("HTTP://{address}/ok"), 8).unwrap(),
+            b"ok"
+        );
+        server.join().unwrap();
+    }
 
     fn tmp_root(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("stanbeyond-mod-browser-{name}"));
@@ -802,9 +908,8 @@ mod tests {
     #[test]
     fn local_catalog_loads_and_search_works() {
         let fx = Fixture::new("local-catalog");
-        fx.write_catalog(
-            &fx.catalog_for(
-                r#"{"id": "golden-coin-pack", "name": "Golden Coin Pack",
+        fx.write_catalog(&fx.catalog_for(
+            r#"{"id": "golden-coin-pack", "name": "Golden Coin Pack",
                     "version": "1.0.0", "engine_version": "0.1.0",
                     "kind": "mod", "source": "json",
                     "description": "Adds a golden coin pickup.",
@@ -816,11 +921,14 @@ mod tests {
                     "description": "Neon skybox.",
                     "tags": ["sky"], "domain": "visuals",
                     "download_url": "https://example.com/packs/neon-sky.sbmod"}"#,
-            ),
-        );
+        ));
         let browser = ModBrowserState::new(fx.mods_dir.clone(), fx.catalog_dir.clone());
         assert_eq!(browser.catalogs.len(), 1);
-        assert!(browser.catalog_errors.is_empty(), "{:?}", browser.catalog_errors);
+        assert!(
+            browser.catalog_errors.is_empty(),
+            "{:?}",
+            browser.catalog_errors
+        );
         assert_eq!(browser.search("", None, &[]).len(), 2);
         assert_eq!(browser.search("coin", None, &[]).len(), 1);
         assert_eq!(browser.search("", Some("visuals"), &[]).len(), 1);
@@ -831,10 +939,7 @@ mod tests {
         assert!(listings.iter().all(|l| !l.installed));
         assert!(listings.iter().all(|l| !l.trust.verified));
         assert!(listings.iter().all(|l| l.in_catalog));
-        assert!(listings[0]
-            .trust
-            .origin
-            .starts_with("local catalog"));
+        assert!(listings[0].trust.origin.starts_with("local catalog"));
     }
 
     #[test]
@@ -893,6 +998,52 @@ mod tests {
         // Second install without overwrite is refused.
         assert!(browser.install("golden-coin-pack", false).is_err());
         assert!(browser.install("golden-coin-pack", true).is_ok());
+    }
+
+    #[test]
+    fn catalog_install_refuses_manifest_identity_and_source_mismatches() {
+        let fx = Fixture::new("catalog-identity-mismatch");
+        let bytes = fx.write_pack("actual-pack.sbmod", &json_manifest("Actual Pack"));
+        let cases = [
+            ("Other Pack", "1.0.0", "mod", "json", "name:"),
+            ("Actual Pack", "2.0.0", "mod", "json", "version:"),
+            ("Actual Pack", "1.0.0", "addon", "json", "kind:"),
+            ("Actual Pack", "1.0.0", "mod", "native", "source:"),
+        ];
+
+        for (name, version, kind, source, mismatch) in cases {
+            let sha = sha256_hex(&bytes);
+            fx.write_catalog(&fx.catalog_for(&format!(
+                r#"{{"id":"actual-pack","name":"{name}","version":"{version}",
+                    "engine_version":"0.1.0","kind":"{kind}","source":"{source}",
+                    "file":"packs/actual-pack.sbmod","sha256":"{sha}"}}"#
+            )));
+            let mut browser = ModBrowserState::new(fx.mods_dir.clone(), fx.catalog_dir.clone());
+            let error = browser.install("actual-pack", false).unwrap_err();
+            assert!(error.contains(mismatch), "expected {mismatch} in {error}");
+            assert!(
+                !browser.is_installed("Actual Pack"),
+                "mismatched pack must not be installed"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_catalog_pack_symlink_cannot_escape_catalog_directory() {
+        let fx = Fixture::new("symlink-outside");
+        let outside = fx.root.join("outside.sbmod");
+        std::fs::write(&outside, pack_bytes(&json_manifest("Outside Pack"))).unwrap();
+        std::os::unix::fs::symlink(&outside, fx.packs_dir.join("outside.sbmod")).unwrap();
+        fx.write_catalog(&fx.catalog_for(
+            r#"{"id":"outside","name":"Outside Pack","version":"1.0.0",
+                "engine_version":"0.1.0","kind":"mod","source":"json",
+                "file":"packs/outside.sbmod"}"#,
+        ));
+        let mut browser = ModBrowserState::new(fx.mods_dir.clone(), fx.catalog_dir.clone());
+        let error = browser.install("outside", false).unwrap_err();
+        assert!(error.contains("outside catalog directory"), "{error}");
+        assert!(!browser.is_installed("Outside Pack"));
     }
 
     #[test]
@@ -986,6 +1137,54 @@ mod tests {
     }
 
     #[test]
+    fn rescan_never_restores_native_enabled_state_but_preserves_sandboxed_state() {
+        let fx = Fixture::new("rescan-enabled");
+        let native_dir = fx.mods_dir.join("native");
+        let json_dir = fx.mods_dir.join("json");
+        std::fs::create_dir_all(&native_dir).unwrap();
+        std::fs::create_dir_all(&json_dir).unwrap();
+        let mut native: ModManifest = serde_json::from_str(&native_manifest("Native")).unwrap();
+        native.enabled = true;
+        std::fs::write(
+            native_dir.join("manifest.json"),
+            serde_json::to_vec(&native).unwrap(),
+        )
+        .unwrap();
+        let mut sandboxed: ModManifest = serde_json::from_str(&json_manifest("Sandboxed")).unwrap();
+        sandboxed.enabled = true;
+        std::fs::write(
+            json_dir.join("manifest.json"),
+            serde_json::to_vec(&sandboxed).unwrap(),
+        )
+        .unwrap();
+        let mut browser = ModBrowserState::new(fx.mods_dir.clone(), fx.catalog_dir.clone());
+        browser.set_enabled("Native", true, true).unwrap();
+        browser.set_enabled("Sandboxed", false, false).unwrap();
+        // Simulate on-disk manifests retaining the native user's prior true value.
+        browser.rescan_installed();
+        assert!(
+            !browser
+                .registry
+                .entries
+                .iter()
+                .find(|e| e.manifest.name == "Native")
+                .unwrap()
+                .manifest
+                .enabled
+        );
+        assert!(
+            !browser
+                .registry
+                .entries
+                .iter()
+                .find(|e| e.manifest.name == "Sandboxed")
+                .unwrap()
+                .manifest
+                .enabled
+        );
+    }
+
+    #[test]
     fn invalid_and_corrupt_packs_are_rejected() {
         let fx = Fixture::new("corrupt");
         // A catalog entry pointing at a non-zip file.
@@ -1027,11 +1226,7 @@ mod tests {
         let fx = Fixture::new("guards");
         // Pack with a traversal entry: engine-core's install_pack
         // must refuse it, and nothing may escape mods_dir.
-        let evil = pack_bytes_with_extra(
-            &json_manifest("Evil Pack"),
-            "../evil.txt",
-            b"escaped",
-        );
+        let evil = pack_bytes_with_extra(&json_manifest("Evil Pack"), "../evil.txt", b"escaped");
         let err = ModBrowserState::new(fx.mods_dir.clone(), fx.catalog_dir.clone())
             .install_pack_bytes(&evil, false)
             .unwrap_err();
@@ -1095,6 +1290,25 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_refuses_parent_traversal_path() {
+        let fx = Fixture::new("uninstall-traversal");
+        let mut browser = ModBrowserState::new(fx.mods_dir.clone(), fx.catalog_dir.clone());
+        let outside = fx.root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let mut manifest: ModManifest =
+            serde_json::from_str(&json_manifest("Traversal Mod")).unwrap();
+        manifest.enabled = true;
+        browser.registry.add(ModEntry {
+            manifest,
+            folder: "mods".to_string(),
+            path: fx.mods_dir.join("../outside").to_string_lossy().to_string(),
+        });
+        let result = browser.uninstall("Traversal Mod");
+        assert!(result.is_err(), "must reject a path escaping mods_dir");
+        assert!(outside.exists(), "outside dir must NOT have been deleted");
+    }
+
+    #[test]
     fn pack_files_in_mods_dir_are_noted_not_installed() {
         let fx = Fixture::new("pack-files");
         std::fs::write(
@@ -1130,10 +1344,7 @@ mod tests {
         assert!(listings[0].installed);
         assert_eq!(listings[0].entry.name, "Coin Pack");
         assert!(!listings[0].trust.verified);
-        assert!(listings[0]
-            .trust
-            .origin
-            .contains("not in any catalog"));
+        assert!(listings[0].trust.origin.contains("not in any catalog"));
     }
 
     #[test]
@@ -1145,7 +1356,9 @@ mod tests {
         assert!(browser.last_fetch.is_none());
         // Bad schemes rejected; http/https accepted — and setting one
         // still fetches nothing (catalogs unchanged).
-        assert!(browser.set_remote_url(Some("ftp://example.com/c.json")).is_err());
+        assert!(browser
+            .set_remote_url(Some("ftp://example.com/c.json"))
+            .is_err());
         assert!(browser
             .set_remote_url(Some("file:///etc/catalog.json"))
             .is_err());
@@ -1155,6 +1368,21 @@ mod tests {
         assert_eq!(browser.catalogs.len(), 0, "setting a URL fetches nothing");
         assert!(browser.set_remote_url(None).is_ok());
         assert!(browser.remote_url.is_none());
+    }
+
+    #[test]
+    fn remote_url_accepts_uppercase_http_scheme() {
+        let fx = Fixture::new("remote-uppercase-scheme");
+        let mut browser = ModBrowserState::new(fx.mods_dir.clone(), fx.catalog_dir.clone());
+        assert!(browser
+            .set_remote_url(Some("HTTP://example.com/catalog.json"))
+            .is_ok());
+        assert!(browser
+            .set_remote_url(Some("HTTPS://example.com/catalog.json"))
+            .is_ok());
+        assert!(browser
+            .set_remote_url(Some("HTTPS:example.com/catalog.json"))
+            .is_err());
     }
 
     #[test]

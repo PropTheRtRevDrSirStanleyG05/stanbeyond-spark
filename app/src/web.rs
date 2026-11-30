@@ -102,8 +102,8 @@ impl WebGame {
     /// Replace this game's scene with the first scene of the given
     /// project JSON (same parsing as `from_project_json`).
     pub fn load_project_json(&mut self, json: &str) -> Result<(), JsValue> {
-        let project = Project::from_json(json)
-            .map_err(|e| js_err(format!("invalid project JSON: {e}")))?;
+        let project =
+            Project::from_json(json).map_err(|e| js_err(format!("invalid project JSON: {e}")))?;
         let scene = project
             .scenes
             .into_iter()
@@ -243,8 +243,9 @@ impl WebGame {
         let frame = match renderer.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(())
+            }
             other => {
                 return Err(js_err(format!(
                     "WebGPU surface is {other:?} — call init_render(canvas_id) again"
@@ -255,12 +256,11 @@ impl WebGame {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let bg = self.session.scene().background;
-        let mut encoder =
-            renderer
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("stanbeyond-web-frame"),
-                });
+        let mut encoder = renderer
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("stanbeyond-web-frame"),
+            });
         {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("web-clear-pass"),

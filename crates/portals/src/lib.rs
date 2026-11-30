@@ -23,6 +23,16 @@ pub enum PortalError {
     UnlinkedPair(String, String),
     #[error("portal '{0}' has non-positive half-width {1}")]
     BadHalfWidth(String, f32),
+    #[error("portal '{0}' has invalid height {1}")]
+    BadHeight(String, f32),
+    #[error("portal '{0}' has a non-finite position component")]
+    BadPosition(String),
+    #[error("portal '{0}' has non-finite yaw {1}")]
+    BadYaw(String, f32),
+    #[error("portal pair cannot contain duplicate portal id '{0}'")]
+    DuplicatePortalId(String),
+    #[error("portal pair '{0}' / '{1}' have inconsistent from/to cells")]
+    InconsistentCells(String, String),
 }
 
 /// A 3D position / direction helper. Local copy so this crate has no
@@ -66,7 +76,10 @@ pub struct Cell {
 
 impl Cell {
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
-        Self { id: id.into(), name: name.into() }
+        Self {
+            id: id.into(),
+            name: name.into(),
+        }
     }
 }
 
@@ -101,11 +114,21 @@ impl Portal {
         height: f32,
         link_id: impl Into<String>,
     ) -> Result<Self, PortalError> {
-        if half_width <= 0.0 {
-            return Err(PortalError::BadHalfWidth(id.into(), half_width));
+        let id = id.into();
+        if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite() {
+            return Err(PortalError::BadPosition(id.clone()));
+        }
+        if !yaw_deg.is_finite() {
+            return Err(PortalError::BadYaw(id.clone(), yaw_deg));
+        }
+        if !half_width.is_finite() || half_width <= 0.0 {
+            return Err(PortalError::BadHalfWidth(id, half_width));
+        }
+        if !height.is_finite() || height <= 0.0 {
+            return Err(PortalError::BadHeight(id, height));
         }
         Ok(Self {
-            id: id.into(),
+            id,
             from_cell: from_cell.into(),
             to_cell: to_cell.into(),
             position,
@@ -130,7 +153,14 @@ impl Portal {
 
     /// Signed distance of a point from the portal plane.
     pub fn signed_distance(&self, p: &Vec3) -> f32 {
-        p.sub(&self.position).dot(&self.normal())
+        self.signed_distance_wide(p) as f32
+    }
+
+    fn signed_distance_wide(&self, p: &Vec3) -> f64 {
+        let normal = self.normal();
+        (p.x as f64 - self.position.x as f64) * normal.x as f64
+            + (p.y as f64 - self.position.y as f64) * normal.y as f64
+            + (p.z as f64 - self.position.z as f64) * normal.z as f64
     }
 
     /// Is the point inside the doorway opening (laterally + vertically)?
@@ -145,29 +175,101 @@ impl Portal {
     /// the opening? Crossing means the signed distance changes sign
     /// (or lands exactly on the plane from one side).
     pub fn crossed(&self, prev: &Vec3, new: &Vec3) -> bool {
-        let d0 = self.signed_distance(prev);
-        let d1 = self.signed_distance(new);
-        if d0 == 0.0 || d1 == 0.0 {
-            return d0 != d1 && self.within_opening(new);
+        let d0 = self.signed_distance_wide(prev);
+        let d1 = self.signed_distance_wide(new);
+        if !d0.is_finite() || !d1.is_finite() {
+            return false;
         }
-        (d0 < 0.0) != (d1 < 0.0) && self.within_opening(new)
+        if d0 == 0.0 {
+            // The segment starts on the plane, so its intersection is
+            // `prev`; do not lose a real traversal on the next step.
+            return d1 != 0.0 && self.within_opening(prev);
+        }
+        if d1 == 0.0 {
+            return self.within_opening(new);
+        }
+        if (d0 < 0.0) == (d1 < 0.0) {
+            return false;
+        }
+        let t = d0 / (d0 - d1);
+        let crossing = Vec3::new(
+            (prev.x as f64 + (new.x as f64 - prev.x as f64) * t) as f32,
+            (prev.y as f64 + (new.y as f64 - prev.y as f64) * t) as f32,
+            (prev.z as f64 + (new.z as f64 - prev.z as f64) * t) as f32,
+        );
+        self.within_opening(&crossing)
     }
 }
 
 /// A doorway: two linked portals, one per side. `a` faces out of the
 /// exterior cell into the interior; `b` faces back out.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PortalPair {
     pub a: Portal,
     pub b: Portal,
 }
 
+impl<'de> Deserialize<'de> for PortalPair {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct PairFields {
+            a: Portal,
+            b: Portal,
+        }
+
+        let fields = PairFields::deserialize(deserializer)?;
+        Self::new(fields.a, fields.b)
+            .map_err(|error| <D::Error as serde::de::Error>::custom(error.to_string()))
+    }
+}
+
 impl PortalPair {
     pub fn new(a: Portal, b: Portal) -> Result<Self, PortalError> {
-        if a.link_id != b.id || b.link_id != a.id {
-            return Err(PortalError::UnlinkedPair(a.id.clone(), b.id.clone()));
+        let pair = Self { a, b };
+        pair.validate()?;
+        Ok(pair)
+    }
+
+    fn validate(&self) -> Result<(), PortalError> {
+        for portal in [&self.a, &self.b] {
+            if !portal.position.x.is_finite()
+                || !portal.position.y.is_finite()
+                || !portal.position.z.is_finite()
+            {
+                return Err(PortalError::BadPosition(portal.id.clone()));
+            }
+            if !portal.yaw_deg.is_finite() {
+                return Err(PortalError::BadYaw(portal.id.clone(), portal.yaw_deg));
+            }
+            if !portal.half_width.is_finite() || portal.half_width <= 0.0 {
+                return Err(PortalError::BadHalfWidth(
+                    portal.id.clone(),
+                    portal.half_width,
+                ));
+            }
+            if !portal.height.is_finite() || portal.height <= 0.0 {
+                return Err(PortalError::BadHeight(portal.id.clone(), portal.height));
+            }
         }
-        Ok(Self { a, b })
+        if self.a.id == self.b.id {
+            return Err(PortalError::DuplicatePortalId(self.a.id.clone()));
+        }
+        if self.a.link_id != self.b.id || self.b.link_id != self.a.id {
+            return Err(PortalError::UnlinkedPair(
+                self.a.id.clone(),
+                self.b.id.clone(),
+            ));
+        }
+        if self.a.from_cell != self.b.to_cell || self.a.to_cell != self.b.from_cell {
+            return Err(PortalError::InconsistentCells(
+                self.a.id.clone(),
+                self.b.id.clone(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn portals(&self) -> [&Portal; 2] {
@@ -199,7 +301,12 @@ pub struct Player {
 
 impl Player {
     pub fn new(cell: impl Into<String>, position: Vec3, yaw_deg: f32) -> Self {
-        Self { cell: cell.into(), position, yaw_deg, loading_screen_requested: false }
+        Self {
+            cell: cell.into(),
+            position,
+            yaw_deg,
+            loading_screen_requested: false,
+        }
     }
 }
 
@@ -223,10 +330,18 @@ pub struct Crossing {
 /// false). At most one crossing per call — if two planes were crossed
 /// in one step (a huge step), the first match wins and the caller
 /// should call again next step.
-pub fn traverse(player: &Player, prev_pos: &Vec3, new_pos: &Vec3, pairs: &[PortalPair]) -> (Player, Option<Crossing>) {
+pub fn traverse(
+    player: &Player,
+    prev_pos: &Vec3,
+    new_pos: &Vec3,
+    pairs: &[PortalPair],
+) -> (Player, Option<Crossing>) {
     let mut out = player.clone();
     out.position = *new_pos;
     for pair in pairs {
+        if pair.validate().is_err() {
+            continue;
+        }
         for portal in pair.portals() {
             if portal.from_cell != player.cell {
                 continue;
@@ -234,13 +349,18 @@ pub fn traverse(player: &Player, prev_pos: &Vec3, new_pos: &Vec3, pairs: &[Porta
             if !portal.crossed(prev_pos, new_pos) {
                 continue;
             }
-            let target = pair.other_side(portal).expect("pair links are validated");
+            let Some(target) = pair.other_side(portal) else {
+                continue;
+            };
             // Rebase: offset from the crossed portal, rotated by the
             // yaw difference between the two sides of the doorway.
-            let yaw_delta = target.yaw_deg - portal.yaw_deg;
+            // Reduce before subtracting: both inputs may be finite yet
+            // their direct f32 difference can overflow to infinity.
+            let yaw_delta = (target.yaw_deg.rem_euclid(360.0) - portal.yaw_deg.rem_euclid(360.0))
+                .rem_euclid(360.0);
             let offset = new_pos.sub(&portal.position).rotate_y(yaw_delta);
             out.position = target.position.add(&offset);
-            out.yaw_deg = player.yaw_deg + yaw_delta;
+            out.yaw_deg = (player.yaw_deg.rem_euclid(360.0) + yaw_delta).rem_euclid(360.0);
             out.cell = target.from_cell.clone();
             // Deliberately NOT setting loading_screen_requested.
             return (
@@ -283,7 +403,10 @@ pub fn plan_prefetch(portal: &Portal) -> PrefetchPlan {
     PrefetchPlan {
         cell_id: portal.to_cell.clone(),
         portal_id: portal.id.clone(),
-        reason: format!("player near portal '{}'; warm up cell '{}'", portal.id, portal.to_cell),
+        reason: format!(
+            "player near portal '{}'; warm up cell '{}'",
+            portal.id, portal.to_cell
+        ),
     }
 }
 
@@ -298,6 +421,9 @@ pub fn prefetch_nearby(
 ) -> Vec<PrefetchPlan> {
     let mut plans = Vec::new();
     for pair in pairs {
+        if pair.validate().is_err() {
+            continue;
+        }
         for portal in pair.portals() {
             if portal.from_cell != player.cell {
                 continue;
@@ -324,10 +450,114 @@ mod tests {
     /// at (100, 0, 0) facing back (yaw 270, normal = -x).
     fn doorway() -> PortalPair {
         PortalPair::new(
-            Portal::new("door-out", "village", "tavern", Vec3::new(0.0, 0.0, 0.0), 90.0, 1.5, 3.0, "door-in").unwrap(),
-            Portal::new("door-in", "tavern", "village", Vec3::new(100.0, 0.0, 0.0), 270.0, 1.5, 3.0, "door-out").unwrap(),
+            Portal::new(
+                "door-out",
+                "village",
+                "tavern",
+                Vec3::new(0.0, 0.0, 0.0),
+                90.0,
+                1.5,
+                3.0,
+                "door-in",
+            )
+            .unwrap(),
+            Portal::new(
+                "door-in",
+                "tavern",
+                "village",
+                Vec3::new(100.0, 0.0, 0.0),
+                270.0,
+                1.5,
+                3.0,
+                "door-out",
+            )
+            .unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn constructor_rejects_invalid_half_widths() {
+        for half_width in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                matches!(
+                    Portal::new(
+                        "invalid",
+                        "from",
+                        "to",
+                        Vec3::new(0.0, 0.0, 0.0),
+                        0.0,
+                        half_width,
+                        1.0,
+                        "link"
+                    ),
+                    Err(PortalError::BadHalfWidth(_, _))
+                ),
+                "accepted half_width={half_width}"
+            );
+        }
+    }
+
+    #[test]
+    fn constructor_rejects_invalid_heights() {
+        for height in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                matches!(
+                    Portal::new(
+                        "invalid",
+                        "from",
+                        "to",
+                        Vec3::new(0.0, 0.0, 0.0),
+                        0.0,
+                        1.0,
+                        height,
+                        "link"
+                    ),
+                    Err(PortalError::BadHeight(_, _))
+                ),
+                "accepted height={height}"
+            );
+        }
+    }
+
+    #[test]
+    fn constructor_and_pair_validation_reject_non_finite_pose() {
+        for position in [
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(0.0, f32::INFINITY, 0.0),
+            Vec3::new(0.0, 0.0, f32::NEG_INFINITY),
+        ] {
+            assert!(matches!(
+                Portal::new("invalid", "from", "to", position, 0.0, 1.0, 2.0, "link"),
+                Err(PortalError::BadPosition(_))
+            ));
+        }
+        for yaw in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                Portal::new(
+                    "invalid",
+                    "from",
+                    "to",
+                    Vec3::new(0.0, 0.0, 0.0),
+                    yaw,
+                    1.0,
+                    2.0,
+                    "link"
+                ),
+                Err(PortalError::BadYaw(_, _))
+            ));
+        }
+
+        let mut bad_position = doorway();
+        bad_position.a.position.y = f32::NAN;
+        assert!(matches!(
+            bad_position.validate(),
+            Err(PortalError::BadPosition(_))
+        ));
+
+        let mut bad_yaw = doorway();
+        bad_yaw.b.yaw_deg = f32::INFINITY;
+        assert!(matches!(bad_yaw.validate(), Err(PortalError::BadYaw(_, _))));
     }
 
     #[derive(Default)]
@@ -348,7 +578,14 @@ mod tests {
         let new = Vec3::new(0.5, 0.0, 0.0);
         let (after, crossing) = traverse(&player, &prev, &new, &pairs);
         assert_eq!(after.cell, "tavern");
-        assert_eq!(crossing, Some(Crossing { portal_id: "door-out".into(), from_cell: "village".into(), to_cell: "tavern".into() }));
+        assert_eq!(
+            crossing,
+            Some(Crossing {
+                portal_id: "door-out".into(),
+                from_cell: "village".into(),
+                to_cell: "tavern".into()
+            })
+        );
         // A second traverse with the same step does not re-cross: the
         // player is now in "tavern" and door-out leaves "village".
         let (again, second) = traverse(&after, &prev, &new, &pairs);
@@ -363,38 +600,83 @@ mod tests {
         // inside the 1.5 m half-width). Yaw delta is 180, so the offset
         // flips: (+0.5, 0, +0.5) -> (-0.5, 0, -0.5) around (100,0,0).
         let player = Player::new("village", Vec3::new(-1.0, 0.0, 0.5), 90.0);
-        let (after, _) = traverse(&player, &Vec3::new(-1.0, 0.0, 0.5), &Vec3::new(0.5, 0.0, 0.5), &pairs);
+        let (after, _) = traverse(
+            &player,
+            &Vec3::new(-1.0, 0.0, 0.5),
+            &Vec3::new(0.5, 0.0, 0.5),
+            &pairs,
+        );
         assert_eq!(after.cell, "tavern");
-        assert!((after.position.x - 99.5).abs() < 1e-5, "x = {}", after.position.x);
-        assert!((after.position.z + 0.5).abs() < 1e-5, "z = {}", after.position.z);
-        assert!((after.yaw_deg - 270.0).abs() < 1e-5, "yaw = {}", after.yaw_deg);
+        assert!(
+            (after.position.x - 99.5).abs() < 1e-5,
+            "x = {}",
+            after.position.x
+        );
+        assert!(
+            (after.position.z + 0.5).abs() < 1e-5,
+            "z = {}",
+            after.position.z
+        );
+        assert!(
+            (after.yaw_deg - 270.0).abs() < 1e-5,
+            "yaw = {}",
+            after.yaw_deg
+        );
     }
 
     #[test]
     fn walking_back_returns_to_the_exterior() {
         let pairs = vec![doorway()];
         let player = Player::new("village", Vec3::new(-1.0, 0.0, 0.0), 90.0);
-        let (inside, _) = traverse(&player, &Vec3::new(-1.0, 0.0, 0.0), &Vec3::new(0.5, 0.0, 0.0), &pairs);
+        let (inside, _) = traverse(
+            &player,
+            &Vec3::new(-1.0, 0.0, 0.0),
+            &Vec3::new(0.5, 0.0, 0.0),
+            &pairs,
+        );
         assert_eq!(inside.cell, "tavern");
         // Walk back through the interior door: from (99.5, 0, 0) the
         // player steps -x across x = 100 back into the village.
-        let (outside, crossing) =
-            traverse(&inside, &inside.position, &Vec3::new(100.5, 0.0, 0.0), &pairs);
+        let (outside, crossing) = traverse(
+            &inside,
+            &inside.position,
+            &Vec3::new(100.5, 0.0, 0.0),
+            &pairs,
+        );
         assert_eq!(outside.cell, "village");
         assert_eq!(crossing.unwrap().portal_id, "door-in");
-        assert!((outside.position.x + 0.5).abs() < 1e-5, "x = {}", outside.position.x);
+        assert!(
+            (outside.position.x + 0.5).abs() < 1e-5,
+            "x = {}",
+            outside.position.x
+        );
     }
 
     #[test]
     fn no_loading_screen_is_requested_during_traversal() {
         let pairs = vec![doorway()];
         let player = Player::new("village", Vec3::new(-1.0, 0.0, 0.0), 90.0);
-        let (inside, _) = traverse(&player, &Vec3::new(-1.0, 0.0, 0.0), &Vec3::new(0.5, 0.0, 0.0), &pairs);
+        let (inside, _) = traverse(
+            &player,
+            &Vec3::new(-1.0, 0.0, 0.0),
+            &Vec3::new(0.5, 0.0, 0.0),
+            &pairs,
+        );
         assert!(!inside.loading_screen_requested);
-        let (outside, _) = traverse(&inside, &inside.position, &Vec3::new(100.5, 0.0, 0.0), &pairs);
+        let (outside, _) = traverse(
+            &inside,
+            &inside.position,
+            &Vec3::new(100.5, 0.0, 0.0),
+            &pairs,
+        );
         assert!(!outside.loading_screen_requested);
         // Even a non-crossing step never requests one.
-        let (still, _) = traverse(&player, &Vec3::new(-5.0, 0.0, 0.0), &Vec3::new(-4.0, 0.0, 0.0), &pairs);
+        let (still, _) = traverse(
+            &player,
+            &Vec3::new(-5.0, 0.0, 0.0),
+            &Vec3::new(-4.0, 0.0, 0.0),
+            &pairs,
+        );
         assert!(!still.loading_screen_requested);
         assert_eq!(still.cell, "village");
     }
@@ -405,12 +687,87 @@ mod tests {
         let player = Player::new("village", Vec3::new(-1.0, 0.0, 5.0), 90.0);
         // Crosses the x = 0 plane but 5 m to the side — outside the
         // 1.5 m half-width opening, so no crossing.
-        let (after, crossing) = traverse(&player, &Vec3::new(-1.0, 0.0, 5.0), &Vec3::new(0.5, 0.0, 5.0), &pairs);
+        let (after, crossing) = traverse(
+            &player,
+            &Vec3::new(-1.0, 0.0, 5.0),
+            &Vec3::new(0.5, 0.0, 5.0),
+            &pairs,
+        );
         assert_eq!(after.cell, "village");
         assert_eq!(crossing, None);
         // Walking parallel to the plane (never crossing it) also stays.
-        let (after2, _) = traverse(&player, &Vec3::new(-1.0, 0.0, 0.0), &Vec3::new(-1.0, 0.0, 1.0), &pairs);
+        let (after2, _) = traverse(
+            &player,
+            &Vec3::new(-1.0, 0.0, 0.0),
+            &Vec3::new(-1.0, 0.0, 1.0),
+            &pairs,
+        );
         assert_eq!(after2.cell, "village");
+    }
+
+    #[test]
+    fn starting_on_the_plane_and_moving_through_the_opening_is_a_crossing() {
+        let pair = doorway();
+        let portal = &pair.a;
+        let on_plane = Vec3::new(0.0, 0.0, 0.0);
+        let beyond = Vec3::new(0.5, 0.0, 0.0);
+        assert!(portal.crossed(&on_plane, &beyond));
+        assert!(!portal.crossed(&on_plane, &on_plane));
+        assert!(portal.crossed(&Vec3::new(-0.5, 0.0, 0.0), &Vec3::new(0.0, 0.0, 0.0)));
+
+        let player = Player::new("village", on_plane, 90.0);
+        let (after, crossing) = traverse(&player, &on_plane, &beyond, &[pair]);
+        assert_eq!(after.cell, "tavern");
+        assert_eq!(crossing.unwrap().portal_id, "door-out");
+    }
+
+    #[test]
+    fn crossing_checks_the_segment_plane_intersection() {
+        let pair = doorway();
+        let portal = &pair.a;
+        // The endpoint is inside, but the segment crosses the plane
+        // two metres outside the one-and-a-half-metre doorway.
+        assert!(!portal.crossed(&Vec3::new(-1.0, 0.0, 4.0), &Vec3::new(1.0, 0.0, 0.0)));
+        // Conversely, an endpoint can be outside after the segment has
+        // passed through the opening; the crossing itself is what counts.
+        assert!(portal.crossed(&Vec3::new(-0.1, 0.0, 0.0), &Vec3::new(10.0, 0.0, 4.0)));
+    }
+
+    #[test]
+    fn crossing_handles_finite_extreme_coordinates() {
+        let pair = PortalPair::new(
+            Portal::new(
+                "extreme",
+                "village",
+                "tavern",
+                Vec3::new(-f32::MAX, 0.0, 0.0),
+                90.0,
+                1.0,
+                2.0,
+                "return",
+            )
+            .unwrap(),
+            Portal::new(
+                "return",
+                "tavern",
+                "village",
+                Vec3::new(0.0, 0.0, 0.0),
+                270.0,
+                1.0,
+                2.0,
+                "extreme",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let prev = Vec3::new(f32::MAX, 0.0, 0.0);
+        let new = Vec3::new(-f32::MAX, 0.0, 0.0);
+        assert!(pair.a.crossed(&prev, &new));
+
+        let player = Player::new("village", prev, 90.0);
+        let (after, crossing) = traverse(&player, &prev, &new, &[pair]);
+        assert_eq!(after.cell, "tavern");
+        assert_eq!(crossing.unwrap().portal_id, "extreme");
     }
 
     #[test]
@@ -431,12 +788,98 @@ mod tests {
 
     #[test]
     fn portal_pair_rejects_unlinked_or_bad_portals() {
-        let a = Portal::new("a", "village", "tavern", Vec3::new(0.0, 0.0, 0.0), 90.0, 1.5, 3.0, "b").unwrap();
-        let b = Portal::new("b", "tavern", "village", Vec3::new(100.0, 0.0, 0.0), 270.0, 1.5, 3.0, "WRONG").unwrap();
-        assert!(matches!(PortalPair::new(a, b), Err(PortalError::UnlinkedPair(_, _))));
+        let a = Portal::new(
+            "a",
+            "village",
+            "tavern",
+            Vec3::new(0.0, 0.0, 0.0),
+            90.0,
+            1.5,
+            3.0,
+            "b",
+        )
+        .unwrap();
+        let b = Portal::new(
+            "b",
+            "tavern",
+            "village",
+            Vec3::new(100.0, 0.0, 0.0),
+            270.0,
+            1.5,
+            3.0,
+            "WRONG",
+        )
+        .unwrap();
         assert!(matches!(
-            Portal::new("x", "village", "tavern", Vec3::new(0.0, 0.0, 0.0), 90.0, 0.0, 3.0, "y"),
+            PortalPair::new(a, b),
+            Err(PortalError::UnlinkedPair(_, _))
+        ));
+        assert!(matches!(
+            Portal::new(
+                "x",
+                "village",
+                "tavern",
+                Vec3::new(0.0, 0.0, 0.0),
+                90.0,
+                0.0,
+                3.0,
+                "y"
+            ),
             Err(PortalError::BadHalfWidth(_, _))
+        ));
+
+        let a = Portal::new(
+            "a",
+            "village",
+            "tavern",
+            Vec3::new(0.0, 0.0, 0.0),
+            90.0,
+            1.5,
+            3.0,
+            "b",
+        )
+        .unwrap();
+        let b = Portal::new(
+            "b",
+            "other",
+            "village",
+            Vec3::new(100.0, 0.0, 0.0),
+            270.0,
+            1.5,
+            3.0,
+            "a",
+        )
+        .unwrap();
+        assert!(matches!(
+            PortalPair::new(a, b),
+            Err(PortalError::InconsistentCells(_, _))
+        ));
+
+        let a = Portal::new(
+            "same",
+            "village",
+            "tavern",
+            Vec3::new(0.0, 0.0, 0.0),
+            90.0,
+            1.5,
+            3.0,
+            "same",
+        )
+        .unwrap();
+        let b = Portal::new(
+            "same",
+            "tavern",
+            "village",
+            Vec3::new(100.0, 0.0, 0.0),
+            270.0,
+            1.5,
+            3.0,
+            "same",
+        )
+        .unwrap();
+        assert!(matches!(
+            PortalPair::new(a, b),
+            Err(PortalError::DuplicatePortalId(_))
         ));
     }
 
@@ -448,5 +891,71 @@ mod tests {
         let player = Player::new("village", Vec3::new(0.0, 0.0, 0.0), 90.0);
         let json = serde_json::to_string(&player).unwrap();
         assert_eq!(serde_json::from_str::<Player>(&json).unwrap(), player);
+    }
+
+    #[test]
+    fn portal_pair_deserialization_and_traversal_enforce_pair_invariants() {
+        let mut serialized = serde_json::to_value(doorway()).unwrap();
+        serialized["a"]["link_id"] = serde_json::json!("missing-side");
+        assert!(serde_json::from_value::<PortalPair>(serialized).is_err());
+
+        // Public fields still allow callers to construct an invalid pair;
+        // traversal must skip it rather than teleport to a mismatched cell.
+        let mut invalid = doorway();
+        invalid.b.from_cell = "unrelated-cell".to_string();
+        let player = Player::new("village", Vec3::new(-1.0, 0.0, 0.0), 90.0);
+        let (after, crossing) = traverse(
+            &player,
+            &Vec3::new(-1.0, 0.0, 0.0),
+            &Vec3::new(1.0, 0.0, 0.0),
+            &[invalid],
+        );
+        assert_eq!(after.cell, "village");
+        assert_eq!(crossing, None);
+    }
+
+    #[test]
+    fn traversal_with_large_finite_yaws_keeps_transform_finite() {
+        let pair = PortalPair::new(
+            Portal::new(
+                "a",
+                "village",
+                "tavern",
+                Vec3::new(0.0, 0.0, 0.0),
+                -3.0e38,
+                1.0,
+                2.0,
+                "b",
+            )
+            .unwrap(),
+            Portal::new(
+                "b",
+                "tavern",
+                "village",
+                Vec3::new(10.0, 0.0, 0.0),
+                3.0e38,
+                1.0,
+                2.0,
+                "a",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let player = Player::new("village", Vec3::new(0.0, 0.0, 0.0), 0.0);
+        let (after, crossing) = traverse(
+            &player,
+            &Vec3::new(0.0, 0.0, -1.0),
+            &Vec3::new(0.0, 0.0, 1.0),
+            &[pair],
+        );
+        assert!(crossing.is_some());
+        assert!(after.yaw_deg.is_finite(), "yaw = {}", after.yaw_deg);
+        assert!(
+            after.position.x.is_finite()
+                && after.position.y.is_finite()
+                && after.position.z.is_finite(),
+            "position = {:?}",
+            after.position
+        );
     }
 }

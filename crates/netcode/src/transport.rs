@@ -1,8 +1,9 @@
 //! UDP transport: the wire protocol between two peers.
 //!
-//! One datagram = one message. No TCP, no reliability layer beyond
-//! input redundancy (each input packet repeats the last few ticks'
-//! inputs, so a single dropped packet costs nothing), no encryption
+//! One datagram = one message. No TCP or general-purpose reliability
+//! layer: input packets repeat recent ticks, while full entity snapshots
+//! use ACK/retry and 60-tick keyframes; entity deltas and despawns remain
+//! best-effort. No encryption
 //! (loopback + LAN only in v0.1 — internet play needs DTLS, which is
 //! post-v0.1 work; see the README's known limits).
 //!
@@ -15,21 +16,24 @@
 //! * `Hello` (0): join request. Payload: empty. Sent (and re-sent
 //!   until acknowledged) by the joiner.
 //! * `JoinAck` (1): host accepts the joiner. Payload: `assigned_slot
-//!   u8, start_tick u32`. The joiner is always slot 1 in v0.1.
+//!   u8, start_tick u64`. The joiner is always slot 1 in v0.1.
 //! * `Input` (2): one player's inputs for a run of ticks. Payload:
-//!   `slot u8, base_tick u32, count u8, count * 4B inputs` (see
+//!   `slot u8, base_tick u64, count u8, count * 4B inputs` (see
 //!   [`PlayerInput::to_bytes`](crate::input::PlayerInput::to_bytes)).
 //!   Each packet repeats the last [`INPUT_REDUNDANCY`] ticks so a
 //!   dropped packet does not stall the peer.
-//! * `Checksum` (3): a tick's post-step checksum. Payload: `tick u32,
+//! * `Checksum` (3): a tick's post-step checksum. Payload: `tick u64,
 //!   sum u64`. Compared only once the tick's inputs are all confirmed
 //!   (see [`RollbackSession::note_remote_checksum`](crate::rollback::RollbackSession::note_remote_checksum)).
-//! * `Entity` (4): one interest-filtered entity packet (item 56).
-//!   Payload: one [`OutgoingPacket`](crate::interest::OutgoingPacket)
-//!   in its own 9-byte-header encoding (`[type u8] [entity id u32 LE]
-//!   [payload len u32 LE] [payload...]`). Only ever sent for the
-//!   entity-update channel — inputs and checksums travel on their own
-//!   message types and never pass through the interest filter (see
+//! * `Entity` (4): one interest-filtered entity packet. Payload: one
+//!   [`OutgoingPacket`](crate::interest::OutgoingPacket) in its own
+//!   17-byte-header encoding (`[type u8] [entity id u32 LE]
+//!   [sequence u64 LE] [payload len u32 LE] [payload...]`).
+//! * `SnapshotAck` (5): acknowledgement for a full entity snapshot.
+//!   Payload: `entity_id u32, sequence u64`. The sender retries an
+//!   unacknowledged snapshot and emits periodic full keyframes.
+//!   Entity traffic only uses the entity-update channel — inputs and
+//!   checksums travel on their own message types (see
 //!   [`ReplicationChannel`](crate::interest::ReplicationChannel)).
 //!
 //! Every decoder rejects short/truncated/garbage input with an error
@@ -47,11 +51,8 @@ use std::net::{SocketAddr, UdpSocket};
 
 /// Wire magic: "SPK1" (STANBEYOND Spark netcode, protocol 1).
 pub const MAGIC: [u8; 4] = *b"SPK1";
-/// Protocol version. Bumped 1 -> 2 when the `Entity` message type
-/// (item 56 live wiring) was added: a v1 peer's datagrams are
-/// rejected with a clear `unsupported protocol version` error, never
-/// silently misparsed. Bump again when the message layout changes.
-pub const PROTOCOL_VERSION: u8 = 2;
+/// Protocol version. Version 4 widens absolute tick identifiers to u64; v3 peers are rejected.
+pub const PROTOCOL_VERSION: u8 = 4;
 /// How many ticks of inputs each input packet repeats (loss cover).
 pub const INPUT_REDUNDANCY: usize = 8;
 /// Largest datagram this layer will send or accept (8 inputs * 4 B +
@@ -63,6 +64,7 @@ const TYPE_JOIN_ACK: u8 = 1;
 const TYPE_INPUT: u8 = 2;
 const TYPE_CHECKSUM: u8 = 3;
 const TYPE_ENTITY: u8 = 4;
+const TYPE_SNAPSHOT_ACK: u8 = 5;
 
 /// True when a [`Message::decode`] error is a protocol-version
 /// rejection (as opposed to other garbage). Sessions count these
@@ -75,22 +77,71 @@ pub fn is_version_mismatch_error(err: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     Hello,
-    JoinAck { slot: u8, start_tick: u32 },
+    JoinAck {
+        slot: u8,
+        start_tick: u64,
+    },
     Input {
         slot: u8,
-        base_tick: u32,
+        base_tick: u64,
         inputs: Vec<PlayerInput>,
     },
-    Checksum { tick: u32, sum: u64 },
+    Checksum {
+        tick: u64,
+        sum: u64,
+    },
     /// One interest-filtered entity packet (item 56): a Snapshot,
     /// Delta, or Despawn for a single entity, already filtered for
     /// the receiving player by the sender's [`InterestFilter`](crate::interest::InterestFilter).
-    Entity { packet: OutgoingPacket },
+    Entity {
+        packet: OutgoingPacket,
+    },
+    /// Acknowledgement for one exact full snapshot sequence.
+    SnapshotAck {
+        entity_id: u32,
+        sequence: u64,
+    },
 }
 
 impl Message {
-    /// Encode to datagram bytes.
+    /// Encode a valid message to datagram bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the message cannot be represented by the current wire
+    /// protocol. Use [`try_encode`](Self::try_encode) for untrusted or
+    /// dynamically-sized messages.
     pub fn encode(&self) -> Vec<u8> {
+        self.try_encode()
+            .expect("message is invalid or exceeds the maximum datagram size")
+    }
+
+    /// Fallible counterpart to [`encode`](Self::encode). Rejects invalid
+    /// input windows, overflowing input tick ranges, and datagrams larger
+    /// than [`MAX_DATAGRAM`].
+    pub fn try_encode(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Message::Input {
+                base_tick, inputs, ..
+            } => {
+                if !(1..=INPUT_REDUNDANCY).contains(&inputs.len()) {
+                    return Err(format!(
+                        "Input count must be in 1..={INPUT_REDUNDANCY}, got {}",
+                        inputs.len()
+                    ));
+                }
+                if base_tick.checked_add((inputs.len() - 1) as u64).is_none() {
+                    return Err("Input tick range overflows u64".to_string());
+                }
+            }
+            Message::Entity { packet } if packet.encoded_len() > MAX_DATAGRAM - 6 => {
+                return Err(format!(
+                    "Entity message exceeds maximum datagram size of {MAX_DATAGRAM} bytes"
+                ));
+            }
+            _ => {}
+        }
+
         let mut out = Vec::with_capacity(16);
         out.extend_from_slice(&MAGIC);
         out.push(PROTOCOL_VERSION);
@@ -121,10 +172,24 @@ impl Message {
             }
             Message::Entity { packet } => {
                 out.push(TYPE_ENTITY);
-                out.extend_from_slice(&packet.encode());
+                out.extend_from_slice(&packet.try_encode()?);
+            }
+            Message::SnapshotAck {
+                entity_id,
+                sequence,
+            } => {
+                out.push(TYPE_SNAPSHOT_ACK);
+                out.extend_from_slice(&entity_id.to_le_bytes());
+                out.extend_from_slice(&sequence.to_le_bytes());
             }
         }
-        out
+        if out.len() > MAX_DATAGRAM {
+            return Err(format!(
+                "datagram is {} bytes; maximum is {MAX_DATAGRAM}",
+                out.len()
+            ));
+        }
+        Ok(out)
     }
 
     /// Decode datagram bytes. `Err` on bad magic, bad version, unknown
@@ -147,33 +212,36 @@ impl Message {
                 Ok(Message::Hello)
             }
             TYPE_JOIN_ACK => {
-                if bytes.len() != 11 {
-                    return Err(format!("JoinAck must be 11 bytes, got {}", bytes.len()));
+                if bytes.len() != 15 {
+                    return Err(format!("JoinAck must be 15 bytes, got {}", bytes.len()));
                 }
                 Ok(Message::JoinAck {
                     slot: bytes[6],
-                    start_tick: u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]),
+                    start_tick: u64::from_le_bytes(bytes[7..15].try_into().unwrap()),
                 })
             }
             TYPE_INPUT => {
-                if bytes.len() < 12 {
+                if bytes.len() < 16 {
                     return Err(format!("Input too short: {} bytes", bytes.len()));
                 }
                 let slot = bytes[6];
-                let base_tick = u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]);
-                let count = bytes[11] as usize;
+                let base_tick = u64::from_le_bytes(bytes[7..15].try_into().unwrap());
+                let count = bytes[15] as usize;
                 if count == 0 || count > INPUT_REDUNDANCY {
                     return Err(format!("Input count out of range: {count}"));
                 }
-                if bytes.len() != 12 + count * 4 {
+                if bytes.len() != 16 + count * 4 {
                     return Err(format!(
                         "Input length mismatch: {} bytes for {count} inputs",
                         bytes.len()
                     ));
                 }
+                if base_tick.checked_add((count - 1) as u64).is_none() {
+                    return Err("Input tick range overflows u64".to_string());
+                }
                 let mut inputs = Vec::with_capacity(count);
                 for i in 0..count {
-                    let off = 12 + i * 4;
+                    let off = 16 + i * 4;
                     inputs.push(PlayerInput::from_bytes(&bytes[off..off + 4]).unwrap());
                 }
                 Ok(Message::Input {
@@ -183,15 +251,12 @@ impl Message {
                 })
             }
             TYPE_CHECKSUM => {
-                if bytes.len() != 18 {
-                    return Err(format!("Checksum must be 18 bytes, got {}", bytes.len()));
+                if bytes.len() != 22 {
+                    return Err(format!("Checksum must be 22 bytes, got {}", bytes.len()));
                 }
                 Ok(Message::Checksum {
-                    tick: u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]),
-                    sum: u64::from_le_bytes([
-                        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-                        bytes[16], bytes[17],
-                    ]),
+                    tick: u64::from_le_bytes(bytes[6..14].try_into().unwrap()),
+                    sum: u64::from_le_bytes(bytes[14..22].try_into().unwrap()),
                 })
             }
             TYPE_ENTITY => {
@@ -202,6 +267,18 @@ impl Message {
                     Ok(packet) => Ok(Message::Entity { packet }),
                     Err(e) => Err(format!("Entity packet invalid: {e}")),
                 }
+            }
+            TYPE_SNAPSHOT_ACK => {
+                if bytes.len() != 18 {
+                    return Err(format!("SnapshotAck must be 18 bytes, got {}", bytes.len()));
+                }
+                Ok(Message::SnapshotAck {
+                    entity_id: u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]),
+                    sequence: u64::from_le_bytes([
+                        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+                        bytes[16], bytes[17],
+                    ]),
+                })
             }
             other => Err(format!("unknown message type: {other}")),
         }
@@ -253,17 +330,32 @@ impl UdpTransport {
     /// Send one datagram to the connected peer. Returns the bytes sent.
     /// Fails (silently dropped by the caller) when no peer is connected yet.
     pub fn send(&self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_DATAGRAM {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "datagram is {} bytes; maximum is {MAX_DATAGRAM}",
+                    bytes.len()
+                ),
+            ));
+        }
         self.socket.send(bytes)
     }
 
     /// Drain all currently queued datagrams: `Vec<(bytes, sender)>`.
-    /// Empty when nothing has arrived; never blocks.
+    /// Datagrams larger than [`MAX_DATAGRAM`] are discarded rather than
+    /// truncated into a potentially valid-looking prefix. Empty when
+    /// nothing has arrived; never blocks.
     pub fn recv_all(&self) -> Vec<(Vec<u8>, SocketAddr)> {
         let mut out = Vec::new();
-        let mut buf = [0u8; MAX_DATAGRAM];
+        // Read one byte beyond the cap so oversized datagrams can be
+        // distinguished from legal datagrams exactly MAX_DATAGRAM bytes
+        // long. A buffer of exactly MAX_DATAGRAM would silently truncate.
+        let mut buf = [0u8; MAX_DATAGRAM + 1];
         loop {
             match self.socket.recv_from(&mut buf) {
-                Ok((n, from)) => out.push((buf[..n].to_vec(), from)),
+                Ok((n, from)) if n <= MAX_DATAGRAM => out.push((buf[..n].to_vec(), from)),
+                Ok(_) => {}
                 Err(_) => break,
             }
         }
@@ -286,7 +378,14 @@ mod tests {
             Message::Input {
                 slot: 0,
                 base_tick: 42,
-                inputs: vec![PlayerInput::NONE, PlayerInput { buttons: 5, move_x: -3, move_y: 120 }],
+                inputs: vec![
+                    PlayerInput::NONE,
+                    PlayerInput {
+                        buttons: 5,
+                        move_x: -3,
+                        move_y: 120,
+                    },
+                ],
             },
             Message::Checksum {
                 tick: 7,
@@ -295,17 +394,26 @@ mod tests {
             Message::Entity {
                 packet: OutgoingPacket::Snapshot {
                     entity_id: 5,
+                    sequence: 7,
                     state: vec![1, 2, 3, 4],
                 },
             },
             Message::Entity {
                 packet: OutgoingPacket::Delta {
                     entity_id: 5,
+                    sequence: 8,
                     payload: vec![9, 9],
                 },
             },
             Message::Entity {
-                packet: OutgoingPacket::Despawn { entity_id: 5 },
+                packet: OutgoingPacket::Despawn {
+                    entity_id: 5,
+                    sequence: 9,
+                },
+            },
+            Message::SnapshotAck {
+                entity_id: 5,
+                sequence: 0x0102_0304_0506_0708,
             },
         ];
         for msg in messages {
@@ -316,7 +424,30 @@ mod tests {
     }
 
     #[test]
+    fn absolute_ticks_round_trip_above_u32_max() {
+        let tick = u64::from(u32::MAX) + 0x1234_5678;
+        for msg in [
+            Message::JoinAck {
+                slot: 1,
+                start_tick: tick,
+            },
+            Message::Input {
+                slot: 0,
+                base_tick: tick,
+                inputs: vec![PlayerInput::NONE],
+            },
+            Message::Checksum { tick, sum: 42 },
+        ] {
+            assert_eq!(Message::decode(&msg.encode()).unwrap(), msg);
+        }
+    }
+    #[test]
     fn decoder_rejects_garbage_without_panicking() {
+        let mut v3 = Message::Hello.encode();
+        v3[4] = 3;
+        assert!(is_version_mismatch_error(
+            &Message::decode(&v3).unwrap_err()
+        ));
         assert!(Message::decode(&[]).is_err());
         assert!(Message::decode(b"SPK1").is_err());
         let mut bad_magic = Message::Hello.encode();
@@ -338,14 +469,67 @@ mod tests {
         assert!(Message::decode(&full[..full.len() - 2]).is_err());
         // Count lies about the length.
         let mut lying = full.clone();
-        lying[11] = 8;
+        lying[15] = 8;
         assert!(Message::decode(&lying).is_err());
+        let mut overflowing = full.clone();
+        overflowing[7..15].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(Message::decode(&overflowing)
+            .unwrap_err()
+            .contains("tick range overflows"));
+    }
+
+    #[test]
+    fn fallible_encoder_rejects_invalid_input_windows_and_oversized_entities() {
+        for (base_tick, count, valid) in [(u64::MAX - 1, 2, true), (u64::MAX, 2, false)] {
+            let msg = Message::Input {
+                slot: 0,
+                base_tick,
+                inputs: vec![PlayerInput::NONE; count],
+            };
+            assert_eq!(msg.try_encode().is_ok(), valid);
+            if valid {
+                assert_eq!(Message::decode(&msg.encode()).unwrap(), msg);
+            }
+        }
+        for count in [0, INPUT_REDUNDANCY + 1, 256] {
+            let message = Message::Input {
+                slot: 0,
+                base_tick: 0,
+                inputs: vec![PlayerInput::NONE; count],
+            };
+            assert!(message.try_encode().is_err(), "count {count} must fail");
+        }
+
+        let overflowing_ticks = Message::Input {
+            slot: 0,
+            base_tick: u64::MAX,
+            inputs: vec![PlayerInput::NONE, PlayerInput::NONE],
+        };
+        assert!(overflowing_ticks.try_encode().is_err());
+
+        let fits = Message::Entity {
+            packet: OutgoingPacket::Snapshot {
+                entity_id: 1,
+                sequence: 1,
+                state: vec![0; MAX_DATAGRAM - 23],
+            },
+        };
+        assert_eq!(fits.try_encode().unwrap().len(), MAX_DATAGRAM);
+
+        let too_large = Message::Entity {
+            packet: OutgoingPacket::Snapshot {
+                entity_id: 1,
+                sequence: 1,
+                state: vec![0; MAX_DATAGRAM - 22],
+            },
+        };
+        assert!(too_large.try_encode().is_err());
     }
 
     #[test]
     fn old_protocol_version_is_rejected_with_a_clear_error() {
-        // A v1 peer (pre-Entity-message): its datagrams must be
-        // rejected as a version mismatch, never silently misparsed.
+        // Older peers' datagrams must be rejected as a version mismatch,
+        // never silently misparsed after the v3 entity layout change.
         let mut v1_hello = Message::Hello.encode();
         v1_hello[4] = 1;
         let err = Message::decode(&v1_hello).unwrap_err();
@@ -354,8 +538,16 @@ mod tests {
             "v1 datagram must name the version, got: {err}"
         );
         assert!(is_version_mismatch_error(&err));
+        let mut v2_hello = Message::Hello.encode();
+        v2_hello[4] = 2;
+        assert!(Message::decode(&v2_hello)
+            .unwrap_err()
+            .contains("unsupported protocol version: 2"));
         // The current version still decodes.
-        assert_eq!(Message::decode(&Message::Hello.encode()).unwrap(), Message::Hello);
+        assert_eq!(
+            Message::decode(&Message::Hello.encode()).unwrap(),
+            Message::Hello
+        );
         assert!(!is_version_mismatch_error("bad magic"));
         assert!(!is_version_mismatch_error("unknown message type: 77"));
     }
@@ -363,28 +555,47 @@ mod tests {
     #[test]
     fn garbage_entity_packets_are_rejected_without_panicking() {
         // Well-formed Entity message, garbage packet payload inside.
-        let mut garbage = vec![MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], PROTOCOL_VERSION, TYPE_ENTITY];
+        let mut garbage = vec![
+            MAGIC[0],
+            MAGIC[1],
+            MAGIC[2],
+            MAGIC[3],
+            PROTOCOL_VERSION,
+            TYPE_ENTITY,
+        ];
         garbage.extend_from_slice(&[99u8, 0, 0, 0, 0, 0, 0, 0, 0]); // unknown packet type
         assert!(Message::decode(&garbage).is_err());
         // Truncated entity payload.
         let full = Message::Entity {
             packet: OutgoingPacket::Delta {
                 entity_id: 1,
+                sequence: 1,
                 payload: vec![1, 2, 3],
             },
         }
         .encode();
         assert!(Message::decode(&full[..full.len() - 1]).is_err());
         // Entity datagram with no packet bytes at all.
-        let bare = vec![MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], PROTOCOL_VERSION, TYPE_ENTITY];
+        let bare = vec![
+            MAGIC[0],
+            MAGIC[1],
+            MAGIC[2],
+            MAGIC[3],
+            PROTOCOL_VERSION,
+            TYPE_ENTITY,
+        ];
         assert!(Message::decode(&bare).is_err());
         // A valid entity packet still decodes.
-        assert_eq!(Message::decode(&full).unwrap(), Message::Entity {
-            packet: OutgoingPacket::Delta {
-                entity_id: 1,
-                payload: vec![1, 2, 3],
-            },
-        });
+        assert_eq!(
+            Message::decode(&full).unwrap(),
+            Message::Entity {
+                packet: OutgoingPacket::Delta {
+                    entity_id: 1,
+                    sequence: 1,
+                    payload: vec![1, 2, 3],
+                },
+            }
+        );
     }
 
     #[test]
@@ -410,5 +621,60 @@ mod tests {
         assert_eq!(got[0].1, a_addr);
         assert_eq!(Message::decode(&got[0].0).unwrap(), Message::Hello);
         assert!(b.recv_all().is_empty(), "second drain must be empty");
+    }
+
+    #[test]
+    fn loopback_discards_oversized_datagrams_instead_of_accepting_prefix() {
+        let a = UdpTransport::bind_ephemeral().unwrap();
+        let b = UdpTransport::bind_ephemeral().unwrap();
+        a.connect_peer(b.local_addr().unwrap()).unwrap();
+        b.connect_peer(a.local_addr().unwrap()).unwrap();
+
+        // The first MAX_DATAGRAM bytes form a valid entity message; a
+        // fixed-size receive buffer would truncate the suffix and accept it.
+        let mut datagram = Message::Entity {
+            packet: OutgoingPacket::Snapshot {
+                entity_id: 1,
+                sequence: 1,
+                state: vec![0; MAX_DATAGRAM - 23],
+            },
+        }
+        .encode();
+        assert_eq!(datagram.len(), MAX_DATAGRAM);
+        assert_eq!(
+            Message::decode(&datagram).unwrap(),
+            Message::Entity {
+                packet: OutgoingPacket::Snapshot {
+                    entity_id: 1,
+                    sequence: 1,
+                    state: vec![0; MAX_DATAGRAM - 23],
+                },
+            }
+        );
+        datagram.push(0xAA);
+        // Bypass the public send guard to simulate an oversized peer.
+        a.socket.send(&datagram).unwrap();
+        a.send(&Message::Hello.encode()).unwrap();
+
+        let mut received = Vec::new();
+        for _ in 0..100 {
+            received = b.recv_all();
+            if !received.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(received.len(), 1);
+        assert_eq!(Message::decode(&received[0].0).unwrap(), Message::Hello);
+    }
+
+    #[test]
+    fn sender_rejects_oversized_datagrams_before_io() {
+        let a = UdpTransport::bind_ephemeral().unwrap();
+        let b = UdpTransport::bind_ephemeral().unwrap();
+        a.connect_peer(b.local_addr().unwrap()).unwrap();
+
+        let err = a.send(&vec![0; MAX_DATAGRAM + 1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

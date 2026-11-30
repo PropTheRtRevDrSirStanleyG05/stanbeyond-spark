@@ -87,7 +87,10 @@ impl DeterministicSim {
 
     fn load_bytes(&mut self, b: &[u8]) -> Result<(), String> {
         if b.len() != 34 {
-            return Err(format!("DeterministicSim state must be 34 bytes, got {}", b.len()));
+            return Err(format!(
+                "DeterministicSim state must be 34 bytes, got {}",
+                b.len()
+            ));
         }
         let mut off = 0;
         for p in &mut self.players {

@@ -5,7 +5,7 @@
 //! the target is an object-id dropdown, smoothing / trauma / zoom are
 //! numbers, and split-screen layout is a [`SplitScreenLayout`] dropdown.
 //! This crate is the model + headless update math only: [`Camera::update`]
-//! produces a plain-numbers [`ViewTransform`] the renderer consumes, and
+//! produces a plain-numbers [`ViewTransform`] for a caller to consume, and
 //! [`SplitScreen::viewports`] tiles the frame into plain [`Rect`]s. It
 //! knows nothing about wgpu, GPUI, or the renderer.
 //!
@@ -18,10 +18,15 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+// The shake frequencies (1.0, 1.7, 1.3, 2.3) share a 20π period in `t`.
+const SHAKE_TIME_PERIOD: f32 = 20.0 * std::f32::consts::PI / 47.0;
+
 #[derive(Debug, Error)]
 pub enum CameraError {
     #[error("split-screen needs 2–4 cameras, got {0}")]
     BadCameraCount(usize),
+    #[error("rectangle components and edges must be finite")]
+    InvalidRect,
     #[error("serde error: {0}")]
     Serde(#[from] serde_json::Error),
 }
@@ -29,20 +34,83 @@ pub enum CameraError {
 /// A rectangle in screen space (pixels) or world space, depending on use.
 /// Origin is the top-left corner.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RectRaw")]
 pub struct Rect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+#[derive(Deserialize)]
+struct RectRaw {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl TryFrom<RectRaw> for Rect {
+    type Error = CameraError;
+
+    fn try_from(raw: RectRaw) -> Result<Self, Self::Error> {
+        Self::try_new(raw.x, raw.y, raw.w, raw.h)
+    }
 }
 
 impl Rect {
+    /// Construct a rectangle after checking that its fields and far edges are finite.
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { x, y, w, h }
+        Self::try_new(x, y, w, h).expect("rectangle values and edges must be finite")
     }
 
+    /// Fallible constructor for values originating from user input or calculations.
+    pub fn try_new(x: f32, y: f32, w: f32, h: f32) -> Result<Self, CameraError> {
+        if ![x, y, w, h].into_iter().all(f32::is_finite)
+            || !(x + w).is_finite()
+            || !(y + h).is_finite()
+        {
+            return Err(CameraError::InvalidRect);
+        }
+        Ok(Self { x, y, w, h })
+    }
+
+    /// Whether all rectangle components and derived far edges are finite.
+    pub fn is_finite(&self) -> bool {
+        [self.x, self.y, self.w, self.h]
+            .into_iter()
+            .all(f32::is_finite)
+            && (self.x + self.w).is_finite()
+            && (self.y + self.h).is_finite()
+    }
+
+    pub fn x(&self) -> f32 {
+        self.x
+    }
+
+    pub fn y(&self) -> f32 {
+        self.y
+    }
+
+    pub fn width(&self) -> f32 {
+        self.w
+    }
+
+    pub fn height(&self) -> f32 {
+        self.h
+    }
+
+    /// Product of width and height; an extremely large valid rectangle can
+    /// overflow this `f32`. Use [`checked_area`](Self::checked_area) when the
+    /// result must be finite.
     pub fn area(&self) -> f32 {
         self.w * self.h
+    }
+
+    /// Return the area only when the product is representable as a finite `f32`.
+    pub fn checked_area(&self) -> Option<f32> {
+        let area = self.w * self.h;
+        area.is_finite().then_some(area)
     }
 
     /// True when the interiors overlap (touching edges do not count).
@@ -121,13 +189,19 @@ impl Default for Camera {
 
 impl Camera {
     pub fn new(id: impl Into<String>) -> Self {
-        Self { id: id.into(), ..Self::default() }
+        Self {
+            id: id.into(),
+            ..Self::default()
+        }
     }
 
     /// Add shake energy (clamped to 0.0–1.0). A hit might add 0.3, an
     /// explosion 0.8. The editor exposes this as the "Shake" amount on
     /// event rows; gameplay code calls it from collision / damage hooks.
     pub fn add_trauma(&mut self, amount: f32) {
+        if !amount.is_finite() {
+            return;
+        }
         self.trauma = (self.trauma + amount).clamp(0.0, 1.0);
     }
 
@@ -135,13 +209,17 @@ impl Camera {
     /// Magnitude scales with `trauma^2` (small shakes stay subtle) and
     /// the direction is a hash of (camera id, time) so replays match.
     fn shake_offset(&self) -> (f32, f32) {
-        if self.trauma <= 0.0 {
+        if self.trauma <= 0.0 || !self.time.is_finite() {
             return (0.0, 0.0);
         }
         let mag = self.trauma * self.trauma * 12.0;
-        let seed = self.id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-        let t = self.time * 47.0 + seed as f32 * 0.013;
-        // Cheap deterministic pseudo-noise: two incommensurate sines.
+        let seed = self
+            .id
+            .bytes()
+            .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+        let phase_time = self.time.rem_euclid(SHAKE_TIME_PERIOD);
+        let t = phase_time * 47.0 + seed as f32 * 0.013;
+        // Cheap deterministic pseudo-noise from blended sine frequencies.
         let ox = (t.sin() * 0.7 + (t * 1.7).sin() * 0.3) * mag;
         let oy = ((t * 1.3 + 1.7).sin() * 0.7 + (t * 2.3).sin() * 0.3) * mag;
         (ox, oy)
@@ -152,25 +230,38 @@ impl Camera {
     /// `target` is the current world position of `target_id` (looked up by
     /// the caller — this crate never touches the scene). `None` means the
     /// target is absent this frame; Follow then holds position.
+    /// Non-finite or non-positive `dt` is treated as zero.
     ///
     /// - Follow / Zoom with a target: exponential smoothing toward it,
     ///   `pos += (target - pos) * (1 - exp(-smoothing * dt))`.
     /// - Zoom always interpolates toward `zoom_target` at `zoom_speed`.
     /// - Trauma decays linearly at `trauma_decay` per second.
     pub fn update(&mut self, dt: f32, target: Option<(f32, f32)>) -> ViewTransform {
+        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         if dt > 0.0 {
             self.time += dt;
+        }
+        if !self.time.is_finite() {
+            self.time = 0.0;
         }
         // Follow.
         if matches!(self.mode, CameraMode::Follow | CameraMode::Zoom) {
             if let Some((tx, ty)) = target {
-                let k = if dt > 0.0 { 1.0 - (-self.smoothing * dt).exp() } else { 0.0 };
+                let k = if dt > 0.0 {
+                    1.0 - (-self.smoothing * dt).exp()
+                } else {
+                    0.0
+                };
                 self.position.0 += (tx - self.position.0) * k;
                 self.position.1 += (ty - self.position.1) * k;
             }
         }
         // Zoom interpolation (all modes: a Fixed camera can still zoom).
-        let kz = if dt > 0.0 { 1.0 - (-self.zoom_speed * dt).exp() } else { 0.0 };
+        let kz = if dt > 0.0 {
+            1.0 - (-self.zoom_speed * dt).exp()
+        } else {
+            0.0
+        };
         self.zoom += (self.zoom_target - self.zoom) * kz;
         // Shake decay.
         if dt > 0.0 {
@@ -196,9 +287,9 @@ impl Camera {
     }
 }
 
-/// The result of one [`Camera::update`]: plain numbers the renderer turns
-/// into a view matrix. `shake_x` / `shake_y` are added to the centre by
-/// the renderer (they are kept separate so the editor can display them).
+/// The result of one [`Camera::update`]: plain data for a future renderer
+/// integration to map into a view. This crate does not currently build a
+/// view matrix or connect the transform to the scene/3D renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ViewTransform {
     pub center_x: f32,
@@ -224,20 +315,75 @@ pub enum SplitScreenLayout {
 
 /// 2–4 cameras sharing one frame for local multiplayer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "SplitScreenRaw")]
 pub struct SplitScreen {
-    pub layout: SplitScreenLayout,
-    pub cameras: Vec<Camera>,
+    layout: SplitScreenLayout,
+    cameras: Vec<Camera>,
     /// The full frame (screen) these cameras tile.
-    pub frame: Rect,
+    frame: Rect,
+}
+
+#[derive(Deserialize)]
+struct SplitScreenRaw {
+    layout: SplitScreenLayout,
+    cameras: Vec<Camera>,
+    frame: Rect,
+}
+
+impl TryFrom<SplitScreenRaw> for SplitScreen {
+    type Error = CameraError;
+
+    fn try_from(raw: SplitScreenRaw) -> Result<Self, Self::Error> {
+        if !(2..=4).contains(&raw.cameras.len()) {
+            return Err(CameraError::BadCameraCount(raw.cameras.len()));
+        }
+        let mut split = Self {
+            layout: raw.layout,
+            cameras: raw.cameras,
+            frame: raw.frame,
+        };
+        split.assign_viewports();
+        Ok(split)
+    }
 }
 
 impl SplitScreen {
+    /// Current arrangement used to tile the frame.
+    pub fn layout(&self) -> SplitScreenLayout {
+        self.layout
+    }
+
+    /// Full frame tiled by the cameras.
+    pub fn frame(&self) -> Rect {
+        self.frame
+    }
+
+    /// Change the arrangement and immediately recompute camera viewports.
+    pub fn set_layout(&mut self, layout: SplitScreenLayout) {
+        self.layout = layout;
+        self.assign_viewports();
+    }
+
+    /// Change the frame and immediately recompute camera viewports.
+    pub fn set_frame(&mut self, frame: Rect) {
+        self.frame = frame;
+        self.assign_viewports();
+    }
+
     /// Create a split-screen set. Fails unless there are 2–4 cameras.
-    pub fn new(layout: SplitScreenLayout, cameras: Vec<Camera>, frame: Rect) -> Result<Self, CameraError> {
+    pub fn new(
+        layout: SplitScreenLayout,
+        cameras: Vec<Camera>,
+        frame: Rect,
+    ) -> Result<Self, CameraError> {
         if cameras.len() < 2 || cameras.len() > 4 {
             return Err(CameraError::BadCameraCount(cameras.len()));
         }
-        let mut s = Self { layout, cameras, frame };
+        let mut s = Self {
+            layout,
+            cameras,
+            frame,
+        };
         s.assign_viewports();
         Ok(s)
     }
@@ -247,6 +393,21 @@ impl SplitScreen {
     /// absorbs any float remainder).
     pub fn viewports(&self) -> Vec<Rect> {
         self.cameras.iter().map(|c| c.viewport).collect()
+    }
+
+    /// Cameras in player order. The slice is read-only so the 2–4 camera invariant cannot be bypassed.
+    pub fn cameras(&self) -> &[Camera] {
+        &self.cameras
+    }
+
+    /// Replace the camera set while preserving the 2–4 camera invariant.
+    pub fn set_cameras(&mut self, cameras: Vec<Camera>) -> Result<(), CameraError> {
+        if !(2..=4).contains(&cameras.len()) {
+            return Err(CameraError::BadCameraCount(cameras.len()));
+        }
+        self.cameras = cameras;
+        self.assign_viewports();
+        Ok(())
     }
 
     /// Recompute each camera's `viewport` from the layout + frame.
@@ -286,7 +447,11 @@ impl SplitScreen {
                         let h = f.h / rows as f32;
                         let x = f.x + w * col as f32;
                         let y = f.y + h * row as f32;
-                        let w = if col == cols_in_row - 1 { f.x + f.w - x } else { w };
+                        let w = if col == cols_in_row - 1 {
+                            f.x + f.w - x
+                        } else {
+                            w
+                        };
                         let h = if row == rows - 1 { f.y + f.h - y } else { h };
                         Rect::new(x, y, w, h)
                     })
@@ -345,7 +510,11 @@ mod tests {
         for _ in 0..12 {
             cam2.update(1.0 / 60.0, Some((100.0, 0.0)));
         }
-        assert!(cam2.position.0 > 50.0 && cam2.position.0 < 100.0, "x={}", cam2.position.0);
+        assert!(
+            cam2.position.0 > 50.0 && cam2.position.0 < 100.0,
+            "x={}",
+            cam2.position.0
+        );
     }
 
     #[test]
@@ -364,7 +533,10 @@ mod tests {
         cam.trauma_decay = 1.0;
         // Shake is non-zero while trauma lasts.
         let t0 = cam.update(0.05, None);
-        assert!(t0.shake_x != 0.0 || t0.shake_y != 0.0, "shake should be active at trauma ~0.95");
+        assert!(
+            t0.shake_x != 0.0 || t0.shake_y != 0.0,
+            "shake should be active at trauma ~0.95"
+        );
         // After 1s of decay trauma hits 0 and shake is exactly zero.
         for _ in 0..20 {
             cam.update(0.05, None);
@@ -437,16 +609,37 @@ mod tests {
         assert_eq!(cam.trauma, 1.0);
     }
 
+    #[test]
+    fn non_finite_trauma_addition_does_not_contaminate_shake() {
+        let mut cam = Camera::new("nan-trauma");
+        cam.add_trauma(f32::NAN);
+
+        let transform = cam.update(0.0, None);
+        assert!(cam.trauma.is_finite());
+        assert!((0.0..=1.0).contains(&cam.trauma));
+        assert!(transform.shake_x.is_finite());
+        assert!(transform.shake_y.is_finite());
+    }
+
     fn assert_tiles_frame(rects: &[Rect], frame: Rect) {
         // No overlaps.
         for i in 0..rects.len() {
             for j in i + 1..rects.len() {
-                assert!(!rects[i].overlaps(&rects[j]), "rects {i} and {j} overlap: {:?} vs {:?}", rects[i], rects[j]);
+                assert!(
+                    !rects[i].overlaps(&rects[j]),
+                    "rects {i} and {j} overlap: {:?} vs {:?}",
+                    rects[i],
+                    rects[j]
+                );
             }
         }
         // Areas sum to the frame area (no gaps, no overflow).
         let total: f32 = rects.iter().map(|r| r.area()).sum();
-        assert!(approx(total, frame.area(), 0.5), "total area {total} != frame {}", frame.area());
+        assert!(
+            approx(total, frame.area(), 0.5),
+            "total area {total} != frame {}",
+            frame.area()
+        );
         // Every rect lies inside the frame.
         for r in rects {
             assert!(r.x >= frame.x - 1e-4 && r.y >= frame.y - 1e-4);
@@ -458,7 +651,11 @@ mod tests {
     #[test]
     fn split_screen_tiles_without_overlap() {
         let frame = Rect::new(0.0, 0.0, 1280.0, 720.0);
-        for layout in [SplitScreenLayout::Horizontal, SplitScreenLayout::Vertical, SplitScreenLayout::Grid] {
+        for layout in [
+            SplitScreenLayout::Horizontal,
+            SplitScreenLayout::Vertical,
+            SplitScreenLayout::Grid,
+        ] {
             for n in 2..=4 {
                 let cams: Vec<Camera> = (0..n).map(|i| Camera::new(format!("p{i}"))).collect();
                 let ss = SplitScreen::new(layout, cams, frame).unwrap();
@@ -475,11 +672,23 @@ mod tests {
         // Horizontal 2-way: two 640-wide columns.
         let cams: Vec<Camera> = (0..2).map(|i| Camera::new(format!("p{i}"))).collect();
         let ss = SplitScreen::new(SplitScreenLayout::Horizontal, cams, frame).unwrap();
-        assert_eq!(ss.viewports(), vec![Rect::new(0.0, 0.0, 640.0, 720.0), Rect::new(640.0, 0.0, 640.0, 720.0)]);
+        assert_eq!(
+            ss.viewports(),
+            vec![
+                Rect::new(0.0, 0.0, 640.0, 720.0),
+                Rect::new(640.0, 0.0, 640.0, 720.0)
+            ]
+        );
         // Vertical 2-way: two 360-tall rows.
         let cams: Vec<Camera> = (0..2).map(|i| Camera::new(format!("p{i}"))).collect();
         let ss = SplitScreen::new(SplitScreenLayout::Vertical, cams, frame).unwrap();
-        assert_eq!(ss.viewports(), vec![Rect::new(0.0, 0.0, 1280.0, 360.0), Rect::new(0.0, 360.0, 1280.0, 360.0)]);
+        assert_eq!(
+            ss.viewports(),
+            vec![
+                Rect::new(0.0, 0.0, 1280.0, 360.0),
+                Rect::new(0.0, 360.0, 1280.0, 360.0)
+            ]
+        );
         // Grid 3-way: two on top, one wide below (no gap).
         let cams: Vec<Camera> = (0..3).map(|i| Camera::new(format!("p{i}"))).collect();
         let ss = SplitScreen::new(SplitScreenLayout::Grid, cams, frame).unwrap();
@@ -506,10 +715,79 @@ mod tests {
     }
 
     #[test]
+    fn changing_layout_recomputes_viewports() {
+        let frame = Rect::new(10.0, 20.0, 100.0, 60.0);
+        let mut split = SplitScreen::new(
+            SplitScreenLayout::Horizontal,
+            vec![Camera::new("p0"), Camera::new("p1")],
+            frame,
+        )
+        .unwrap();
+        split.set_layout(SplitScreenLayout::Vertical);
+        assert_eq!(split.layout(), SplitScreenLayout::Vertical);
+        assert_eq!(
+            split.viewports(),
+            vec![
+                Rect::new(10.0, 20.0, 100.0, 30.0),
+                Rect::new(10.0, 50.0, 100.0, 30.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn resizing_frame_recomputes_viewports() {
+        let mut split = SplitScreen::new(
+            SplitScreenLayout::Horizontal,
+            vec![Camera::new("p0"), Camera::new("p1")],
+            Rect::new(0.0, 0.0, 100.0, 60.0),
+        )
+        .unwrap();
+        let resized = Rect::new(5.0, 7.0, 180.0, 90.0);
+        split.set_frame(resized);
+        assert_eq!(split.frame(), resized);
+        assert_eq!(
+            split.viewports(),
+            vec![
+                Rect::new(5.0, 7.0, 90.0, 90.0),
+                Rect::new(95.0, 7.0, 90.0, 90.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn split_screen_deserialization_recomputes_inconsistent_camera_rectangles() {
+        let split = SplitScreen::new(
+            SplitScreenLayout::Vertical,
+            vec![Camera::new("p0"), Camera::new("p1")],
+            Rect::new(10.0, 20.0, 100.0, 80.0),
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(&split).unwrap();
+        value["cameras"][0]["viewport"] =
+            serde_json::to_value(Rect::new(0.0, 0.0, 1.0, 1.0)).unwrap();
+        value["cameras"][1]["viewport"] =
+            serde_json::to_value(Rect::new(1.0, 1.0, 2.0, 2.0)).unwrap();
+
+        let restored: SplitScreen = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            restored.viewports(),
+            vec![
+                Rect::new(10.0, 20.0, 100.0, 40.0),
+                Rect::new(10.0, 60.0, 100.0, 40.0)
+            ]
+        );
+        assert_tiles_frame(&restored.viewports(), restored.frame());
+    }
+
+    #[test]
     fn split_screen_rejects_bad_counts() {
         let frame = Rect::new(0.0, 0.0, 1280.0, 720.0);
         assert!(matches!(
-            SplitScreen::new(SplitScreenLayout::Horizontal, vec![Camera::new("only")], frame),
+            SplitScreen::new(
+                SplitScreenLayout::Horizontal,
+                vec![Camera::new("only")],
+                frame
+            ),
             Err(CameraError::BadCameraCount(1))
         ));
         let five: Vec<Camera> = (0..5).map(|i| Camera::new(format!("p{i}"))).collect();
@@ -517,6 +795,60 @@ mod tests {
             SplitScreen::new(SplitScreenLayout::Grid, five, frame),
             Err(CameraError::BadCameraCount(5))
         ));
+    }
+
+    #[test]
+    fn rect_rejects_non_finite_components_edges_and_serialized_values() {
+        assert!(matches!(
+            Rect::try_new(f32::NAN, 0.0, 1.0, 1.0),
+            Err(CameraError::InvalidRect)
+        ));
+        assert!(matches!(
+            Rect::try_new(0.0, 0.0, f32::INFINITY, 1.0),
+            Err(CameraError::InvalidRect)
+        ));
+        assert!(matches!(
+            Rect::try_new(f32::MAX, 0.0, f32::MAX, 1.0),
+            Err(CameraError::InvalidRect)
+        ));
+        assert!(serde_json::from_str::<Rect>(r#"{"x":0.0,"y":0.0,"w":1e39,"h":1.0}"#).is_err());
+        assert!(Rect::new(0.0, 0.0, 10.0, 10.0).is_finite());
+        let large = Rect::new(0.0, 0.0, f32::MAX, 2.0);
+        assert!(large.area().is_infinite());
+        assert_eq!(large.checked_area(), None);
+    }
+
+    #[test]
+    fn split_screen_serde_rejects_invalid_camera_counts() {
+        let frame = Rect::new(0.0, 0.0, 1280.0, 720.0);
+        let base = SplitScreen::new(
+            SplitScreenLayout::Grid,
+            vec![Camera::new("p0"), Camera::new("p1")],
+            frame,
+        )
+        .unwrap();
+        for count in [0usize, 1, 5] {
+            let mut value = serde_json::to_value(&base).unwrap();
+            let cameras: Vec<Camera> = (0..count).map(|i| Camera::new(format!("p{i}"))).collect();
+            value["cameras"] = serde_json::to_value(cameras).unwrap();
+            assert!(
+                serde_json::from_value::<SplitScreen>(value).is_err(),
+                "count {count}"
+            );
+        }
+
+        for count in [2usize, 4] {
+            let mut value = serde_json::to_value(&base).unwrap();
+            let cameras: Vec<Camera> = (0..count).map(|i| Camera::new(format!("p{i}"))).collect();
+            value["cameras"] = serde_json::to_value(cameras).unwrap();
+            assert_eq!(
+                serde_json::from_value::<SplitScreen>(value)
+                    .unwrap()
+                    .cameras
+                    .len(),
+                count
+            );
+        }
     }
 
     #[test]
@@ -543,5 +875,44 @@ mod tests {
         let ss = SplitScreen::new(SplitScreenLayout::Grid, cams, frame).unwrap();
         let back = SplitScreen::from_json(&ss.to_json().unwrap()).unwrap();
         assert_eq!(ss, back);
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+
+    #[test]
+    fn extreme_delta_time_does_not_contaminate_shake() {
+        for dt in [f32::INFINITY, f32::MAX] {
+            let mut camera = Camera::new("extreme-dt");
+            camera.mode = CameraMode::Shake;
+            camera.trauma_decay = 0.0;
+
+            camera.update(dt, None);
+            camera.add_trauma(1.0);
+            let transform = camera.update(0.0, None);
+
+            assert!(transform.shake_x.is_finite(), "dt={dt}");
+            assert!(transform.shake_y.is_finite(), "dt={dt}");
+            assert_eq!(camera.trauma, 1.0);
+        }
+    }
+
+    #[test]
+    fn split_screen_camera_mutation_cannot_break_count_invariant() {
+        let frame = Rect::new(0.0, 0.0, 1280.0, 720.0);
+        let mut split = SplitScreen::new(
+            SplitScreenLayout::Horizontal,
+            vec![Camera::new("p0"), Camera::new("p1")],
+            frame,
+        )
+        .unwrap();
+        assert!(matches!(
+            split.set_cameras(vec![]),
+            Err(CameraError::BadCameraCount(0))
+        ));
+        assert_eq!(split.cameras().len(), 2);
+        assert_eq!(split.viewports().len(), 2);
     }
 }

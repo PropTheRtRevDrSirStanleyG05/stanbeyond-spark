@@ -80,9 +80,35 @@ pub struct BalancingSuggestion {
     pub kind: TweakKind,
     pub before: f32,
     pub after: f32,
+    /// Live `physics.mass_kg` captured when a Health suggestion is
+    /// generated. This is separate from `before`, which is caller-
+    /// supplied Health and is not necessarily the scene mass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_mass_kg: Option<f32>,
     pub rationale: String,
     pub accepted: bool,
     pub mcp_mapping: Option<String>,
+}
+
+pub(crate) fn validate_suggestion_values(suggestion: &BalancingSuggestion) -> Result<(), String> {
+    if !suggestion.before.is_finite() {
+        return Err("suggestion before value must be finite".to_string());
+    }
+    if !suggestion.after.is_finite() {
+        return Err("suggestion after value must be finite".to_string());
+    }
+    let (min, max) = match suggestion.kind {
+        TweakKind::Health => (1.0, 10_000.0),
+        TweakKind::Speed => (0.1, 50.0),
+        TweakKind::SpawnRate => (0.05, 10.0),
+    };
+    if !(min..=max).contains(&suggestion.after) {
+        return Err(format!(
+            "{} after value must be between {min} and {max}",
+            suggestion.kind.as_str()
+        ));
+    }
+    Ok(())
 }
 
 /// Tunables for suggestion generation.
@@ -133,7 +159,7 @@ pub fn suggest_from_runs(
         return vec![];
     }
     let n = runs.len() as f32;
-    let avg_deaths = runs.iter().map(|r| r.deaths).sum::<u32>() as f32 / n;
+    let avg_deaths = runs.iter().map(|r| u64::from(r.deaths)).sum::<u64>() as f32 / n;
     let completions = runs.iter().filter(|r| r.completed).count() as f32;
     let completion_rate = completions / n;
     let avg_time = {
@@ -198,6 +224,7 @@ pub fn suggest_from_runs(
             kind,
             before,
             after: (before * factor).clamp(min, max),
+            expected_mass_kg: None,
             rationale: why.clone(),
             accepted: false,
             mcp_mapping: mapping,
@@ -255,7 +282,13 @@ mod tests {
 
     #[test]
     fn too_hard_runs_reduce_the_enemy() {
-        let out = suggest_from_runs("obj-goblin", "Goblin", EnemyStats::default(), &hard_runs(), &BalanceConfig::default());
+        let out = suggest_from_runs(
+            "obj-goblin",
+            "Goblin",
+            EnemyStats::default(),
+            &hard_runs(),
+            &BalanceConfig::default(),
+        );
         assert_eq!(out.len(), 3, "one suggestion per stat");
         let health = &out[0];
         assert_eq!(health.kind, TweakKind::Health);
@@ -269,7 +302,13 @@ mod tests {
 
     #[test]
     fn too_easy_runs_raise_the_enemy() {
-        let out = suggest_from_runs("obj-goblin", "Goblin", EnemyStats::default(), &easy_runs(), &BalanceConfig::default());
+        let out = suggest_from_runs(
+            "obj-goblin",
+            "Goblin",
+            EnemyStats::default(),
+            &easy_runs(),
+            &BalanceConfig::default(),
+        );
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].after, 125.0, "health 100 x 1.25");
         assert_eq!(out[1].after, 5.5, "speed 5.0 x 1.1");
@@ -279,13 +318,25 @@ mod tests {
 
     #[test]
     fn fair_runs_produce_no_suggestions() {
-        let out = suggest_from_runs("obj-goblin", "Goblin", EnemyStats::default(), &fair_runs(), &BalanceConfig::default());
+        let out = suggest_from_runs(
+            "obj-goblin",
+            "Goblin",
+            EnemyStats::default(),
+            &fair_runs(),
+            &BalanceConfig::default(),
+        );
         assert!(out.is_empty(), "a fair level needs no tweaks");
     }
 
     #[test]
     fn suggestions_default_to_unaccepted() {
-        let out = suggest_from_runs("obj-goblin", "Goblin", EnemyStats::default(), &hard_runs(), &BalanceConfig::default());
+        let out = suggest_from_runs(
+            "obj-goblin",
+            "Goblin",
+            EnemyStats::default(),
+            &hard_runs(),
+            &BalanceConfig::default(),
+        );
         assert!(out.iter().all(|s| !s.accepted), "checkbox starts unchecked");
     }
 
@@ -296,7 +347,13 @@ mod tests {
             speed: 0.1,
             spawn_rate: 0.05,
         };
-        let out = suggest_from_runs("obj-goblin", "Goblin", tiny, &hard_runs(), &BalanceConfig::default());
+        let out = suggest_from_runs(
+            "obj-goblin",
+            "Goblin",
+            tiny,
+            &hard_runs(),
+            &BalanceConfig::default(),
+        );
         assert_eq!(out[0].after, 1.0, "health never drops below 1");
         assert_eq!(out[1].after, 0.1, "speed never drops below 0.1");
         assert_eq!(out[2].after, 0.05, "spawn never drops below 0.05");
@@ -305,7 +362,13 @@ mod tests {
             speed: 49.0,
             spawn_rate: 9.0,
         };
-        let out = suggest_from_runs("obj-goblin", "Goblin", huge, &easy_runs(), &BalanceConfig::default());
+        let out = suggest_from_runs(
+            "obj-goblin",
+            "Goblin",
+            huge,
+            &easy_runs(),
+            &BalanceConfig::default(),
+        );
         assert_eq!(out[0].after, 10_000.0, "health never exceeds 10000");
         assert_eq!(out[1].after, 50.0, "speed never exceeds 50");
         assert_eq!(out[2].after, 10.0, "spawn never exceeds 10");
@@ -313,15 +376,61 @@ mod tests {
 
     #[test]
     fn health_is_the_only_mcp_addressable_stat() {
-        let out = suggest_from_runs("obj-goblin", "Goblin", EnemyStats::default(), &hard_runs(), &BalanceConfig::default());
-        assert!(out[0].mcp_mapping.as_deref().unwrap().contains("set_physics"));
-        assert!(out[1].mcp_mapping.is_none(), "speed has no MCP mapping in v0.1");
-        assert!(out[2].mcp_mapping.is_none(), "spawn rate has no MCP mapping in v0.1");
+        let out = suggest_from_runs(
+            "obj-goblin",
+            "Goblin",
+            EnemyStats::default(),
+            &hard_runs(),
+            &BalanceConfig::default(),
+        );
+        assert!(out[0]
+            .mcp_mapping
+            .as_deref()
+            .unwrap()
+            .contains("set_physics"));
+        assert!(
+            out[1].mcp_mapping.is_none(),
+            "speed has no MCP mapping in v0.1"
+        );
+        assert!(
+            out[2].mcp_mapping.is_none(),
+            "spawn rate has no MCP mapping in v0.1"
+        );
     }
 
     #[test]
     fn empty_runs_produce_nothing() {
-        let out = suggest_from_runs("obj-goblin", "Goblin", EnemyStats::default(), &[], &BalanceConfig::default());
+        let out = suggest_from_runs(
+            "obj-goblin",
+            "Goblin",
+            EnemyStats::default(),
+            &[],
+            &BalanceConfig::default(),
+        );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn maximum_deaths_across_runs_classify_as_too_hard() {
+        let runs = (0..2)
+            .map(|seed| RunMetrics {
+                seed,
+                deaths: u32::MAX,
+                damage_taken: 0.0,
+                ticks_to_complete: None,
+                completed: true,
+                time_seconds: 10.0,
+            })
+            .collect::<Vec<_>>();
+        let out = suggest_from_runs(
+            "obj-goblin",
+            "Goblin",
+            EnemyStats::default(),
+            &runs,
+            &BalanceConfig::default(),
+        );
+        assert_eq!(out.len(), 3);
+        assert!(out[0].rationale.contains("too hard"));
+        assert!(out[0].rationale.contains("4294967296.0 deaths/run"));
     }
 }

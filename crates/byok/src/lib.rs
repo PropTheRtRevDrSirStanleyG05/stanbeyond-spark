@@ -14,6 +14,7 @@
 //! response is returned as [`ByokError`], never papered over with a
 //! fake success.
 
+#[cfg(not(target_arch = "wasm64"))]
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -33,12 +34,16 @@ pub const ENV_MODEL: &str = "STANBEYOND_BYOK_MODEL";
 /// Errors from the BYOK client. Every variant names the real failure.
 #[derive(Debug, Error)]
 pub enum ByokError {
+    #[cfg(not(target_arch = "wasm64"))]
     #[error("HTTP transport error calling {url}: {source}")]
     Transport {
         url: String,
         #[source]
         source: reqwest::Error,
     },
+    #[cfg(target_arch = "wasm64")]
+    #[error("BYOK network access is unavailable in the wasm64-unknown-unknown runtime")]
+    Unavailable,
     #[error("HTTP {status} from {url}: {body}")]
     Status {
         url: String,
@@ -83,10 +88,7 @@ impl fmt::Debug for ByokConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ByokConfig")
             .field("base_url", &self.base_url)
-            .field(
-                "api_key",
-                &self.api_key.as_ref().map(|_| "***redacted***"),
-            )
+            .field("api_key", &self.api_key.as_ref().map(|_| "***redacted***"))
             .field("model", &self.model)
             .finish()
     }
@@ -157,24 +159,31 @@ impl ByokConfig {
             path: path.display().to_string(),
             source: e,
         })?;
-        let mut cfg: Self =
-            serde_json::from_str(&text).map_err(|e| ByokError::ConfigParse {
-                path: path.display().to_string(),
-                source: e,
-            })?;
+        let mut cfg: Self = serde_json::from_str(&text).map_err(|e| ByokError::ConfigParse {
+            path: path.display().to_string(),
+            source: e,
+        })?;
         cfg.base_url = cfg.base_url.trim_end_matches('/').to_string();
         Ok(cfg)
     }
 
     /// URL of the chat-completions endpoint.
     pub fn chat_url(&self) -> String {
-        format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
+        append_endpoint(&self.base_url, "chat/completions")
     }
 
     /// URL of the models endpoint.
     pub fn models_url(&self) -> String {
-        format!("{}/models", self.base_url.trim_end_matches('/'))
+        append_endpoint(&self.base_url, "models")
     }
+}
+
+fn append_endpoint(base_url: &str, endpoint: &str) -> String {
+    let suffix_start = base_url
+        .find(|character| character == '?' || character == '#')
+        .unwrap_or(base_url.len());
+    let (base_path, suffix) = base_url.split_at(suffix_start);
+    format!("{}/{}{}", base_path.trim_end_matches('/'), endpoint, suffix)
 }
 
 /// One chat message.
@@ -273,12 +282,14 @@ pub struct ModelEntry {
 
 /// OpenAI-compatible chat client. No key is ever stored in code;
 /// [`ByokConfig`] carries whatever the user configured.
+#[cfg(not(target_arch = "wasm64"))]
 #[derive(Debug, Clone)]
 pub struct ByokClient {
     config: ByokConfig,
     http: Client,
 }
 
+#[cfg(not(target_arch = "wasm64"))]
 impl ByokClient {
     /// Build a client from config. Fails only if the base URL is not
     /// a parseable HTTP(S) URL — no network traffic happens here.
@@ -295,7 +306,7 @@ impl ByokClient {
         // method — the browser fetch API has no request timeout.
         // On wasm32 the client is built without one; native keeps
         // the 120 s timeout.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let http = Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .build()
@@ -303,11 +314,13 @@ impl ByokClient {
                 url: config.base_url.clone(),
                 source: e,
             })?;
-        #[cfg(target_arch = "wasm32")]
-        let http = Client::builder().build().map_err(|e| ByokError::Transport {
-            url: config.base_url.clone(),
-            source: e,
-        })?;
+        #[cfg(target_family = "wasm")]
+        let http = Client::builder()
+            .build()
+            .map_err(|e| ByokError::Transport {
+                url: config.base_url.clone(),
+                source: e,
+            })?;
         Ok(Self { config, http })
     }
 
@@ -355,11 +368,10 @@ impl ByokClient {
                 body: text.chars().take(500).collect(),
             });
         }
-        let parsed: ChatResponse =
-            serde_json::from_str(&text).map_err(|e| ByokError::Parse {
-                url: url.clone(),
-                source: e,
-            })?;
+        let parsed: ChatResponse = serde_json::from_str(&text).map_err(|e| ByokError::Parse {
+            url: url.clone(),
+            source: e,
+        })?;
         if let Some(err) = &parsed.error {
             return Err(ByokError::Status {
                 url,
@@ -373,9 +385,15 @@ impl ByokClient {
         let content = parsed
             .choices
             .first()
-            .and_then(|c| c.message.as_ref().map(|m| m.content.clone()))
-            .or_else(|| parsed.choices.first().and_then(|c| c.text.clone()))
-            .map(|s| s.trim().to_string())
+            .and_then(|c| {
+                c.message
+                    .as_ref()
+                    .map(|m| m.content.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or(c.text.as_deref())
+            })
+            .map(str::trim)
+            .map(str::to_string)
             .filter(|s| !s.is_empty());
         content.ok_or(ByokError::EmptyResponse { url })
     }
@@ -409,16 +427,53 @@ impl ByokClient {
                 body: text.chars().take(500).collect(),
             });
         }
-        let parsed: ModelsResponse =
-            serde_json::from_str(&text).map_err(|e| ByokError::Parse {
-                url: url.clone(),
-                source: e,
-            })?;
+        let parsed: ModelsResponse = serde_json::from_str(&text).map_err(|e| ByokError::Parse {
+            url: url.clone(),
+            source: e,
+        })?;
         Ok(parsed.data.into_iter().map(|m| m.id).collect())
     }
 }
 
-#[cfg(test)]
+/// wasm64-unknown-unknown currently has no supported HTTP transport in
+/// this project. Keep the public client API available, but fail honestly
+/// instead of enabling unsupported native networking or pretending to
+/// have sent a request.
+#[cfg(target_arch = "wasm64")]
+#[derive(Debug, Clone)]
+pub struct ByokClient {
+    config: ByokConfig,
+}
+
+#[cfg(target_arch = "wasm64")]
+impl ByokClient {
+    pub fn new(config: ByokConfig) -> Result<Self, ByokError> {
+        Ok(Self { config })
+    }
+
+    pub fn config(&self) -> &ByokConfig {
+        &self.config
+    }
+
+    pub async fn chat(&self, _messages: &[ChatMessage]) -> Result<String, ByokError> {
+        Err(ByokError::Unavailable)
+    }
+
+    pub async fn chat_with_options(
+        &self,
+        _messages: &[ChatMessage],
+        _temperature: Option<f32>,
+        _max_tokens: Option<u32>,
+    ) -> Result<String, ByokError> {
+        Err(ByokError::Unavailable)
+    }
+
+    pub async fn list_models(&self) -> Result<Vec<String>, ByokError> {
+        Err(ByokError::Unavailable)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm64")))]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -432,7 +487,11 @@ mod tests {
     /// Reads until the full request (headers + Content-Length body)
     /// has arrived, so no assertion depends on TCP segmentation.
     /// No external network, no real key.
-    fn mock_server(status: u16, reason: &str, body: &str) -> (u16, mpsc::Receiver<String>, thread::JoinHandle<()>) {
+    fn mock_server(
+        status: u16,
+        reason: &str,
+        body: &str,
+    ) -> (u16, mpsc::Receiver<String>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let body = body.to_string();
@@ -478,9 +537,7 @@ mod tests {
     }
 
     fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        haystack
-            .windows(needle.len())
-            .position(|w| w == needle)
+        haystack.windows(needle.len()).position(|w| w == needle)
     }
 
     fn mock_client(port: u16) -> ByokClient {
@@ -567,7 +624,10 @@ mod tests {
         assert_eq!(cfg.api_key.as_deref(), Some("super-secret-key"));
         assert_eq!(cfg.model, "qwen3-8b");
         let debug = format!("{:?}", cfg);
-        assert!(!debug.contains("super-secret-key"), "key must never appear in Debug: {debug}");
+        assert!(
+            !debug.contains("super-secret-key"),
+            "key must never appear in Debug: {debug}"
+        );
         assert!(debug.contains("***redacted***"));
         std::env::remove_var(ENV_BASE_URL);
         std::env::remove_var(ENV_API_KEY);
@@ -585,7 +645,10 @@ mod tests {
         )
         .unwrap();
         let cfg = ByokConfig::from_file(&path).unwrap();
-        assert_eq!(cfg.base_url, "http://localhost:11434/v1", "trailing slash is trimmed");
+        assert_eq!(
+            cfg.base_url, "http://localhost:11434/v1",
+            "trailing slash is trimmed"
+        );
         assert_eq!(cfg.api_key, None);
         assert_eq!(cfg.model, "llama3.1");
         let _ = std::fs::remove_file(&path);
@@ -602,6 +665,24 @@ mod tests {
         assert!(matches!(err, ByokError::InvalidUrl(..)), "got: {err}");
     }
 
+    #[test]
+    fn config_appends_endpoints_before_query_and_fragment() {
+        let cfg = ByokConfig {
+            base_url: "https://example.test/v1/?tenant=x#section".to_string(),
+            api_key: None,
+            model: "x".to_string(),
+        };
+
+        assert_eq!(
+            cfg.chat_url(),
+            "https://example.test/v1/chat/completions?tenant=x#section"
+        );
+        assert_eq!(
+            cfg.models_url(),
+            "https://example.test/v1/models?tenant=x#section"
+        );
+    }
+
     #[tokio::test]
     async fn chat_against_mock_server() {
         let body = r#"{"choices":[{"message":{"role":"assistant","content":"Mock reply here."}}]}"#;
@@ -613,7 +694,10 @@ mod tests {
             .expect("mock chat must succeed");
         assert_eq!(reply, "Mock reply here.");
         let raw = rx.recv().unwrap();
-        assert!(raw.starts_with("POST /chat/completions HTTP/1.1"), "got: {raw}");
+        assert!(
+            raw.starts_with("POST /chat/completions HTTP/1.1"),
+            "got: {raw}"
+        );
         // reqwest/http writes header names lowercase on the wire.
         let raw_lower = raw.to_ascii_lowercase();
         assert!(
@@ -626,8 +710,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_falls_back_to_text_when_message_content_is_empty() {
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":""},"text":"usable fallback"}]}"#;
+        let (port, _rx, handle) = mock_server(200, "OK", body);
+        let client = mock_client(port);
+        let reply = client.chat(&[ChatMessage::user("hello")]).await;
+        handle.join().unwrap();
+        assert_eq!(reply.unwrap(), "usable fallback");
+    }
+
+    #[tokio::test]
+    async fn chat_endpoint_is_appended_before_base_query() {
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#;
+        let (port, rx, handle) = mock_server(200, "OK", body);
+        let client = ByokClient::new(ByokConfig {
+            base_url: format!("http://127.0.0.1:{port}/v1?tenant=x"),
+            api_key: None,
+            model: "mock-model".to_string(),
+        })
+        .unwrap();
+
+        client.chat(&[ChatMessage::user("hello")]).await.unwrap();
+        let raw = rx.recv().unwrap();
+        assert!(
+            raw.starts_with("POST /v1/chat/completions?tenant=x HTTP/1.1"),
+            "got: {raw}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn models_endpoint_is_appended_before_base_query() {
+        let (port, rx, handle) = mock_server(200, "OK", r#"{"data":[]}"#);
+        let client = ByokClient::new(ByokConfig {
+            base_url: format!("http://127.0.0.1:{port}/v1?tenant=x"),
+            api_key: None,
+            model: "mock-model".to_string(),
+        })
+        .unwrap();
+
+        assert!(client.list_models().await.unwrap().is_empty());
+        let raw = rx.recv().unwrap();
+        assert!(
+            raw.starts_with("GET /v1/models?tenant=x HTTP/1.1"),
+            "got: {raw}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn chat_reports_401_honestly() {
-        let body = r#"{"error":{"message":"Incorrect API key provided.","type":"invalid_request_error"}}"#;
+        let body =
+            r#"{"error":{"message":"Incorrect API key provided.","type":"invalid_request_error"}}"#;
         let (port, _rx, handle) = mock_server(401, "Unauthorized", body);
         let client = mock_client(port);
         let err = client.chat(&[ChatMessage::user("hi")]).await.unwrap_err();
@@ -677,7 +811,10 @@ mod tests {
     async fn list_models_missing_endpoint_is_empty_not_an_error() {
         let (port, _rx, handle) = mock_server(404, "Not Found", r#"{"error":"not found"}"#);
         let client = mock_client(port);
-        let models = client.list_models().await.expect("404 /models is best-effort");
+        let models = client
+            .list_models()
+            .await
+            .expect("404 /models is best-effort");
         assert!(models.is_empty());
         handle.join().unwrap();
     }

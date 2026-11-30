@@ -1,6 +1,6 @@
 [package]
 name = "asset-streaming"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Texture/mesh streaming (virtual textures, mip streaming) + async shader compilation for the STANBEYOND Spark (open-world item 55): page residency, per-frame budget scheduler, shader job state machine"

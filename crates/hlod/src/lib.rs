@@ -39,12 +39,13 @@ fn length(a: Vec3) -> f32 {
 }
 
 fn normalize(a: Vec3) -> Vec3 {
-    let l = length(a);
-    if l < 1e-9 {
-        [0.0, 0.0, 0.0]
-    } else {
-        [a[0] / l, a[1] / l, a[2] / l]
+    let scale = a[0].abs().max(a[1].abs()).max(a[2].abs());
+    if scale == 0.0 {
+        return [0.0, 0.0, 0.0];
     }
+    let scaled = [a[0] / scale, a[1] / scale, a[2] / scale];
+    let l = (scaled[0] * scaled[0] + scaled[1] * scaled[1] + scaled[2] * scaled[2]).sqrt();
+    [scaled[0] / l, scaled[1] / l, scaled[2] / l]
 }
 
 fn cross(a: Vec3, b: Vec3) -> Vec3 {
@@ -74,10 +75,14 @@ pub enum HlodError {
     NegativeHysteresis(f32),
     #[error("bounding sphere radius must be > 0, got {0}")]
     BadRadius(f32),
+    #[error("bounding volume center must contain only finite values")]
+    BadCenter,
     #[error("camera direction must be non-zero")]
     ZeroDirection,
     #[error("at least one bounding volume is required to generate an impostor")]
     NoVolumes,
+    #[error("impostor descriptor values exceed the finite f32 range")]
+    ImpostorOverflow,
 }
 
 // ---------------------------------------------------------------- kinds
@@ -125,11 +130,7 @@ impl HlodLevel {
         }
     }
 
-    pub fn simplified(
-        min_distance: f32,
-        mesh_ref: impl Into<String>,
-        triangle_count: u32,
-    ) -> Self {
+    pub fn simplified(min_distance: f32, mesh_ref: impl Into<String>, triangle_count: u32) -> Self {
         Self {
             min_distance,
             kind: HlodLevelKind::SimplifiedMesh,
@@ -166,6 +167,9 @@ impl BoundingVolume {
         if radius <= 0.0 || !radius.is_finite() {
             return Err(HlodError::BadRadius(radius));
         }
+        if !center.iter().all(|v| v.is_finite()) {
+            return Err(HlodError::BadCenter);
+        }
         Ok(Self { center, radius })
     }
 }
@@ -174,7 +178,7 @@ impl BoundingVolume {
 
 /// The HLOD ladder for one region (a town, a city district, a
 /// landmark cluster). Levels are stored sorted by `min_distance`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HlodModel {
     /// Stable region id (matches the world-streaming region id).
     pub region_id: String,
@@ -191,6 +195,33 @@ pub struct HlodModel {
     pub hysteresis: f32,
 }
 
+#[derive(Deserialize)]
+struct HlodModelRaw {
+    region_id: String,
+    center: Vec3,
+    radius: f32,
+    levels: Vec<HlodLevel>,
+    #[serde(default)]
+    hysteresis: f32,
+}
+
+impl<'de> Deserialize<'de> for HlodModel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = HlodModelRaw::deserialize(deserializer)?;
+        Self::new(
+            raw.region_id,
+            raw.center,
+            raw.radius,
+            raw.levels,
+            raw.hysteresis,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
 impl HlodModel {
     /// Build + validate. Levels are sorted by `min_distance`
     /// first, so callers may pass them in any order.
@@ -204,11 +235,17 @@ impl HlodModel {
         if levels.is_empty() {
             return Err(HlodError::NoLevels);
         }
+        if !center.iter().all(|value| value.is_finite()) {
+            return Err(HlodError::BadCenter);
+        }
         if hysteresis < 0.0 || !hysteresis.is_finite() {
             return Err(HlodError::NegativeHysteresis(hysteresis));
         }
         if radius <= 0.0 || !radius.is_finite() {
             return Err(HlodError::BadRadius(radius));
+        }
+        if let Some(level) = levels.iter().find(|l| !l.min_distance.is_finite()) {
+            return Err(HlodError::FirstLevelNotZero(level.min_distance));
         }
         levels.sort_by(|a, b| a.min_distance.partial_cmp(&b.min_distance).unwrap());
         if levels[0].min_distance != 0.0 {
@@ -359,7 +396,23 @@ pub fn generate_impostor(
     if volumes.is_empty() {
         return Err(HlodError::NoVolumes);
     }
-    if length(camera_direction) < 1e-9 {
+    if let Some(volume) = volumes
+        .iter()
+        .find(|v| !v.radius.is_finite() || v.radius <= 0.0)
+    {
+        return Err(HlodError::BadRadius(volume.radius));
+    }
+    if volumes
+        .iter()
+        .any(|v| !v.center.iter().all(|c| c.is_finite()))
+    {
+        return Err(HlodError::BadCenter);
+    }
+    let direction_scale = camera_direction[0]
+        .abs()
+        .max(camera_direction[1].abs())
+        .max(camera_direction[2].abs());
+    if !camera_direction.iter().all(|v| v.is_finite()) || direction_scale == 0.0 {
         return Err(HlodError::ZeroDirection);
     }
     let view = normalize(camera_direction);
@@ -375,25 +428,40 @@ pub fn generate_impostor(
     let true_up = cross(view, right);
 
     // Radius-weighted centroid.
-    let mut total_w = 0.0f32;
-    let mut centroid = [0.0f32; 3];
+    let mut total_w = 0.0f64;
+    let mut weighted = [0.0f64; 3];
     for v in volumes {
-        total_w += v.radius;
-        centroid[0] += v.center[0] * v.radius;
-        centroid[1] += v.center[1] * v.radius;
-        centroid[2] += v.center[2] * v.radius;
+        let radius = f64::from(v.radius);
+        total_w += radius;
+        for (axis, sum) in weighted.iter_mut().enumerate() {
+            *sum += f64::from(v.center[axis]) * radius;
+        }
     }
-    centroid[0] /= total_w;
-    centroid[1] /= total_w;
-    centroid[2] /= total_w;
+    let centroid64 = weighted.map(|sum| sum / total_w);
+    let centroid = centroid64.map(|value| value as f32);
+    if !centroid.iter().all(|value| value.is_finite()) {
+        return Err(HlodError::ImpostorOverflow);
+    }
 
     // Projected extents, padded by each volume's radius.
-    let mut half_w = 0.0f32;
-    let mut half_h = 0.0f32;
+    let mut half_w = 0.0f64;
+    let mut half_h = 0.0f64;
     for v in volumes {
-        let rel = sub(v.center, centroid);
-        let x = dot(rel, right).abs() + v.radius;
-        let y = dot(rel, true_up).abs() + v.radius;
+        let rel = [
+            f64::from(v.center[0]) - centroid64[0],
+            f64::from(v.center[1]) - centroid64[1],
+            f64::from(v.center[2]) - centroid64[2],
+        ];
+        let x = (rel[0] * f64::from(right[0])
+            + rel[1] * f64::from(right[1])
+            + rel[2] * f64::from(right[2]))
+        .abs()
+            + f64::from(v.radius);
+        let y = (rel[0] * f64::from(true_up[0])
+            + rel[1] * f64::from(true_up[1])
+            + rel[2] * f64::from(true_up[2]))
+        .abs()
+            + f64::from(v.radius);
         if x > half_w {
             half_w = x;
         }
@@ -402,11 +470,16 @@ pub fn generate_impostor(
         }
     }
 
+    let billboard_width = (half_w * 2.0) as f32;
+    let billboard_height = (half_h * 2.0) as f32;
+    if !billboard_width.is_finite() || !billboard_height.is_finite() {
+        return Err(HlodError::ImpostorOverflow);
+    }
     Ok(ImpostorDescriptor {
         region_id: region_id.to_string(),
         texture_ref: texture_ref.to_string(),
-        billboard_width: half_w * 2.0,
-        billboard_height: half_h * 2.0,
+        billboard_width,
+        billboard_height,
         center: centroid,
         orientation: [-view[0], -view[1], -view[2]],
         view_direction: view,
@@ -562,7 +635,11 @@ mod tests {
         assert_eq!(s.update(500.0), 2);
         assert_eq!(s.update(395.0), 2, "inside band: stays impostor");
         assert_eq!(s.update(389.0), 1, "below 400 - 10: back to simplified");
-        assert_eq!(s.update(405.0), 1, "re-approach inside band: stays simplified");
+        assert_eq!(
+            s.update(405.0),
+            1,
+            "re-approach inside band: stays simplified"
+        );
         assert_eq!(s.update(410.0), 2, "past 400 + 10: impostor again");
     }
 
@@ -649,6 +726,48 @@ mod tests {
             BoundingVolume::new([0.0, 0.0, 0.0], 0.0),
             Err(HlodError::BadRadius(0.0))
         );
+    }
+
+    #[test]
+    fn impostor_normalizes_large_finite_view_direction() {
+        let volume = [BoundingVolume::new([0.0; 3], 2.0).unwrap()];
+        let descriptor =
+            generate_impostor("r", &volume, [f32::MAX, f32::MAX, 0.0], "t.png").unwrap();
+        assert!(descriptor
+            .view_direction
+            .iter()
+            .all(|value| value.is_finite()));
+        assert!((descriptor.view_direction[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!((descriptor.view_direction[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!(descriptor.orientation.iter().all(|value| value.is_finite()));
+        assert!(descriptor.billboard_width.is_finite() && descriptor.billboard_width > 0.0);
+        assert!(descriptor.billboard_height.is_finite() && descriptor.billboard_height > 0.0);
+    }
+
+    #[test]
+    fn impostor_accepts_tiny_nonzero_view_direction() {
+        let volume = [BoundingVolume::new([0.0; 3], 2.0).unwrap()];
+        let descriptor = generate_impostor("r", &volume, [1e-10, 0.0, 0.0], "t.png").unwrap();
+        assert_eq!(descriptor.view_direction, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn impostor_rejects_exact_zero_view_direction() {
+        let volume = [BoundingVolume::new([0.0; 3], 2.0).unwrap()];
+        assert_eq!(
+            generate_impostor("r", &volume, [0.0, 0.0, 0.0], "t.png"),
+            Err(HlodError::ZeroDirection)
+        );
+    }
+
+    #[test]
+    fn impostor_weighted_centroid_does_not_overflow_for_finite_inputs() {
+        let volume = [BoundingVolume::new([f32::MAX, 0.0, 0.0], 2.0).unwrap()];
+        let descriptor = generate_impostor("r", &volume, [1.0, 0.0, 0.0], "t.png").unwrap();
+        assert_eq!(descriptor.center, [f32::MAX, 0.0, 0.0]);
+        assert!(descriptor.center.iter().all(|value| value.is_finite()));
+        assert!(descriptor.billboard_width.is_finite() && descriptor.billboard_width > 0.0);
+        assert!(descriptor.billboard_height.is_finite() && descriptor.billboard_height > 0.0);
     }
 
     #[test]
@@ -779,5 +898,71 @@ mod tests {
         }
         assert_eq!(m.levels[0].triangle_count, 480_000);
         assert_eq!(m.levels[2].triangle_count, 0, "impostor draws 2 triangles");
+    }
+
+    #[test]
+    fn rejects_nonfinite_threshold_and_bounding_centers() {
+        assert!(matches!(
+            HlodModel::new(
+                "r",
+                [f32::NAN, 0.0, 0.0],
+                1.0,
+                vec![HlodLevel::full(0.0, "m", 1)],
+                0.0
+            ),
+            Err(HlodError::BadCenter)
+        ));
+        assert!(HlodModel::new(
+            "r",
+            [0.0; 3],
+            1.0,
+            vec![HlodLevel::full(f32::NAN, "m", 1)],
+            0.0
+        )
+        .is_err());
+        assert!(matches!(
+            BoundingVolume::new([f32::INFINITY, 0.0, 0.0], 1.0),
+            Err(HlodError::BadCenter)
+        ));
+        let malformed = [BoundingVolume {
+            center: [f32::NAN, 0.0, 0.0],
+            radius: 1.0,
+        }];
+        assert!(matches!(
+            generate_impostor("r", &malformed, [0.0, 0.0, 1.0], "t"),
+            Err(HlodError::BadCenter)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+
+    #[test]
+    fn deserialize_rejects_model_that_constructor_would_reject() {
+        let model = HlodModel::new(
+            "region",
+            [0.0; 3],
+            10.0,
+            vec![HlodLevel::full(0.0, "full.glb", 100)],
+            0.0,
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(model).unwrap();
+        value["radius"] = serde_json::json!(-1.0);
+        assert!(serde_json::from_value::<HlodModel>(value).is_err());
+    }
+
+    #[test]
+    fn impostor_reports_bad_radius_for_malformed_public_volume() {
+        let volume = [BoundingVolume {
+            center: [0.0; 3],
+            radius: 0.0,
+        }];
+        assert_eq!(
+            generate_impostor("r", &volume, [0.0, 0.0, 1.0], "t"),
+            Err(HlodError::BadRadius(0.0))
+        );
     }
 }

@@ -24,7 +24,7 @@
 //!   updates for entities inside a player's area of interest are
 //!   sent; inputs and checksums always flow (see
 //!   [`interest::ReplicationChannel`]). Wired into the live path by
-//!   [`session::NetSession::set_entity_provider`] (protocol v2
+//!   [`session::NetSession::set_entity_provider`] (protocol v4
 //!   `Entity` messages, receiving side in
 //!   [`interest::RemoteEntityView`]); see `tests/interest_live.rs`.
 //! * [`editor`] — framework-free multiplayer panel state for the editor.

@@ -117,6 +117,8 @@ impl PlayDriver for ScriptedDriver {
         Ok(DriverSnapshot {
             tick: obs.tick,
             player_pos: obs.player_pos,
+            deaths: obs.deaths,
+            damage_taken: obs.damage_taken,
             objective_pos: None,
             object_count: 1,
             live_physics: true,
@@ -265,7 +267,9 @@ mod tests {
         let driver = ScriptedDriver::new(frozen_script(30, [2.0, 0.0, 0.0]));
         let mock = MockInterpreter::failing();
         let runner = PlaytestRunner::new(&cfg, &driver);
-        let report = runner.run(Some(&mock)).expect("report must survive a model failure");
+        let report = runner
+            .run(Some(&mock))
+            .expect("report must survive a model failure");
         assert_eq!(mock.calls(), 1);
         assert!(report.model_notes.is_none());
         assert_eq!(report.model_error.as_deref(), Some("mock model failure"));

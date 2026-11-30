@@ -29,8 +29,8 @@ use std::time::Duration;
 /// meaningless if the two peers sample different inputs. Player 1 is
 /// non-trivial from tick 0 (phase 2, full-left), so predictions of
 /// NONE are wrong from the start and late packets must roll back.
-fn scripted(tick: u32, player: usize) -> PlayerInput {
-    let phase = (tick / 15 + player as u32 * 2) % 4;
+fn scripted(tick: u64, player: usize) -> PlayerInput {
+    let phase = (tick / 15 + player as u64 * 2) % 4;
     let move_x = match phase {
         0 => 127,
         1 => 0,
@@ -38,7 +38,7 @@ fn scripted(tick: u32, player: usize) -> PlayerInput {
         _ => 64,
     };
     let mut buttons = 0;
-    if tick % 37 == (player as u32 * 11) % 37 {
+    if tick % 37 == (player as u64 * 11) % 37 {
         buttons |= BUTTON_JUMP;
     }
     PlayerInput {
@@ -68,9 +68,7 @@ fn main() -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
-        let value = |i: usize| -> String {
-            args.get(i + 1).cloned().unwrap_or_else(|| usage())
-        };
+        let value = |i: usize| -> String { args.get(i + 1).cloned().unwrap_or_else(|| usage()) };
         match flag {
             "--role" => role = value(i),
             "--bind" => bind = value(i),
@@ -93,7 +91,14 @@ fn main() -> ExitCode {
     // Build one session of the requested sim kind and run it through
     // a shared runner (generic over the sim type).
     let report = match sim_kind.as_str() {
-        "test" => run(DeterministicSim::new(), &role, &bind, peer.as_deref(), ticks, delay),
+        "test" => run(
+            DeterministicSim::new(),
+            &role,
+            &bind,
+            peer.as_deref(),
+            ticks,
+            delay,
+        ),
         "scene" => {
             let (scene, ids) = netcode::proof_scene();
             let sim = SceneSim::new(scene, ids).expect("proof scene must build");
@@ -141,7 +146,10 @@ fn run<S: RollbackSim>(
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(session.is_connected(), "{role} never completed the handshake");
+    assert!(
+        session.is_connected(),
+        "{role} never completed the handshake"
+    );
     // Pace the loop at ~60 Hz wall clock: the two processes have no
     // barrier, so wall-clock pacing is what keeps them roughly in step
     // — and what makes the outgoing delay (counted in sender ticks)
@@ -160,11 +168,11 @@ fn run<S: RollbackSim>(
     text.push_str(&format!("role={role}\n"));
     text.push_str(&format!("ticks={}\n", session.current_tick()));
     text.push_str(&format!("rollbacks={}\n", session.rollback_count()));
-    text.push_str(&format!("resimulated_ticks={}\n", session.resimulated_ticks()));
     text.push_str(&format!(
-        "max_resimulated={}\n",
-        session.max_resimulated()
+        "resimulated_ticks={}\n",
+        session.resimulated_ticks()
     ));
+    text.push_str(&format!("max_resimulated={}\n", session.max_resimulated()));
     text.push_str(&format!(
         "missed_rollbacks={}\n",
         session.missed_rollbacks()
@@ -182,7 +190,10 @@ fn run<S: RollbackSim>(
         session.stats().inputs_received,
         session.stats().checksums_received
     ));
-    text.push_str(&format!("final_checksum={:016x}\n", session.rollback().sim().checksum()));
+    text.push_str(&format!(
+        "final_checksum={:016x}\n",
+        session.rollback().sim().checksum()
+    ));
     text.push_str("checksums:\n");
     for (tick, sum) in session.rollback().checksum_history() {
         text.push_str(&format!("{tick} {sum:016x}\n"));

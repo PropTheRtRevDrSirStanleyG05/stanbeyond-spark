@@ -10,7 +10,10 @@ use physics::PhysicsWorld;
 use std::path::PathBuf;
 
 fn samples_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("samples")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("samples")
 }
 
 fn load_sample(dir: &str) -> Project {
@@ -19,7 +22,10 @@ fn load_sample(dir: &str) -> Project {
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
     let project = Project::from_json(&text)
         .unwrap_or_else(|e| panic!("sample {dir} does not load as a project: {e}"));
-    assert_eq!(project.format, "stanbeyond-1", "sample {dir} has wrong format tag");
+    assert_eq!(
+        project.format, "stanbeyond-1",
+        "sample {dir} has wrong format tag"
+    );
     assert!(!project.scenes.is_empty(), "sample {dir} has no scenes");
     let scene = &project.scenes[0];
     assert!(!scene.events.is_empty(), "sample {dir} has no event rows");
@@ -28,7 +34,10 @@ fn load_sample(dir: &str) -> Project {
         "sample {dir} has no physics-enabled object"
     );
     assert!(
-        scene.objects.iter().any(|o| !o.physics.is_static && o.physics.enabled),
+        scene
+            .objects
+            .iter()
+            .any(|o| !o.physics.is_static && o.physics.enabled),
         "sample {dir} has no dynamic physics object"
     );
     project
@@ -68,7 +77,11 @@ fn coin_rush_loads_and_hero_lands_on_ground() {
     let hero = scene.objects.iter().find(|o| o.name == "Hero").unwrap();
     // Hero starts at y=0, ground top is y=-2, hero half-height 0.5:
     // rest is y=-1.5. It must have fallen and come to rest.
-    assert!(hero.position.y < before, "hero never fell (y={})", hero.position.y);
+    assert!(
+        hero.position.y < before,
+        "hero never fell (y={})",
+        hero.position.y
+    );
     assert!(
         (hero.position.y - (-1.5)).abs() < 0.1,
         "hero rest y={} (expected ~-1.5)",
@@ -96,7 +109,11 @@ fn grove_explorer_loads_and_hero_lands_on_3d_ground() {
     let scene = step_project(&project, 180);
     let hero = scene.objects.iter().find(|o| o.name == "Hero").unwrap();
     // Hero drops from y=3 onto ground top y=0; capsule scale 1 -> rest ~0.5.
-    assert!(hero.position.y < 2.0, "hero never fell in 3D: y={}", hero.position.y);
+    assert!(
+        hero.position.y < 2.0,
+        "hero never fell in 3D: y={}",
+        hero.position.y
+    );
     assert!(
         (hero.position.y - 0.5).abs() < 0.15,
         "hero rest y={} (expected ~0.5)",
@@ -140,6 +157,9 @@ fn every_sample_has_a_readme() {
         let readme = samples_dir().join(dir).join("README.md");
         let text = std::fs::read_to_string(&readme)
             .unwrap_or_else(|e| panic!("sample {dir} has no README: {e}"));
-        assert!(text.to_ascii_lowercase().contains("remix"), "sample {dir} README must say what to remix");
+        assert!(
+            text.to_ascii_lowercase().contains("remix"),
+            "sample {dir} README must say what to remix"
+        );
     }
 }

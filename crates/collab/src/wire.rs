@@ -148,8 +148,8 @@ impl CollabMessage {
 
     /// Encode to datagram bytes.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
-        let payload = serde_json::to_vec(self)
-            .map_err(|e| format!("message serialize failed: {e}"))?;
+        let payload =
+            serde_json::to_vec(self).map_err(|e| format!("message serialize failed: {e}"))?;
         let mut out = Vec::with_capacity(6 + payload.len());
         out.extend_from_slice(&MAGIC);
         out.push(PROTOCOL_VERSION);
@@ -330,7 +330,9 @@ mod tests {
         ] {
             let chunks = split_snapshot(&original);
             assert!(!chunks.is_empty());
-            assert!(chunks.iter().all(|c| c.chars().count() <= SNAPSHOT_CHUNK_CHARS));
+            assert!(chunks
+                .iter()
+                .all(|c| c.chars().count() <= SNAPSHOT_CHUNK_CHARS));
             let joined: String = chunks.concat();
             assert_eq!(joined, original);
             // Every chunk message fits the datagram cap.

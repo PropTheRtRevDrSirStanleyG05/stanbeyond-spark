@@ -47,8 +47,10 @@
 //!   session only. Nothing is written to disk; persisting a script
 //!   to `scripts/` is an editor step, not an MCP action.
 
-use engine_core::mods::{ModPack, ModRegistry, install_pack, ENGINE_VERSION as MOD_ENGINE_VERSION};
-use engine_core::{AutoCollider, EventRow, GameObject, Material, ObjectKind, PhysicsProps, Scene, Shape, Vec3};
+use engine_core::mods::{install_pack, ModPack, ModRegistry, ENGINE_VERSION as MOD_ENGINE_VERSION};
+use engine_core::{
+    AutoCollider, EventRow, GameObject, Material, ObjectKind, PhysicsProps, Scene, Shape, Vec3,
+};
 use input::{
     Binding, BindingProfile, BuiltinDetector, ControlDetector, DeviceInfo, InputCode, InputMap,
 };
@@ -66,11 +68,13 @@ pub mod mods;
 
 /// MCP server identity (also the `initialize` handshake values).
 pub const SERVER_NAME: &str = "stanbeyond-engine";
-pub const SERVER_VERSION: &str = "0.1.0";
+pub const SERVER_VERSION: &str = "0.1.1";
 /// Protocol version we claim in `initialize`.
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 /// Default localhost HTTP listen address.
 pub const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:8765";
+/// Maximum accepted HTTP JSON-RPC body size (8 MiB).
+const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// A real-physics stepper injected by the host app.
 ///
@@ -198,6 +202,7 @@ impl EngineState {
                 name: "Main".to_string(),
                 objects: vec![],
                 events: vec![],
+                active_camera_id: None,
                 background: [0.1, 0.12, 0.18],
                 lighting_quality: engine_core::QualityMode::Auto,
                 frame_gen: engine_core::FrameGenMode::Auto,
@@ -254,7 +259,12 @@ impl EngineState {
     /// `ai-balance` (their dispatchers read the config the host
     /// hands them); these flags are the session's copy of that same
     /// state for any host-side gating that needs it.
-    pub fn set_ai_gates(&mut self, ai_enabled: bool, playtest_enabled: bool, balance_enabled: bool) {
+    pub fn set_ai_gates(
+        &mut self,
+        ai_enabled: bool,
+        playtest_enabled: bool,
+        balance_enabled: bool,
+    ) {
         self.ai_enabled = ai_enabled;
         self.ai_playtest_enabled = playtest_enabled;
         self.ai_balance_enabled = balance_enabled;
@@ -275,16 +285,32 @@ impl EngineState {
     /// Push the editor's AI-assist gates into a shared state
     /// (convenience for the in-process host; same as locking and
     /// calling [`EngineState::set_ai_gates`]).
-    pub fn set_ai_gates_on(state: &SharedState, ai_enabled: bool, playtest_enabled: bool, balance_enabled: bool) {
+    pub fn set_ai_gates_on(
+        state: &SharedState,
+        ai_enabled: bool,
+        playtest_enabled: bool,
+        balance_enabled: bool,
+    ) {
         if let Ok(mut s) = state.lock() {
             s.set_ai_gates(ai_enabled, playtest_enabled, balance_enabled);
         }
     }
 
-    fn fresh_id(&mut self) -> String {
-        let id = format!("obj-{}", self.next_id);
-        self.next_id += 1;
-        id
+    fn fresh_id(&mut self) -> Result<String, String> {
+        loop {
+            let id = format!("obj-{}", self.next_id);
+            if self.scene.objects.iter().any(|object| object.id == id) {
+                self.next_id = self
+                    .next_id
+                    .checked_add(1)
+                    .ok_or_else(|| "Generated object ID space exhausted".to_string())?;
+                continue;
+            }
+            if let Some(next_id) = self.next_id.checked_add(1) {
+                self.next_id = next_id;
+            }
+            return Ok(id);
+        }
     }
 
     fn log_error(&mut self, tool: &str, message: &str) {
@@ -339,7 +365,24 @@ fn rpc_err(id: &Value, code: i64, message: &str) -> Value {
 /// Handle one parsed JSON-RPC request object.
 /// Returns `None` for notifications (requests without an `id`).
 pub fn handle_request(state: &SharedState, req: &Value) -> Option<Value> {
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let request_id = req.get("id");
+    let valid_id = request_id.is_none_or(|id| id.is_null() || id.is_string() || id.is_number());
+    let valid_params = req
+        .get("params")
+        .is_none_or(|params| params.is_object() || params.is_array());
+    let id = if valid_id {
+        request_id.cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let valid_request = req.is_object()
+        && req.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && req.get("method").and_then(Value::as_str).is_some()
+        && valid_id
+        && valid_params;
+    if !valid_request {
+        return Some(rpc_err(&Value::Null, -32600, "Invalid Request"));
+    }
     let is_notification = req.get("id").is_none();
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(Value::Null);
@@ -382,16 +425,22 @@ pub fn handle_json_str(state: &SharedState, text: &str) -> Option<String> {
         Ok(v) => v,
         Err(e) => {
             return Some(
-                serde_json::to_string(&rpc_err(
-                    &Value::Null,
-                    -32700,
-                    &format!("Parse error: {e}"),
-                ))
-                .unwrap(),
+                serde_json::to_string(&rpc_err(&Value::Null, -32700, &format!("Parse error: {e}")))
+                    .unwrap(),
             );
         }
     };
     if let Some(batch) = parsed.as_array() {
+        if batch.is_empty() {
+            return Some(
+                serde_json::to_string(&rpc_err(
+                    &Value::Null,
+                    -32600,
+                    "Invalid Request: empty batch",
+                ))
+                .unwrap(),
+            );
+        }
         let mut out = Vec::new();
         for req in batch {
             if let Some(resp) = handle_request(state, req) {
@@ -493,6 +542,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "enabled": { "type": "boolean" },
                 "is_static": { "type": "boolean" },
                 "mass_kg": { "type": "number" },
+                "expected_mass_kg": { "type": "number", "description": "Optional compare-and-set guard: only update mass_kg if its current value exactly matches this captured value." },
                 "friction": { "type": "number" },
                 "restitution": { "type": "number" },
                 "gravity_scale": { "type": "number" },
@@ -617,7 +667,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "run_lua",
-            "Execute a Lua snippet against the live scene (genuine execution, not validation-only): the snippet runs on the scripting crate's Lua 5.4 engine seeded with the current scene, and the scene is written back on success. Lua: create_object / move_object / set_property / add_event_row / import_glb — see get_lua_reference before writing code. On a Lua error nothing is applied and the error is returned. Control calls inside the snippet (bind_control, ...) affect only that run's private bindings, never the server's bindings — use bind_action for those. No execution timeout in v0.1: a runaway script blocks the server.",
+            "Execute a Lua snippet against the live scene (genuine execution, not validation-only): the snippet runs on the scripting crate's Lua 5.4 engine seeded with the current scene, and the scene is written back on success. Lua: create_object / move_object / set_property / add_event_row / import_glb — see get_lua_reference before writing code. On a Lua error nothing is applied and the error is returned. Control calls inside the snippet (bind_control, ...) affect only that run's private bindings, never the server's bindings — use bind_action for those. Each Lua/Basic run is capped at 5,000,000 VM instructions and 64 MiB of Lua memory. The instruction cap is not a wall-clock deadline for an individual built-in C call; script-visible debug/package/coroutine libraries and dofile/loadfile are disabled, and io/os are not loaded.",
             json!({
                 "code": { "type": "string", "description": "Lua source to execute." },
             }),
@@ -625,7 +675,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "run_basic",
-            "Execute a STANBEYOND Basic snippet against the live scene: it is transpiled to Lua and then executed exactly like run_lua (genuine execution, scene written back on success, nothing applied on error). Basic: CREATE / MOVE / SET / PRINT / IF / FOR / WHILE / ON ... ENDON — see get_basic_reference before writing code. A transpiler error (with line number) or a Lua error is returned and nothing is applied. Same control-call and no-timeout limits as run_lua.",
+            "Execute a STANBEYOND Basic snippet against the live scene: it is transpiled to Lua and then executed exactly like run_lua (genuine execution, scene written back on success, nothing applied on error). Basic: CREATE / MOVE / SET / PRINT / IF / FOR / WHILE / ON ... ENDON — see get_basic_reference before writing code. A transpiler error (with line number) or a Lua error is returned and nothing is applied. Same 5,000,000 VM-instruction and 64 MiB memory caps as run_lua; not a wall-clock deadline for an individual built-in C call.",
             json!({
                 "code": { "type": "string", "description": "STANBEYOND Basic source to execute." },
             }),
@@ -766,15 +816,46 @@ fn req_str(args: &Value, key: &str) -> Result<String, String> {
 }
 
 fn opt_str(args: &Value, key: &str) -> Option<String> {
-    args.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
 }
 
 fn opt_bool(args: &Value, key: &str) -> Option<bool> {
     args.get(key).and_then(|v| v.as_bool())
 }
 
-fn opt_f32(args: &Value, key: &str) -> Option<f32> {
-    args.get(key).and_then(|v| v.as_f64()).map(|f| f as f32)
+fn checked_opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("Argument '{key}' must be a string")),
+    }
+}
+
+fn checked_opt_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("Argument '{key}' must be a boolean")),
+    }
+}
+
+fn checked_opt_f32(args: &Value, key: &str) -> Result<Option<f32>, String> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    let number = value
+        .as_f64()
+        .ok_or_else(|| format!("Argument '{key}' must be a number"))?;
+    if !number.is_finite() || number < f32::MIN as f64 || number > f32::MAX as f64 {
+        return Err(format!("Argument '{key}' must be a finite 32-bit number"));
+    }
+    Ok(Some(number as f32))
 }
 
 fn parse_vec3(v: &Value) -> Result<Vec3, String> {
@@ -786,9 +867,13 @@ fn parse_vec3(v: &Value) -> Result<Vec3, String> {
     }
     let mut out = [0f32; 3];
     for (i, item) in arr.iter().enumerate() {
-        out[i] = item
+        let number = item
             .as_f64()
-            .ok_or_else(|| "Position components must be numbers".to_string())? as f32;
+            .ok_or_else(|| "Position components must be numbers".to_string())?;
+        if !number.is_finite() || number < f32::MIN as f64 || number > f32::MAX as f64 {
+            return Err("Position components must be finite 32-bit numbers".to_string());
+        }
+        out[i] = number as f32;
     }
     Ok(Vec3::new(out[0], out[1], out[2]))
 }
@@ -851,22 +936,33 @@ fn find_object_mut<'a>(scene: &'a mut Scene, id: &str) -> Result<&'a mut GameObj
 // --- tools ---
 
 fn tool_create_object(state: &SharedState, args: &Value) -> Result<Value, String> {
-    let name = opt_str(args, "name").unwrap_or_else(|| "Object".to_string());
-    let kind = match opt_str(args, "kind") {
-        Some(k) => parse_kind(&k)?,
-        None => ObjectKind::Sprite2d,
-    };
+    let name = checked_opt_str(args, "name")?
+        .unwrap_or("Object")
+        .to_string();
+    let kind = checked_opt_str(args, "kind")?
+        .map(parse_kind)
+        .transpose()?
+        .unwrap_or(ObjectKind::Sprite2d);
     let position = opt_vec3(args, "position")?.unwrap_or_else(Vec3::zero);
-    let asset = opt_str(args, "asset");
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
-    let id = match opt_str(args, "id") {
+    let asset = checked_opt_str(args, "asset")?.map(str::to_owned);
+    let requested_id = checked_opt_str(args, "id")?.map(str::to_owned);
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
+    let id = match requested_id {
         Some(wanted) => {
             if s.scene.objects.iter().any(|o| o.id == wanted) {
                 return Err(format!("An object with id \"{wanted}\" already exists"));
             }
+            if let Some(n) = wanted
+                .strip_prefix("obj-")
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                s.next_id = s.next_id.max(n.saturating_add(1));
+            }
             wanted
         }
-        None => s.fresh_id(),
+        None => s.fresh_id()?,
     };
     let obj = GameObject {
         id: id.clone(),
@@ -880,6 +976,7 @@ fn tool_create_object(state: &SharedState, args: &Value) -> Result<Value, String
         physics: PhysicsProps::default(),
         behaviours: Default::default(),
         light: None,
+        camera_settings: (kind == ObjectKind::Camera).then_some(Default::default()),
         material: Material::default(),
         auto_collider: AutoCollider::default(),
     };
@@ -893,16 +990,21 @@ fn tool_move_object(state: &SharedState, args: &Value) -> Result<Value, String> 
     let position = match opt_vec3(args, "position")? {
         Some(p) => p,
         None => {
-            let x = opt_f32(args, "x")
-                .ok_or_else(|| "move_object needs \"position\": [x, y, z] or x/y/z fields".to_string())?;
-            let y = opt_f32(args, "y")
-                .ok_or_else(|| "move_object needs \"position\": [x, y, z] or x/y/z fields".to_string())?;
-            let z = opt_f32(args, "z")
-                .ok_or_else(|| "move_object needs \"position\": [x, y, z] or x/y/z fields".to_string())?;
+            let x = checked_opt_f32(args, "x")?.ok_or_else(|| {
+                "move_object needs \"position\": [x, y, z] or x/y/z fields".to_string()
+            })?;
+            let y = checked_opt_f32(args, "y")?.ok_or_else(|| {
+                "move_object needs \"position\": [x, y, z] or x/y/z fields".to_string()
+            })?;
+            let z = checked_opt_f32(args, "z")?.ok_or_else(|| {
+                "move_object needs \"position\": [x, y, z] or x/y/z fields".to_string()
+            })?;
             Vec3::new(x, y, z)
         }
     };
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     let obj = find_object_mut(&mut s.scene, &id)?;
     obj.position = position;
     Ok(json!({ "id": id, "position": [position.x, position.y, position.z] }))
@@ -915,7 +1017,9 @@ fn tool_set_property(state: &SharedState, args: &Value) -> Result<Value, String>
         .get("value")
         .cloned()
         .ok_or_else(|| "set_property requires a \"value\" argument".to_string())?;
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     let obj = find_object_mut(&mut s.scene, &id)?;
     match property.as_str() {
         "name" => {
@@ -962,7 +1066,9 @@ fn tool_add_event_row(state: &SharedState, args: &Value) -> Result<Value, String
     if let Some(enabled) = opt_bool(args, "enabled") {
         row.enabled = enabled;
     }
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     s.scene.events.push(row);
     let index = s.scene.events.len() - 1;
     let added = s.scene.events[index].clone();
@@ -971,40 +1077,63 @@ fn tool_add_event_row(state: &SharedState, args: &Value) -> Result<Value, String
 
 fn tool_set_physics(state: &SharedState, args: &Value) -> Result<Value, String> {
     let id = req_str(args, "id")?;
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let enabled = checked_opt_bool(args, "enabled")?;
+    let is_static = checked_opt_bool(args, "is_static")?;
+    let mass_kg = checked_opt_f32(args, "mass_kg")?;
+    let expected_mass_kg = checked_opt_f32(args, "expected_mass_kg")?;
+    if expected_mass_kg.is_some() && mass_kg.is_none() {
+        return Err("expected_mass_kg requires mass_kg".to_string());
+    }
+    let friction = checked_opt_f32(args, "friction")?;
+    let restitution = checked_opt_f32(args, "restitution")?;
+    let gravity_scale = checked_opt_f32(args, "gravity_scale")?;
+    let ccd = checked_opt_bool(args, "ccd")?;
+    let shape = checked_opt_str(args, "shape")?
+        .map(parse_shape)
+        .transpose()?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     let obj = find_object_mut(&mut s.scene, &id)?;
-    if let Some(v) = opt_bool(args, "enabled") {
+    if let Some(expected) = expected_mass_kg {
+        if obj.physics.mass_kg != expected {
+            return Err(format!(
+                "stale physics update for '{id}': expected mass_kg {expected}, found {}",
+                obj.physics.mass_kg
+            ));
+        }
+    }
+    if let Some(v) = enabled {
         obj.physics.enabled = v;
     }
-    if let Some(v) = opt_bool(args, "is_static") {
+    if let Some(v) = is_static {
         obj.physics.is_static = v;
     }
-    if let Some(v) = opt_f32(args, "mass_kg") {
+    if let Some(v) = mass_kg {
         obj.physics.mass_kg = v;
     }
-    if let Some(v) = opt_f32(args, "friction") {
+    if let Some(v) = friction {
         obj.physics.friction = v;
     }
-    if let Some(v) = opt_f32(args, "restitution") {
+    if let Some(v) = restitution {
         obj.physics.restitution = v;
     }
-    if let Some(v) = opt_f32(args, "gravity_scale") {
+    if let Some(v) = gravity_scale {
         obj.physics.gravity_scale = v;
     }
-    if let Some(v) = opt_bool(args, "ccd") {
+    if let Some(v) = ccd {
         obj.physics.ccd = v;
     }
-    if let Some(shape) = opt_str(args, "shape") {
-        obj.physics.shape = parse_shape(&shape)?;
+    if let Some(shape) = shape {
+        obj.physics.shape = shape;
     }
     Ok(json!({ "id": id, "physics": obj.physics.clone() }))
 }
-
 /// Validate a model file's header/format without parsing meshes.
 /// Returns the detected format ("glb" | "gltf" | "obj").
 fn validate_model_file(path: &str) -> Result<&'static str, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("Cannot read model file \"{path}\": {e}"))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("Cannot read model file \"{path}\": {e}"))?;
     let ext = std::path::Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
@@ -1037,7 +1166,10 @@ fn validate_model_file(path: &str) -> Result<&'static str, String> {
                     bytes.len()
                 ));
             }
-            if bytes.len() >= 20 {
+            if bytes.len() < 20 {
+                return Err(format!("Invalid GLB \"{path}\": missing JSON chunk"));
+            }
+            {
                 let chunk_len =
                     u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
                 if &bytes[16..20] != b"JSON" {
@@ -1096,7 +1228,11 @@ fn validate_model_file(path: &str) -> Result<&'static str, String> {
     }
 }
 
-fn tool_import(state: &SharedState, args: &Value, force_format: Option<&str>) -> Result<Value, String> {
+fn tool_import(
+    state: &SharedState,
+    args: &Value,
+    force_format: Option<&str>,
+) -> Result<Value, String> {
     let path = req_str(args, "path")?;
     if let Some("glb") = force_format {
         if !path.to_ascii_lowercase().ends_with(".glb") {
@@ -1112,8 +1248,10 @@ fn tool_import(state: &SharedState, args: &Value, force_format: Option<&str>) ->
         .unwrap_or("Model")
         .to_string();
     let name = opt_str(args, "name").unwrap_or(stem);
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
-    let id = s.fresh_id();
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
+    let id = s.fresh_id()?;
     let obj = GameObject::model_3d(&id, &name, &path);
     s.scene.objects.push(obj);
     Ok(json!({
@@ -1140,9 +1278,16 @@ fn tool_run_play_test(state: &SharedState, args: &Value) -> Result<Value, String
         .map(|s| s.physics_stepper.clone())
         .unwrap_or(None);
     if let Some(stepper) = stepper {
-        let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+        let mut s = state
+            .lock()
+            .map_err(|e| format!("State lock poisoned: {e}"))?;
+        let next_tick = s
+            .tick
+            .checked_add(steps)
+            .ok_or_else(|| "play-test tick counter overflow".to_string())?;
+        let scene_before_step = s.scene.clone();
         if stepper.0(&mut s.scene, steps) {
-            s.tick += steps;
+            s.tick = next_tick;
             let positions: Vec<Value> = s
                 .scene
                 .objects
@@ -1162,10 +1307,18 @@ fn tool_run_play_test(state: &SharedState, args: &Value) -> Result<Value, String
             }));
         }
         // Stepper declined (returned false): fall through to the
-        // honest simulated path below, still reporting live false.
+        // honest simulated path below, still reporting live false. Undo
+        // any partial mutation so the fallback really leaves positions
+        // unchanged as its result describes.
+        s.scene = scene_before_step;
     }
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
-    s.tick += steps;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
+    s.tick = s
+        .tick
+        .checked_add(steps)
+        .ok_or_else(|| "play-test tick counter overflow".to_string())?;
     let positions: Vec<Value> = s
         .scene
         .objects
@@ -1184,23 +1337,31 @@ fn tool_run_play_test(state: &SharedState, args: &Value) -> Result<Value, String
 }
 
 fn tool_read_scene(state: &SharedState) -> Result<Value, String> {
-    let s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     Ok(json!({ "scene": s.scene, "tick": s.tick }))
 }
 
 fn tool_list_objects(state: &SharedState) -> Result<Value, String> {
-    let s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     let objects: Vec<Value> = s.scene.objects.iter().map(object_summary).collect();
     Ok(json!({ "count": objects.len(), "objects": objects }))
 }
 
 fn tool_get_errors(state: &SharedState) -> Result<Value, String> {
-    let s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     Ok(json!({ "count": s.errors.len(), "errors": s.errors }))
 }
 
 fn tool_snapshot(state: &SharedState) -> Result<Value, String> {
-    let s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     Ok(json!({
         "format": "scene-state",
         "object_count": s.scene.objects.len(),
@@ -1220,7 +1381,9 @@ fn tool_delete_object(state: &SharedState, args: &Value) -> Result<Value, String
                 .to_string(),
         );
     }
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     let pos = s
         .scene
         .objects
@@ -1232,7 +1395,9 @@ fn tool_delete_object(state: &SharedState, args: &Value) -> Result<Value, String
 }
 
 fn tool_list_mods(state: &SharedState, args: &Value) -> Result<Value, String> {
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     if args.get("rescan").and_then(|v| v.as_bool()) == Some(true) {
         s.rescan_mods();
     } else {
@@ -1252,7 +1417,9 @@ fn tool_list_mods(state: &SharedState, args: &Value) -> Result<Value, String> {
 
 fn tool_enable_mod(state: &SharedState, args: &Value) -> Result<Value, String> {
     let name = req_str(args, "name")?;
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     s.ensure_mod_scan();
     let (requires_opt_in, already_enabled, kind, source) = match s
         .mods
@@ -1301,7 +1468,9 @@ fn tool_enable_mod(state: &SharedState, args: &Value) -> Result<Value, String> {
 
 fn tool_disable_mod(state: &SharedState, args: &Value) -> Result<Value, String> {
     let name = req_str(args, "name")?;
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     s.ensure_mod_scan();
     let (already_disabled, kind, source) = match s
         .mods
@@ -1331,13 +1500,12 @@ fn tool_disable_mod(state: &SharedState, args: &Value) -> Result<Value, String> 
 
 fn tool_install_mod_pack(state: &SharedState, args: &Value) -> Result<Value, String> {
     let bytes: Vec<u8> = match (opt_str(args, "path"), opt_str(args, "base64")) {
-        (Some(path), None) => std::fs::read(&path)
-            .map_err(|e| format!("Cannot read mod pack \"{path}\": {e}"))?,
+        (Some(path), None) => {
+            std::fs::read(&path).map_err(|e| format!("Cannot read mod pack \"{path}\": {e}"))?
+        }
         (None, Some(b64)) => mods::decode_base64(&b64)?,
         (Some(_), Some(_)) => {
-            return Err(
-                "install_mod_pack takes exactly one of \"path\" or \"base64\"".to_string(),
-            );
+            return Err("install_mod_pack takes exactly one of \"path\" or \"base64\"".to_string());
         }
         (None, None) => {
             return Err(
@@ -1351,7 +1519,9 @@ fn tool_install_mod_pack(state: &SharedState, args: &Value) -> Result<Value, Str
     let pack = ModPack::inspect(&bytes)?;
     let overwrite = args.get("confirm").and_then(|v| v.as_bool()) == Some(true);
 
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     s.ensure_mod_scan();
     let mods_dir = s
         .mod_dirs
@@ -1366,9 +1536,7 @@ fn tool_install_mod_pack(state: &SharedState, args: &Value) -> Result<Value, Str
         .any(|e| e.manifest.name == pack.manifest.name);
     let mut entry = install_pack(&bytes, &mods_dir, overwrite).map_err(|e| {
         if e.contains("already installed") {
-            format!(
-                "{e} — re-run install_mod_pack with \"confirm\": true to overwrite it."
-            )
+            format!("{e} — re-run install_mod_pack with \"confirm\": true to overwrite it.")
         } else {
             e
         }
@@ -1443,13 +1611,19 @@ fn obj_id_number(id: &str) -> Option<u64> {
 /// appended), so it gets a fresh `obj-N` past `first_free`. Exact id
 /// references in event rows are rewritten to match. Returns the
 /// next free number after the renumbering.
-fn renumber_duplicate_object_ids(scene: &mut Scene, mut first_free: u64) -> u64 {
+fn renumber_duplicate_object_ids(
+    scene: &mut Scene,
+    mut first_free: u64,
+    original_event_count: usize,
+) -> Result<u64, String> {
     let mut seen: Vec<String> = Vec::new();
     let mut renames: Vec<(String, String)> = Vec::new();
     for obj in scene.objects.iter_mut() {
         if seen.contains(&obj.id) {
             let new_id = format!("obj-{first_free}");
-            first_free += 1;
+            first_free = first_free
+                .checked_add(1)
+                .ok_or_else(|| "Generated object ID space exhausted".to_string())?;
             renames.push((obj.id.clone(), new_id.clone()));
             obj.id = new_id;
         } else {
@@ -1457,8 +1631,12 @@ fn renumber_duplicate_object_ids(scene: &mut Scene, mut first_free: u64) -> u64 
         }
     }
     for (old, new) in &renames {
-        for row in scene.events.iter_mut() {
-            for field in [&mut row.when_arg, &mut row.condition_arg, &mut row.action_target] {
+        for row in scene.events.iter_mut().skip(original_event_count) {
+            for field in [
+                &mut row.when_arg,
+                &mut row.condition_arg,
+                &mut row.action_target,
+            ] {
                 if let Some(v) = field.as_mut() {
                     if v == old {
                         *v = new.clone();
@@ -1467,7 +1645,7 @@ fn renumber_duplicate_object_ids(scene: &mut Scene, mut first_free: u64) -> u64 
             }
         }
     }
-    first_free
+    Ok(first_free)
 }
 
 /// Execute Lua source against the live scene and write the result
@@ -1475,9 +1653,9 @@ fn renumber_duplicate_object_ids(scene: &mut Scene, mut first_free: u64) -> u64 
 /// `ScriptEngine`, and only written back on success — a Lua error
 /// leaves the live scene untouched. The whole operation holds the
 /// state lock, so no concurrent tool call can slip in between the
-/// clone and the write-back (the server is a localhost single-client
-/// server in v0.1; a runaway script blocks the server — there is no
-/// execution timeout, same as the scripting crate itself).
+/// clone and the write-back. Lua/Basic execution has a 5,000,000 VM-
+/// instruction budget and a 64 MiB Lua-state memory cap. The
+/// instruction budget is not a wall-clock timeout for a single C call.
 ///
 /// Two seams, both stated in the tool descriptions and the README:
 /// * Duplicate object ids from the engine's `obj-1` restart are
@@ -1496,7 +1674,9 @@ fn execute_lua_source(
     lua_source: &str,
     language: &str,
 ) -> Result<Value, String> {
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     let scene_before = s.scene.clone();
     let engine = ScriptEngine::with_scene(scene_before.clone())
         .map_err(|e| format!("Cannot start Lua engine: {e}"))?;
@@ -1512,8 +1692,13 @@ fn execute_lua_source(
         .filter_map(|o| obj_id_number(&o.id))
         .max()
         .unwrap_or(0);
-    let first_free = s.next_id.max(pre_max + 1);
-    let after_free = renumber_duplicate_object_ids(&mut new_scene, first_free);
+    let first_free = s.next_id.max(
+        pre_max
+            .checked_add(1)
+            .ok_or_else(|| "Generated object ID space exhausted".to_string())?,
+    );
+    let after_free =
+        renumber_duplicate_object_ids(&mut new_scene, first_free, scene_before.events.len())?;
     // Keep the MCP id counter past every obj-N in the merged scene.
     let merged_max = new_scene
         .objects
@@ -1521,7 +1706,10 @@ fn execute_lua_source(
         .filter_map(|o| obj_id_number(&o.id))
         .max()
         .unwrap_or(0);
-    s.next_id = s.next_id.max(after_free).max(merged_max + 1);
+    let merged_next = merged_max
+        .checked_add(1)
+        .ok_or_else(|| "Generated object ID space exhausted".to_string())?;
+    s.next_id = s.next_id.max(after_free).max(merged_next);
     s.scene = new_scene;
     Ok(json!({
         "language": language,
@@ -1592,7 +1780,9 @@ fn tool_create_script(state: &SharedState, args: &Value) -> Result<Value, String
         return Err("create_script requires non-empty script source in \"code\"".to_string());
     }
     let _lua = validate_script_source(language, &code)?;
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     if s.scripts.iter().any(|sc| sc.name == name) {
         return Err(format!(
             "A script named \"{name}\" is already stored ({} stored). Pick a different name — create_script never overwrites.",
@@ -1645,7 +1835,9 @@ fn tool_get_glb_workflow() -> Result<Value, String> {
 /// hot-plug state) and the current bindings per action for the
 /// active profile. Read-only.
 fn tool_list_controls(state: &SharedState) -> Result<Value, String> {
-    let s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     let devices: Vec<Value> = s.devices.iter().map(|d| json!(d)).collect();
     let profile = s.input_bindings.active();
     let mut bindings_by_action = serde_json::Map::new();
@@ -1670,7 +1862,9 @@ fn tool_list_controls(state: &SharedState) -> Result<Value, String> {
 /// `get_bindings`: the full active profile (or a named profile).
 /// Read-only.
 fn tool_get_bindings(state: &SharedState, args: &Value) -> Result<Value, String> {
-    let s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     let profile = match opt_str(args, "profile") {
         Some(name) => s
             .input_bindings
@@ -1727,7 +1921,9 @@ fn parse_input_code(v: &Value) -> Result<InputCode, String> {
                 | InputCode::Touch(k)
                     if k.trim().is_empty() =>
                 {
-                    return Err(format!("Invalid input code {v}: the input name is empty. {hint}"));
+                    return Err(format!(
+                        "Invalid input code {v}: the input name is empty. {hint}"
+                    ));
                 }
                 InputCode::GamepadAxis(axis, dir) => {
                     if axis.trim().is_empty() {
@@ -1745,7 +1941,9 @@ fn parse_input_code(v: &Value) -> Result<InputCode, String> {
             }
             Ok(code)
         }
-        _ => Err(format!("Invalid input code {v}: not a string or an object. {hint}")),
+        _ => Err(format!(
+            "Invalid input code {v}: not a string or an object. {hint}"
+        )),
     }
 }
 
@@ -1772,10 +1970,12 @@ fn tool_bind_action(state: &SharedState, args: &Value) -> Result<Value, String> 
         .get("input")
         .ok_or_else(|| "bind_action requires an \"input\" argument".to_string())?;
     let input = parse_input_code(input_value)?;
-    let device_id = opt_str(args, "device_id");
-    let replace = opt_bool(args, "replace").unwrap_or(false);
+    let device_id = checked_opt_str(args, "device_id")?.map(str::to_owned);
+    let replace = checked_opt_bool(args, "replace")?.unwrap_or(false);
 
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
     if let Some(did) = &device_id {
         match s.devices.iter().find(|d| &d.id == did) {
             Some(device) => {
@@ -1926,32 +2126,36 @@ fn handle_http_connection(state: &SharedState, mut stream: TcpStream) -> std::io
             .unwrap(),
         ),
         ("POST", "/mcp") => {
-            let mut buf = vec![0u8; content_length];
-            if content_length > 0 {
-                reader.read_exact(&mut buf)?;
-            }
-            let text = String::from_utf8_lossy(&buf);
-            match handle_json_str(state, &text) {
-                Some(resp) => (200, resp),
-                None => (
-                    200,
-                    serde_json::to_string(&json!({
-                        "jsonrpc": "2.0", "id": null,
-                        "result": { "acknowledged": true },
-                    }))
-                    .unwrap(),
-                ),
+            if content_length > MAX_HTTP_BODY_BYTES {
+                (
+                    413,
+                    serde_json::to_string(&json!({ "error": "Request body too large" })).unwrap(),
+                )
+            } else {
+                let mut buf = vec![0u8; content_length];
+                if content_length > 0 {
+                    reader.read_exact(&mut buf)?;
+                }
+                let text = String::from_utf8_lossy(&buf);
+                match handle_json_str(state, &text) {
+                    Some(resp) => (200, resp),
+                    None => (202, String::new()),
+                }
             }
         }
         _ => (
             404,
-            serde_json::to_string(&json!({ "error": "Not found: only POST /mcp and GET /health exist" }))
-                .unwrap(),
+            serde_json::to_string(
+                &json!({ "error": "Not found: only POST /mcp and GET /health exist" }),
+            )
+            .unwrap(),
         ),
     };
 
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
+        413 => "Payload Too Large",
         404 => "Not Found",
         _ => "OK",
     };
@@ -2002,6 +2206,84 @@ mod tests {
     }
 
     #[test]
+    fn malformed_no_id_is_invalid_request_but_valid_notification_is_suppressed() {
+        let state = fresh();
+        let malformed = handle_json_str(&state, r#"{"jsonrpc":"2.0","params":{}}"#).unwrap();
+        let response: Value = serde_json::from_str(&malformed).unwrap();
+        assert_eq!(response["error"]["code"], -32600);
+        assert!(response["id"].is_null());
+        assert!(handle_json_str(&state, r#"{"jsonrpc":"2.0","method":"ping"}"#).is_none());
+    }
+
+    #[test]
+    fn invalid_json_rpc_id_is_rejected_before_tool_dispatch() {
+        let state = fresh();
+        let response = handle_json_str(
+            &state,
+            r#"{"jsonrpc":"2.0","id":true,"method":"tools/call","params":{"name":"create_object","arguments":{"name":"Must Not Be Created"}}}"#,
+        )
+        .unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+
+        assert_eq!(response["error"]["code"], -32600);
+        assert!(response["id"].is_null());
+        assert!(state.lock().unwrap().scene.objects.is_empty());
+    }
+
+    #[test]
+    fn scalar_json_rpc_params_are_invalid_request() {
+        let state = fresh();
+        let response = handle_json_str(
+            &state,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":"not structured"}"#,
+        )
+        .unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+
+        assert_eq!(response["error"]["code"], -32600);
+        assert!(response["id"].is_null());
+    }
+
+    #[test]
+    fn empty_batch_returns_one_invalid_request_response() {
+        let state = fresh();
+        let response = handle_json_str(&state, "[]").expect("empty batch is invalid");
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert!(
+            response.is_object(),
+            "invalid batch response must be a single object"
+        );
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert!(response["id"].is_null());
+        assert_eq!(response["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn header_only_glb_is_rejected_without_scene_mutation() {
+        let state = fresh();
+        let path = std::env::temp_dir().join(format!("header-only-{}.glb", std::process::id()));
+        std::fs::write(
+            &path,
+            [
+                b"glTF".as_slice(),
+                &2u32.to_le_bytes(),
+                &12u32.to_le_bytes(),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let before = state.lock().unwrap().scene.objects.len();
+        let result = tool_import(
+            &state,
+            &json!({"path": path.to_string_lossy()}),
+            Some("glb"),
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(result.is_err());
+        assert_eq!(state.lock().unwrap().scene.objects.len(), before);
+    }
+
+    #[test]
     fn initialize_handshake_returns_server_info() {
         let state = fresh();
         let resp = rpc(
@@ -2033,10 +2315,7 @@ mod tests {
         let state = fresh();
         let resp = rpc(&state, "tools/list", json!({}), 1);
         let tools = resp["result"]["tools"].as_array().unwrap();
-        let names: Vec<&str> = tools
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for required in tool_names() {
             assert!(
                 names.contains(&required),
@@ -2045,7 +2324,11 @@ mod tests {
         }
         // Every tool carries a JSON-Schema inputSchema.
         for t in tools {
-            assert_eq!(t["inputSchema"]["type"], "object", "tool {} lacks inputSchema", t["name"]);
+            assert_eq!(
+                t["inputSchema"]["type"], "object",
+                "tool {} lacks inputSchema",
+                t["name"]
+            );
             assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()));
         }
         assert_eq!(names.len(), tool_names().len(), "unexpected extra tools");
@@ -2060,7 +2343,10 @@ mod tests {
             json!({ "name": "Hero", "kind": "sprite_2d", "asset": "sprites/hero.png", "position": [1.0, 2.0, 0.0] }),
             1,
         );
-        assert!(created.get("error").is_none(), "create_object failed: {created}");
+        assert!(
+            created.get("error").is_none(),
+            "create_object failed: {created}"
+        );
         let result = tool_result(&created);
         let id = result["created"]["id"].as_str().unwrap().to_string();
         assert_eq!(result["created"]["name"], "Hero");
@@ -2115,6 +2401,100 @@ mod tests {
     }
 
     #[test]
+    fn vector_parser_rejects_values_outside_f32_range() {
+        assert!(parse_vec3(&json!([3.5e38, 0.0, 0.0])).is_err());
+        assert!(parse_vec3(&json!([-3.5e38, 0.0, 0.0])).is_err());
+    }
+    #[test]
+    fn generated_id_skips_explicit_object_ids() {
+        let state = fresh();
+        let explicit = call(
+            &state,
+            "create_object",
+            json!({"id":"obj-1", "name":"Explicit"}),
+            1,
+        );
+        assert!(explicit.get("error").is_none());
+        let generated = call(&state, "create_object", json!({"name":"Generated"}), 2);
+        assert_eq!(tool_result(&generated)["created"]["id"], "obj-2");
+    }
+    #[test]
+    fn explicit_object_id_collision_is_rejected_without_duplicate() {
+        let state = fresh();
+        let first = call(&state, "create_object", json!({"id":"custom-id"}), 1);
+        assert!(first.get("error").is_none());
+        let duplicate = call(&state, "create_object", json!({"id":"custom-id"}), 2);
+        assert!(duplicate.get("error").is_some());
+        let listed = tool_result(&call(&state, "list_objects", json!({}), 3));
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["objects"][0]["id"], "custom-id");
+    }
+
+    #[test]
+    fn create_object_rejects_wrong_types_for_optional_strings() {
+        let state = fresh();
+        for (seq, args) in [
+            (1, json!({"id": 17})),
+            (2, json!({"name": 17})),
+            (3, json!({"kind": 17})),
+            (4, json!({"asset": 17})),
+        ] {
+            let response = call(&state, "create_object", args, seq);
+            assert!(
+                response.get("error").is_some(),
+                "expected validation error: {response}"
+            );
+        }
+        let listed = tool_result(&call(&state, "list_objects", json!({}), 5));
+        assert_eq!(
+            listed["count"], 0,
+            "invalid arguments must not mutate the scene"
+        );
+    }
+
+    #[test]
+    fn max_explicit_object_id_exhaustion_returns_error_without_panic() {
+        let state = fresh();
+        let explicit = call(
+            &state,
+            "create_object",
+            json!({"id":"obj-18446744073709551615"}),
+            1,
+        );
+        assert!(
+            explicit.get("error").is_none(),
+            "explicit ID failed: {explicit}"
+        );
+        let generated = call(&state, "create_object", json!({"name":"Generated"}), 2);
+        assert_eq!(
+            generated["error"]["message"],
+            "Generated object ID space exhausted"
+        );
+        let listed = tool_result(&call(&state, "list_objects", json!({}), 3));
+        assert_eq!(listed["count"], 1);
+    }
+    #[test]
+    fn run_lua_reports_max_object_id_exhaustion_without_panicking() {
+        let state = fresh();
+        let explicit = call(
+            &state,
+            "create_object",
+            json!({"id":"obj-18446744073709551615"}),
+            1,
+        );
+        assert!(explicit.get("error").is_none());
+        let ran = call(
+            &state,
+            "run_lua",
+            json!({"code":"create_object(\"Scripted\", \"sprite\", 0, 0, 0)"}),
+            2,
+        );
+        assert!(
+            ran.get("error").is_some(),
+            "ID exhaustion must fail cleanly: {ran}"
+        );
+    }
+    #[test]
     fn move_object_and_set_physics() {
         let state = fresh();
         let created = tool_result(&call(
@@ -2151,10 +2531,123 @@ mod tests {
         let bad_shape = call(
             &state,
             "set_physics",
-            json!({ "id": id, "shape": "torus" }),
+            json!({ "id": id, "enabled": false, "shape": "torus" }),
             4,
         );
         assert!(bad_shape.get("error").is_some());
+        let scene = tool_result(&call(&state, "read_scene", json!({}), 5));
+        let unchanged = &scene["scene"]["objects"][0]["physics"];
+        assert_eq!(unchanged["enabled"], true);
+        assert_eq!(unchanged["shape"], "sphere");
+    }
+
+    #[test]
+    fn move_object_scalar_coordinates_check_f32_range_atomically() {
+        let state = fresh();
+        let created = tool_result(&call(
+            &state,
+            "create_object",
+            json!({ "name": "Scalar", "position": [1.0, 2.0, 3.0] }),
+            1,
+        ));
+        let id = created["created"]["id"].as_str().unwrap().to_string();
+
+        let out_of_range = call(
+            &state,
+            "move_object",
+            json!({ "id": id, "x": 3.5e38, "y": 4.0, "z": 5.0 }),
+            2,
+        );
+        assert!(out_of_range.get("error").is_some());
+        let unchanged = tool_result(&call(&state, "read_scene", json!({}), 3));
+        assert_eq!(
+            unchanged["scene"]["objects"][0]["position"],
+            json!({ "x": 1.0, "y": 2.0, "z": 3.0 })
+        );
+
+        let moved = call(
+            &state,
+            "move_object",
+            json!({ "id": id, "x": 6.0, "y": -7.5, "z": 8.0 }),
+            4,
+        );
+        assert!(moved.get("error").is_none(), "move_object failed: {moved}");
+        assert_eq!(tool_result(&moved)["position"], json!([6.0, -7.5, 8.0]));
+    }
+
+    #[test]
+    fn set_physics_rejects_malformed_optional_field_atomically() {
+        let state = fresh();
+        let created = tool_result(&call(
+            &state,
+            "create_object",
+            json!({ "name": "Ball", "kind": "box_3d" }),
+            1,
+        ));
+        let id = created["created"]["id"].as_str().unwrap().to_string();
+        let initial = call(
+            &state,
+            "set_physics",
+            json!({ "id": id, "enabled": true, "mass_kg": 2.5 }),
+            2,
+        );
+        assert!(initial.get("error").is_none());
+
+        let malformed = call(
+            &state,
+            "set_physics",
+            json!({ "id": id, "enabled": false, "mass_kg": "heavy" }),
+            3,
+        );
+        assert!(malformed.get("error").is_some());
+
+        let scene = tool_result(&call(&state, "read_scene", json!({}), 4));
+        let physics = &scene["scene"]["objects"][0]["physics"];
+        assert_eq!(physics["enabled"], true);
+        assert_eq!(physics["mass_kg"], 2.5);
+    }
+
+    #[test]
+    fn set_physics_expected_mass_guard_is_atomic() {
+        let state = fresh();
+        let created = tool_result(&call(
+            &state,
+            "create_object",
+            json!({ "name": "Ball", "kind": "box_3d" }),
+            1,
+        ));
+        let id = created["created"]["id"].as_str().unwrap().to_string();
+        let initial = call(
+            &state,
+            "set_physics",
+            json!({ "id": id, "enabled": true, "mass_kg": 2.5 }),
+            2,
+        );
+        assert!(initial.get("error").is_none());
+
+        let stale = call(
+            &state,
+            "set_physics",
+            json!({ "id": id, "enabled": false, "mass_kg": 9.0, "expected_mass_kg": 1.0 }),
+            3,
+        );
+        assert!(stale["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stale"));
+        let unchanged = tool_result(&call(&state, "read_scene", json!({}), 4));
+        let physics = &unchanged["scene"]["objects"][0]["physics"];
+        assert_eq!(physics["enabled"], true);
+        assert_eq!(physics["mass_kg"], 2.5);
+
+        let current = call(
+            &state,
+            "set_physics",
+            json!({ "id": id, "mass_kg": 3.0, "expected_mass_kg": 2.5 }),
+            5,
+        );
+        assert!(current.get("error").is_none(), "{current}");
+        assert_eq!(tool_result(&current)["physics"]["mass_kg"], 3.0);
     }
 
     #[test]
@@ -2170,7 +2663,10 @@ mod tests {
             }),
             1,
         );
-        assert!(added.get("error").is_none(), "add_event_row failed: {added}");
+        assert!(
+            added.get("error").is_none(),
+            "add_event_row failed: {added}"
+        );
         let result = tool_result(&added);
         assert_eq!(result["index"], 0);
         assert_eq!(result["event"]["when"], "on_collision");
@@ -2209,7 +2705,12 @@ mod tests {
             "refusal must explain confirmation: {refused}"
         );
         // confirm: false is also refused.
-        let refused2 = call(&state, "delete_object", json!({ "id": id, "confirm": false }), 3);
+        let refused2 = call(
+            &state,
+            "delete_object",
+            json!({ "id": id, "confirm": false }),
+            3,
+        );
         assert!(refused2.get("error").is_some());
 
         // Object still there.
@@ -2217,8 +2718,16 @@ mod tests {
         assert_eq!(listed["count"], 1);
 
         // With confirm: true -> succeeds.
-        let deleted = call(&state, "delete_object", json!({ "id": id, "confirm": true }), 5);
-        assert!(deleted.get("error").is_none(), "confirmed delete failed: {deleted}");
+        let deleted = call(
+            &state,
+            "delete_object",
+            json!({ "id": id, "confirm": true }),
+            5,
+        );
+        assert!(
+            deleted.get("error").is_none(),
+            "confirmed delete failed: {deleted}"
+        );
         assert_eq!(tool_result(&deleted)["deleted"], id);
         let listed = tool_result(&call(&state, "list_objects", json!({}), 6));
         assert_eq!(listed["count"], 0);
@@ -2260,6 +2769,54 @@ mod tests {
 
         let play2 = tool_result(&call(&state, "run_play_test", json!({}), 4));
         assert_eq!(play2["tick"], 4, "default step is 1");
+    }
+
+    #[test]
+    fn run_play_test_returns_error_on_tick_overflow_without_mutating_scene() {
+        let state = fresh();
+        state.lock().unwrap().tick = u64::MAX;
+
+        let simulated = call(&state, "run_play_test", json!({ "steps": 1 }), 1);
+        assert!(
+            simulated.get("error").is_some(),
+            "overflow must be returned as a tool error, got {simulated}"
+        );
+        assert!(simulated["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("overflow"));
+        assert_eq!(state.lock().unwrap().tick, u64::MAX);
+
+        let created = tool_result(&call(
+            &state,
+            "create_object",
+            json!({ "name": "Ball", "kind": "box_3d", "position": [0.0, 10.0, 0.0] }),
+            2,
+        ));
+        let id = created["created"]["id"].as_str().unwrap().to_string();
+        EngineState::attach_physics_stepper(
+            &state,
+            PhysicsStepper(Arc::new(|scene: &mut Scene, _steps: u64| -> bool {
+                scene.objects[0].position.y -= 1.0;
+                true
+            })),
+        );
+
+        let live = call(&state, "run_play_test", json!({ "steps": 1 }), 3);
+        assert!(
+            live.get("error").is_some(),
+            "live overflow must be returned as a tool error, got {live}"
+        );
+        let scene = tool_result(&call(&state, "read_scene", json!({}), 4));
+        let object = scene["scene"]["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|object| object["id"] == id)
+            .unwrap();
+        assert_eq!(object["position"]["y"], json!(10.0));
+        assert_eq!(state.lock().unwrap().tick, u64::MAX);
     }
 
     #[test]
@@ -2312,14 +2869,45 @@ mod tests {
     #[test]
     fn run_play_test_stepper_returning_false_falls_back_to_simulated() {
         let state = fresh();
+        let created = tool_result(&call(
+            &state,
+            "create_object",
+            json!({ "name": "Ball", "kind": "box_3d", "position": [0.0, 10.0, 0.0] }),
+            1,
+        ));
+        let id = created["created"]["id"].as_str().unwrap().to_string();
+        let stepper_id = id.clone();
         EngineState::attach_physics_stepper(
             &state,
-            PhysicsStepper(Arc::new(|_scene: &mut Scene, _steps: u64| -> bool { false })),
+            PhysicsStepper(Arc::new(move |scene: &mut Scene, _steps: u64| -> bool {
+                let ball = scene
+                    .objects
+                    .iter_mut()
+                    .find(|object| object.id == stepper_id)
+                    .unwrap();
+                ball.position.y = -1000.0;
+                false
+            })),
         );
-        let play = tool_result(&call(&state, "run_play_test", json!({ "steps": 2 }), 1));
+        let play = tool_result(&call(&state, "run_play_test", json!({ "steps": 2 }), 2));
         assert_eq!(play["live_physics"], false);
         assert_eq!(play["physics"], "simulated");
         assert_eq!(play["tick"], 2);
+        let returned_ball = play["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|object| object["id"] == id)
+            .unwrap();
+        assert_eq!(returned_ball["position"], json!([0.0, 10.0, 0.0]));
+        let scene = tool_result(&call(&state, "read_scene", json!({}), 3));
+        let live_ball = scene["scene"]["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|object| object["id"] == id)
+            .unwrap();
+        assert_eq!(live_ball["position"]["y"], json!(10.0));
     }
 
     #[test]
@@ -2357,24 +2945,38 @@ mod tests {
     #[test]
     fn snapshot_is_scene_state_not_pixels() {
         let state = fresh();
-        let _ = call(&state, "create_object", json!({ "name": "A", "kind": "sprite_2d" }), 1);
+        let _ = call(
+            &state,
+            "create_object",
+            json!({ "name": "A", "kind": "sprite_2d" }),
+            1,
+        );
         let snap = tool_result(&call(&state, "snapshot", json!({}), 2));
         assert_eq!(snap["format"], "scene-state");
         assert_eq!(snap["object_count"], 1);
         assert!(snap["scene"]["objects"].is_array());
-        assert!(snap["note"]
-            .as_str()
-            .unwrap()
-            .contains("not a pixel screenshot")
-            || snap["note"].as_str().unwrap().contains("NOT a pixel screenshot")
-            || snap["note"].as_str().unwrap().to_lowercase().contains("screenshot"));
+        assert!(
+            snap["note"]
+                .as_str()
+                .unwrap()
+                .contains("not a pixel screenshot")
+                || snap["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("NOT a pixel screenshot")
+                || snap["note"]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase()
+                    .contains("screenshot")
+        );
     }
 
     // --- import fixtures ---
 
     fn tmp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("stanbeyond-mcp-test-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("stanbeyond-mcp-test-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -2400,7 +3002,12 @@ mod tests {
         let dir = tmp_dir("glb");
         let good = write_valid_glb(&dir);
 
-        let ok = call(&state, "import_glb", json!({ "path": good.to_str().unwrap() }), 1);
+        let ok = call(
+            &state,
+            "import_glb",
+            json!({ "path": good.to_str().unwrap() }),
+            1,
+        );
         assert!(ok.get("error").is_none(), "valid GLB rejected: {ok}");
         let result = tool_result(&ok);
         assert_eq!(result["format"], "glb");
@@ -2416,8 +3023,16 @@ mod tests {
         // Bad magic.
         let bad = dir.join("bad.glb");
         std::fs::write(&bad, b"NOPE-not-a-glb-file-at-all").unwrap();
-        let rejected = call(&state, "import_glb", json!({ "path": bad.to_str().unwrap() }), 3);
-        assert!(rejected.get("error").is_some(), "bad-magic GLB was accepted");
+        let rejected = call(
+            &state,
+            "import_glb",
+            json!({ "path": bad.to_str().unwrap() }),
+            3,
+        );
+        assert!(
+            rejected.get("error").is_some(),
+            "bad-magic GLB was accepted"
+        );
         assert!(rejected["error"]["message"]
             .as_str()
             .unwrap()
@@ -2426,8 +3041,16 @@ mod tests {
         // Truncated file.
         let short = dir.join("short.glb");
         std::fs::write(&short, b"glTF").unwrap();
-        let rejected = call(&state, "import_glb", json!({ "path": short.to_str().unwrap() }), 4);
-        assert!(rejected.get("error").is_some(), "truncated GLB was accepted");
+        let rejected = call(
+            &state,
+            "import_glb",
+            json!({ "path": short.to_str().unwrap() }),
+            4,
+        );
+        assert!(
+            rejected.get("error").is_some(),
+            "truncated GLB was accepted"
+        );
 
         // Missing file.
         let missing = call(
@@ -2447,7 +3070,10 @@ mod tests {
             json!({ "path": obj_path.to_str().unwrap() }),
             6,
         );
-        assert!(wrong_ext.get("error").is_some(), ".obj passed to import_glb was accepted");
+        assert!(
+            wrong_ext.get("error").is_some(),
+            ".obj passed to import_glb was accepted"
+        );
 
         // Still exactly one object: all rejections added nothing.
         let listed = tool_result(&call(&state, "list_objects", json!({}), 7));
@@ -2462,37 +3088,71 @@ mod tests {
         // Valid .gltf JSON.
         let gltf = dir.join("scene.gltf");
         std::fs::write(&gltf, r#"{"asset": {"version": "2.0"}, "scenes": []}"#).unwrap();
-        let ok = call(&state, "import_model", json!({ "path": gltf.to_str().unwrap() }), 1);
+        let ok = call(
+            &state,
+            "import_model",
+            json!({ "path": gltf.to_str().unwrap() }),
+            1,
+        );
         assert!(ok.get("error").is_none(), "valid glTF rejected: {ok}");
         assert_eq!(tool_result(&ok)["format"], "gltf");
 
         // glTF JSON without "asset" is rejected.
         let bad_gltf = dir.join("bad.gltf");
         std::fs::write(&bad_gltf, r#"{"scenes": []}"#).unwrap();
-        let rejected = call(&state, "import_model", json!({ "path": bad_gltf.to_str().unwrap() }), 2);
-        assert!(rejected.get("error").is_some(), "asset-less glTF was accepted");
+        let rejected = call(
+            &state,
+            "import_model",
+            json!({ "path": bad_gltf.to_str().unwrap() }),
+            2,
+        );
+        assert!(
+            rejected.get("error").is_some(),
+            "asset-less glTF was accepted"
+        );
 
         // Valid .obj text.
         let obj = dir.join("cube.obj");
         std::fs::write(&obj, "o Cube\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
-        let ok = call(&state, "import_model", json!({ "path": obj.to_str().unwrap() }), 3);
+        let ok = call(
+            &state,
+            "import_model",
+            json!({ "path": obj.to_str().unwrap() }),
+            3,
+        );
         assert!(ok.get("error").is_none(), "valid OBJ rejected: {ok}");
         assert_eq!(tool_result(&ok)["format"], "obj");
 
         // OBJ with no geometry lines is rejected.
         let bad_obj = dir.join("empty.obj");
         std::fs::write(&bad_obj, "# just a comment\n").unwrap();
-        let rejected = call(&state, "import_model", json!({ "path": bad_obj.to_str().unwrap() }), 4);
-        assert!(rejected.get("error").is_some(), "geometry-less OBJ was accepted");
+        let rejected = call(
+            &state,
+            "import_model",
+            json!({ "path": bad_obj.to_str().unwrap() }),
+            4,
+        );
+        assert!(
+            rejected.get("error").is_some(),
+            "geometry-less OBJ was accepted"
+        );
 
         // Unsupported extension.
         let fbx = dir.join("model.fbx");
         std::fs::write(&fbx, b"Kaydara FBX Binary").unwrap();
-        let rejected = call(&state, "import_model", json!({ "path": fbx.to_str().unwrap() }), 5);
+        let rejected = call(
+            &state,
+            "import_model",
+            json!({ "path": fbx.to_str().unwrap() }),
+            5,
+        );
         assert!(rejected.get("error").is_some(), ".fbx was accepted in v0.1");
 
         let listed = tool_result(&call(&state, "list_objects", json!({}), 6));
-        assert_eq!(listed["count"], 2, "only the 2 valid imports should be present");
+        assert_eq!(
+            listed["count"], 2,
+            "only the 2 valid imports should be present"
+        );
     }
 
     #[test]
@@ -2557,7 +3217,10 @@ mod tests {
             .filter_map(|t| t["name"].as_str())
             .collect();
         for required in tool_names() {
-            assert!(names.contains(&required), "HTTP tools/list missing {required}");
+            assert!(
+                names.contains(&required),
+                "HTTP tools/list missing {required}"
+            );
         }
 
         // GET /health.
@@ -2569,6 +3232,68 @@ mod tests {
         stream.read_to_string(&mut raw).unwrap();
         assert!(raw.starts_with("HTTP/1.1 200"), "health status: {raw}");
         assert!(raw.contains("\"status\":\"ok\""), "health body: {raw}");
+    }
+
+    #[test]
+    fn http_notifications_return_empty_accepted_responses() {
+        let state = fresh();
+        let notifications = [
+            serde_json::to_string(&json!({ "jsonrpc": "2.0", "method": "ping" })).unwrap(),
+            serde_json::to_string(&json!([
+                { "jsonrpc": "2.0", "method": "ping" }
+            ]))
+            .unwrap(),
+        ];
+
+        for body in notifications {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let state = Arc::clone(&state);
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                handle_http_connection(&state, stream).unwrap();
+            });
+
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let request = format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            server.join().unwrap();
+
+            let (headers, response_body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("HTTP/1.1 202 Accepted"), "{headers}");
+            assert!(
+                response_body.is_empty(),
+                "notification got a body: {response_body}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_rejects_oversized_content_length_before_reading_body() {
+        let state = fresh();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_http_connection(&state, stream).unwrap();
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            MAX_HTTP_BODY_BYTES + 1
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        server.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 413 Payload Too Large"));
+        assert!(response.contains("Request body too large"));
     }
 
     // --- mod / addon / script tests ---
@@ -2687,7 +3412,10 @@ mod tests {
 
         let native = by_name("Native FX Pack");
         assert_eq!(native["source"], "native");
-        assert_eq!(native["enabled"], false, "native mods are never auto-enabled");
+        assert_eq!(
+            native["enabled"], false,
+            "native mods are never auto-enabled"
+        );
         assert_eq!(native["requires_opt_in"], true);
         assert_eq!(native["sandboxed"], false);
         assert_eq!(native["hot_reloadable"], false);
@@ -2731,13 +3459,11 @@ mod tests {
         state_with_mod_dirs(&state, vec![root.join("mods"), root.join("scripts")]);
 
         // Native without confirm -> refused with JSON-RPC error + warning.
-        let refused = call(
-            &state,
-            "enable_mod",
-            json!({ "name": "Native FX Pack" }),
-            1,
+        let refused = call(&state, "enable_mod", json!({ "name": "Native FX Pack" }), 1);
+        assert!(
+            refused.get("error").is_some(),
+            "native enable w/o confirm must be refused"
         );
-        assert!(refused.get("error").is_some(), "native enable w/o confirm must be refused");
         assert_eq!(refused["error"]["code"], -32602);
         let msg = refused["error"]["message"].as_str().unwrap();
         assert!(msg.contains("Confirmation required"), "{msg}");
@@ -2753,9 +3479,15 @@ mod tests {
         assert!(refused2.get("error").is_some());
 
         // Still disabled.
-        assert_eq!(list_mods(&state, 3)["mods"]
-            .as_array().unwrap().iter()
-            .find(|m| m["name"] == "Native FX Pack").unwrap()["enabled"], false);
+        assert_eq!(
+            list_mods(&state, 3)["mods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == "Native FX Pack")
+                .unwrap()["enabled"],
+            false
+        );
 
         // Native with confirm: true -> enabled, warning in the result.
         let enabled = call(
@@ -2764,10 +3496,16 @@ mod tests {
             json!({ "name": "Native FX Pack", "confirm": true }),
             4,
         );
-        assert!(enabled.get("error").is_none(), "confirmed native enable failed: {enabled}");
+        assert!(
+            enabled.get("error").is_none(),
+            "confirmed native enable failed: {enabled}"
+        );
         let result = tool_result(&enabled);
         assert_eq!(result["enabled"], true);
-        assert!(result["warning"].as_str().unwrap().contains("TRUSTED NATIVE CODE"));
+        assert!(result["warning"]
+            .as_str()
+            .unwrap()
+            .contains("TRUSTED NATIVE CODE"));
         assert!(result["note"].as_str().unwrap().contains("NOT loaded"));
 
         // JSON mod needs no confirm.
@@ -2784,7 +3522,10 @@ mod tests {
             json!({ "name": "Golden Coin Pack" }),
             6,
         );
-        assert!(re_enabled.get("error").is_none(), "JSON enable failed: {re_enabled}");
+        assert!(
+            re_enabled.get("error").is_none(),
+            "JSON enable failed: {re_enabled}"
+        );
         assert_eq!(tool_result(&re_enabled)["enabled"], true);
         assert!(tool_result(&re_enabled).get("warning").is_none());
 
@@ -2805,14 +3546,25 @@ mod tests {
             json!({ "name": "Golden Coin Pack" }),
             1,
         );
-        assert!(disabled.get("error").is_none(), "disable failed: {disabled}");
+        assert!(
+            disabled.get("error").is_none(),
+            "disable failed: {disabled}"
+        );
         assert_eq!(tool_result(&disabled)["enabled"], false);
 
         let listed = list_mods(&state, 2);
-        assert_eq!(listed["enabled_count"], 3, "wasm + lua + basic should stay enabled");
+        assert_eq!(
+            listed["enabled_count"], 3,
+            "wasm + lua + basic should stay enabled"
+        );
 
         // Disabling again reports already_disabled, still fine.
-        let again = call(&state, "disable_mod", json!({ "name": "Golden Coin Pack" }), 3);
+        let again = call(
+            &state,
+            "disable_mod",
+            json!({ "name": "Golden Coin Pack" }),
+            3,
+        );
         assert!(again.get("error").is_none());
         assert_eq!(tool_result(&again)["already_disabled"], true);
 
@@ -2863,8 +3615,16 @@ mod tests {
         let dir = tmp_dir("load");
         let path = write_json_mod_file(&dir);
 
-        let loaded = call(&state, "load_json_mod", json!({ "path": path.to_str().unwrap() }), 1);
-        assert!(loaded.get("error").is_none(), "valid JSON mod rejected: {loaded}");
+        let loaded = call(
+            &state,
+            "load_json_mod",
+            json!({ "path": path.to_str().unwrap() }),
+            1,
+        );
+        assert!(
+            loaded.get("error").is_none(),
+            "valid JSON mod rejected: {loaded}"
+        );
         let result = tool_result(&loaded);
         assert_eq!(result["mod"], "Golden Coin Pack");
         assert_eq!(result["loaded"]["objects"], 1);
@@ -2887,13 +3647,23 @@ mod tests {
         // The loaded mod is now registered and enabled.
         let mods = list_mods(&state, 4);
         assert!(mods["mods"]
-            .as_array().unwrap().iter()
+            .as_array()
+            .unwrap()
+            .iter()
             .any(|m| m["name"] == "Golden Coin Pack" && m["enabled"] == true));
 
         // Loading the same file again collides on the object id: refused,
         // scene unchanged.
-        let again = call(&state, "load_json_mod", json!({ "path": path.to_str().unwrap() }), 5);
-        assert!(again.get("error").is_some(), "duplicate-id reload was accepted");
+        let again = call(
+            &state,
+            "load_json_mod",
+            json!({ "path": path.to_str().unwrap() }),
+            5,
+        );
+        assert!(
+            again.get("error").is_some(),
+            "duplicate-id reload was accepted"
+        );
         assert!(again["error"]["message"]
             .as_str()
             .unwrap()
@@ -2916,9 +3686,20 @@ mod tests {
                 "objects": [], "events": []}"#,
         )
         .unwrap();
-        let rejected = call(&state, "load_json_mod", json!({ "path": bad_version.to_str().unwrap() }), 1);
-        assert!(rejected.get("error").is_some(), "incompatible engine version accepted");
-        assert!(rejected["error"]["message"].as_str().unwrap().contains("not compatible"));
+        let rejected = call(
+            &state,
+            "load_json_mod",
+            json!({ "path": bad_version.to_str().unwrap() }),
+            1,
+        );
+        assert!(
+            rejected.get("error").is_some(),
+            "incompatible engine version accepted"
+        );
+        assert!(rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not compatible"));
 
         // JSON mod whose manifest declares source "native".
         let native_src = dir.join("native-src.json");
@@ -2930,14 +3711,30 @@ mod tests {
                 "objects": [], "events": []}"#,
         )
         .unwrap();
-        let rejected = call(&state, "load_json_mod", json!({ "path": native_src.to_str().unwrap() }), 2);
-        assert!(rejected.get("error").is_some(), "native-source JSON mod accepted");
-        assert!(rejected["error"]["message"].as_str().unwrap().contains("source \"json\""));
+        let rejected = call(
+            &state,
+            "load_json_mod",
+            json!({ "path": native_src.to_str().unwrap() }),
+            2,
+        );
+        assert!(
+            rejected.get("error").is_some(),
+            "native-source JSON mod accepted"
+        );
+        assert!(rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("source \"json\""));
 
         // Malformed JSON.
         let malformed = dir.join("malformed.json");
         std::fs::write(&malformed, "{ this is not json").unwrap();
-        let rejected = call(&state, "load_json_mod", json!({ "path": malformed.to_str().unwrap() }), 3);
+        let rejected = call(
+            &state,
+            "load_json_mod",
+            json!({ "path": malformed.to_str().unwrap() }),
+            3,
+        );
         assert!(rejected.get("error").is_some(), "malformed JSON accepted");
 
         // Missing file.
@@ -2966,9 +3763,20 @@ mod tests {
                 "events": []}"#,
         )
         .unwrap();
-        let rejected = call(&state, "load_json_mod", json!({ "path": bad_material.to_str().unwrap() }), 5);
-        assert!(rejected.get("error").is_some(), "non-object material accepted");
-        assert!(rejected["error"]["message"].as_str().unwrap().contains("material"));
+        let rejected = call(
+            &state,
+            "load_json_mod",
+            json!({ "path": bad_material.to_str().unwrap() }),
+            5,
+        );
+        assert!(
+            rejected.get("error").is_some(),
+            "non-object material accepted"
+        );
+        assert!(rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("material"));
 
         // Nothing was applied by any rejection.
         let listed = tool_result(&call(&state, "list_objects", json!({}), 6));
@@ -2998,7 +3806,9 @@ mod tests {
         let rescanned = tool_result(&call(&state, "list_mods", json!({ "rescan": true }), 3));
         assert_eq!(rescanned["count"], 6, "rescanned: {rescanned}");
         assert!(rescanned["mods"]
-            .as_array().unwrap().iter()
+            .as_array()
+            .unwrap()
+            .iter()
             .any(|m| m["name"] == "Late Pack" && m["kind"] == "addon"));
     }
 
@@ -3046,7 +3856,10 @@ mod tests {
             json!({ "path": pack_path.to_str().unwrap() }),
             1,
         );
-        assert!(installed.get("error").is_none(), "install failed: {installed}");
+        assert!(
+            installed.get("error").is_none(),
+            "install failed: {installed}"
+        );
         let result = tool_result(&installed);
         assert_eq!(result["installed"]["name"], "Golden Coin Pack");
         assert_eq!(result["installed"]["source"], "json");
@@ -3057,13 +3870,18 @@ mod tests {
 
         // Files really landed on disk under mods/<sanitized name>/.
         let install_dir = std::path::PathBuf::from(result["installed"]["path"].as_str().unwrap());
-        assert!(install_dir.join("manifest.json").exists(), "{install_dir:?}");
+        assert!(
+            install_dir.join("manifest.json").exists(),
+            "{install_dir:?}"
+        );
         assert!(install_dir.join("assets/coin.png").exists());
 
         // list_mods sees the installed pack.
         let listed = list_mods(&state, 2);
         assert!(listed["mods"]
-            .as_array().unwrap().iter()
+            .as_array()
+            .unwrap()
+            .iter()
             .any(|m| m["name"] == "Golden Coin Pack"));
 
         // Second install without confirm is refused (no overwrite).
@@ -3073,7 +3891,10 @@ mod tests {
             json!({ "path": pack_path.to_str().unwrap() }),
             3,
         );
-        assert!(refused.get("error").is_some(), "overwrite without confirm was allowed");
+        assert!(
+            refused.get("error").is_some(),
+            "overwrite without confirm was allowed"
+        );
         assert!(refused["error"]["message"]
             .as_str()
             .unwrap()
@@ -3086,30 +3907,39 @@ mod tests {
             json!({ "path": pack_path.to_str().unwrap(), "confirm": true }),
             4,
         );
-        assert!(again.get("error").is_none(), "confirmed overwrite failed: {again}");
+        assert!(
+            again.get("error").is_none(),
+            "confirmed overwrite failed: {again}"
+        );
         assert_eq!(tool_result(&again)["overwritten"], true);
     }
 
     #[test]
     fn mods_install_pack_from_base64() {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
         let state = fresh();
         let root = tmp_dir("pack-b64");
         state_with_mod_dirs(&state, vec![root.join("mods")]);
 
         let bytes = pack_bytes(coin_pack_manifest(), &[("readme.txt", b"hi")]);
         let b64 = STANDARD.encode(&bytes);
-        let installed = call(
-            &state,
-            "install_mod_pack",
-            json!({ "base64": b64 }),
-            1,
+        let installed = call(&state, "install_mod_pack", json!({ "base64": b64 }), 1);
+        assert!(
+            installed.get("error").is_none(),
+            "base64 install failed: {installed}"
         );
-        assert!(installed.get("error").is_none(), "base64 install failed: {installed}");
-        assert_eq!(tool_result(&installed)["installed"]["name"], "Golden Coin Pack");
+        assert_eq!(
+            tool_result(&installed)["installed"]["name"],
+            "Golden Coin Pack"
+        );
 
         // Invalid base64 is rejected.
-        let bad = call(&state, "install_mod_pack", json!({ "base64": "!!!not-base64!!!" }), 2);
+        let bad = call(
+            &state,
+            "install_mod_pack",
+            json!({ "base64": "!!!not-base64!!!" }),
+            2,
+        );
         assert!(bad.get("error").is_some());
 
         // Exactly one of path/base64.
@@ -3138,7 +3968,10 @@ mod tests {
             1,
         );
         assert!(not_zip.get("error").is_some(), "non-zip bytes accepted");
-        assert!(not_zip["error"]["message"].as_str().unwrap().contains("zip magic"));
+        assert!(not_zip["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("zip magic"));
 
         // Zip with no root manifest.
         let no_manifest = pack_bytes(
@@ -3155,14 +3988,17 @@ mod tests {
             zip.finish().unwrap();
         }
         let _ = no_manifest;
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
         let rejected = call(
             &state,
             "install_mod_pack",
             json!({ "base64": STANDARD.encode(buf.into_inner()) }),
             2,
         );
-        assert!(rejected.get("error").is_some(), "manifest-less pack accepted");
+        assert!(
+            rejected.get("error").is_some(),
+            "manifest-less pack accepted"
+        );
         assert!(rejected["error"]["message"]
             .as_str()
             .unwrap()
@@ -3180,7 +4016,10 @@ mod tests {
             json!({ "base64": STANDARD.encode(&bad_version) }),
             3,
         );
-        assert!(rejected.get("error").is_some(), "incompatible pack accepted");
+        assert!(
+            rejected.get("error").is_some(),
+            "incompatible pack accepted"
+        );
         assert!(rejected["error"]["message"]
             .as_str()
             .unwrap()
@@ -3199,7 +4038,10 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("traversal"));
-        assert!(!root.join("evil.txt").exists(), "traversal file escaped the install dir");
+        assert!(
+            !root.join("evil.txt").exists(),
+            "traversal file escaped the install dir"
+        );
 
         // Missing pack file.
         let missing = call(
@@ -3235,7 +4077,10 @@ mod tests {
             json!({ "path": pack_path.to_str().unwrap() }),
             1,
         );
-        assert!(installed.get("error").is_none(), "native pack install failed: {installed}");
+        assert!(
+            installed.get("error").is_none(),
+            "native pack install failed: {installed}"
+        );
         let result = tool_result(&installed);
         assert_eq!(result["installed"]["source"], "native");
         assert_eq!(
@@ -3266,10 +4111,7 @@ mod tests {
         let state = fresh();
         let resp = rpc(&state, "tools/list", json!({}), 1);
         let tools = resp["result"]["tools"].as_array().unwrap();
-        let names: Vec<&str> = tools
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for required in [
             "get_basic_reference",
             "get_lua_reference",
@@ -3290,7 +4132,10 @@ mod tests {
     fn get_basic_reference_returns_reference_with_source_header() {
         let state = fresh();
         let resp = call(&state, "get_basic_reference", json!({}), 1);
-        assert!(resp.get("error").is_none(), "get_basic_reference failed: {resp}");
+        assert!(
+            resp.get("error").is_none(),
+            "get_basic_reference failed: {resp}"
+        );
         let result = tool_result(&resp);
         assert!(result["source"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(result["fallback"].is_boolean());
@@ -3315,7 +4160,10 @@ mod tests {
     fn get_glb_workflow_mentions_datasets_and_tools() {
         let state = fresh();
         let resp = call(&state, "get_glb_workflow", json!({}), 1);
-        assert!(resp.get("error").is_none(), "get_glb_workflow failed: {resp}");
+        assert!(
+            resp.get("error").is_none(),
+            "get_glb_workflow failed: {resp}"
+        );
         let result = tool_result(&resp);
         let workflow = result["workflow"].as_str().unwrap();
         for needle in [
@@ -3345,10 +4193,7 @@ mod tests {
         let resp = rpc(&state, "tools/list", json!({}), 1);
         let tools = resp["result"]["tools"].as_array().unwrap();
         let desc = |name: &str| {
-            tools
-                .iter()
-                .find(|t| t["name"] == name)
-                .unwrap()["description"]
+            tools.iter().find(|t| t["name"] == name).unwrap()["description"]
                 .as_str()
                 .unwrap()
                 .to_string()
@@ -3380,7 +4225,10 @@ mod tests {
     fn get_lua_reference_returns_reference_with_source_header() {
         let state = fresh();
         let resp = call(&state, "get_lua_reference", json!({}), 1);
-        assert!(resp.get("error").is_none(), "get_lua_reference failed: {resp}");
+        assert!(
+            resp.get("error").is_none(),
+            "get_lua_reference failed: {resp}"
+        );
         let result = tool_result(&resp);
         assert!(result["source"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(result["fallback"].is_boolean());
@@ -3436,10 +4284,7 @@ mod tests {
         let resp = rpc(&state, "tools/list", json!({}), 2);
         let tools = resp["result"]["tools"].as_array().unwrap();
         let desc = |name: &str| {
-            tools
-                .iter()
-                .find(|t| t["name"] == name)
-                .unwrap()["description"]
+            tools.iter().find(|t| t["name"] == name).unwrap()["description"]
                 .as_str()
                 .unwrap()
                 .to_string()
@@ -3457,6 +4302,17 @@ mod tests {
                 desc(name).contains("Lua"),
                 "{name} description does not mention Lua: {}",
                 desc(name)
+            );
+        }
+        for name in ["run_lua", "run_basic"] {
+            let description = desc(name);
+            assert!(
+                description.contains("5,000,000 VM"),
+                "{name} description omits the instruction budget: {description}"
+            );
+            assert!(
+                description.contains("64 MiB"),
+                "{name} description omits the memory cap: {description}"
             );
         }
     }
@@ -3509,10 +4365,18 @@ mod tests {
         );
 
         // Not Lua at all.
-        let bad = call(&state, "run_lua", json!({ "code": "this is not lua !!!" }), 2);
+        let bad = call(
+            &state,
+            "run_lua",
+            json!({ "code": "this is not lua !!!" }),
+            2,
+        );
         assert!(bad.get("error").is_some(), "bad Lua was accepted");
         assert!(
-            bad["error"]["message"].as_str().unwrap().contains("Lua error"),
+            bad["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Lua error"),
             "message: {}",
             bad["error"]["message"]
         );
@@ -3576,6 +4440,37 @@ mod tests {
     }
 
     #[test]
+    fn run_lua_duplicate_id_repair_preserves_existing_event_targets() {
+        let state = fresh();
+        let created = tool_result(&call(
+            &state,
+            "create_object",
+            json!({ "name": "Original", "kind": "sprite_2d" }),
+            1,
+        ));
+        assert_eq!(created["created"]["id"], "obj-1");
+        let mut event = EventRow::new("on_collision", "always", "destroy_object");
+        event.action_target = Some("obj-1".to_string());
+        state.lock().unwrap().scene.events.push(event);
+
+        let ran = call(
+            &state,
+            "run_lua",
+            json!({ "code": "create_object(\"Scripted\", \"sprite\", 0, 0, 0)" }),
+            2,
+        );
+        assert!(ran.get("error").is_none(), "run_lua failed: {ran}");
+        let state = state.lock().unwrap();
+        assert_eq!(state.scene.objects[0].id, "obj-1");
+        assert_eq!(state.scene.objects[1].id, "obj-2");
+        assert_eq!(
+            state.scene.events[0].action_target.as_deref(),
+            Some("obj-1"),
+            "the pre-existing row must still target the original object"
+        );
+    }
+
+    #[test]
     fn run_basic_executes_end_to_end() {
         let state = fresh();
         let ran = call(
@@ -3617,7 +4512,10 @@ mod tests {
         );
         assert!(bad.get("error").is_some(), "unclosed IF accepted");
         assert!(
-            bad["error"]["message"].as_str().unwrap().contains("Basic error"),
+            bad["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Basic error"),
             "message: {}",
             bad["error"]["message"]
         );
@@ -3657,7 +4555,10 @@ mod tests {
             json!({ "name": "hero-spawner", "language": "basic", "code": "CREATE SPRITE \"Hero\"\nMOVE \"Hero\", 1, 2" }),
             2,
         );
-        assert!(stored2.get("error").is_none(), "good Basic rejected: {stored2}");
+        assert!(
+            stored2.get("error").is_none(),
+            "good Basic rejected: {stored2}"
+        );
         assert_eq!(tool_result(&stored2)["script_count"], 2);
 
         // Stored scripts are NOT executed against the live scene.
@@ -3673,7 +4574,10 @@ mod tests {
         );
         assert!(bad_lua.get("error").is_some(), "bad Lua accepted");
         assert!(
-            bad_lua["error"]["message"].as_str().unwrap().contains("Lua error"),
+            bad_lua["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Lua error"),
             "message: {}",
             bad_lua["error"]["message"]
         );
@@ -3687,7 +4591,10 @@ mod tests {
         );
         assert!(bad_basic.get("error").is_some(), "bad Basic accepted");
         assert!(
-            bad_basic["error"]["message"].as_str().unwrap().contains("Basic error"),
+            bad_basic["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Basic error"),
             "message: {}",
             bad_basic["error"]["message"]
         );
@@ -3699,7 +4606,10 @@ mod tests {
             json!({ "name": "x", "language": "python", "code": "print(1)" }),
             6,
         );
-        assert!(bad_lang.get("error").is_some(), "python accepted as a language");
+        assert!(
+            bad_lang.get("error").is_some(),
+            "python accepted as a language"
+        );
 
         // Duplicate name rejected (no overwrite).
         let dup = call(
@@ -3710,7 +4620,10 @@ mod tests {
         );
         assert!(dup.get("error").is_some(), "duplicate name accepted");
         assert!(
-            dup["error"]["message"].as_str().unwrap().contains("already stored"),
+            dup["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("already stored"),
             "message: {}",
             dup["error"]["message"]
         );
@@ -3738,7 +4651,10 @@ mod tests {
             json!({ "name": "upper", "language": "Lua", "code": "print(1)" }),
             10,
         );
-        assert!(upper.get("error").is_none(), "capitalised Lua rejected: {upper}");
+        assert!(
+            upper.get("error").is_none(),
+            "capitalised Lua rejected: {upper}"
+        );
         assert_eq!(tool_result(&upper)["script_count"], 3);
     }
 
@@ -3785,7 +4701,11 @@ mod tests {
         assert_eq!(result["active_profile"], "Default");
         // Bindings per action for the active profile: jump has Space.
         let jump = &result["bindings_by_action"]["jump"];
-        assert!(jump.as_array().unwrap().iter().any(|b| b["input"] == json!({"key": "Space"})));
+        assert!(jump
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["input"] == json!({"key": "Space"})));
     }
 
     #[test]
@@ -3815,7 +4735,10 @@ mod tests {
             json!({ "action": "interact", "input": "Q" }),
             2,
         );
-        assert!(bound2.get("error").is_none(), "string-form bind failed: {bound2}");
+        assert!(
+            bound2.get("error").is_none(),
+            "string-form bind failed: {bound2}"
+        );
         assert!(bindings_of(&tool_result(&bound2))
             .iter()
             .any(|(i, _)| *i == json!({"key": "Q"})));
@@ -3918,7 +4841,35 @@ mod tests {
             json!({ "action": "jump", "input": { "key": "K" }, "device_id": "mouse-0" }),
             7,
         );
-        assert!(mismatch.get("error").is_some(), "device/input mismatch accepted");
+        assert!(
+            mismatch.get("error").is_some(),
+            "device/input mismatch accepted"
+        );
+
+        // Present optional values must have their declared JSON types.
+        let malformed_device = call(
+            &state,
+            "bind_action",
+            json!({ "action": "jump", "input": { "key": "K" }, "device_id": 17 }),
+            10,
+        );
+        assert!(malformed_device.get("error").is_some());
+        assert!(malformed_device["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("device_id"));
+
+        let malformed_replace = call(
+            &state,
+            "bind_action",
+            json!({ "action": "jump", "input": { "key": "K" }, "replace": "true" }),
+            11,
+        );
+        assert!(malformed_replace.get("error").is_some());
+        assert!(malformed_replace["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("replace"));
 
         // Missing input entirely.
         let missing = call(&state, "bind_action", json!({ "action": "jump" }), 8);
@@ -3926,7 +4877,7 @@ mod tests {
 
         // Nothing was applied by any rejection: jump still has exactly
         // its 3 default bindings.
-        let got = tool_result(&call(&state, "get_bindings", json!({}), 9));
+        let got = tool_result(&call(&state, "get_bindings", json!({}), 12));
         let jump_count = got["profile"]["bindings"]
             .as_array()
             .unwrap()
@@ -3946,7 +4897,10 @@ mod tests {
             json!({ "action": "jump", "input": { "key": "J" }, "replace": true }),
             1,
         );
-        assert!(remapped.get("error").is_none(), "replace failed: {remapped}");
+        assert!(
+            remapped.get("error").is_none(),
+            "replace failed: {remapped}"
+        );
         let result = tool_result(&remapped);
         assert_eq!(result["replaced"], true);
         assert_eq!(
@@ -3973,7 +4927,10 @@ mod tests {
             json!({ "action": "pause", "input": { "key": "Escape" }, "device_id": "keyboard-0", "replace": true }),
             3,
         );
-        assert!(remapped2.get("error").is_none(), "device replace failed: {remapped2}");
+        assert!(
+            remapped2.get("error").is_none(),
+            "device replace failed: {remapped2}"
+        );
         assert_eq!(
             bindings_of(&tool_result(&remapped2)),
             vec![(json!({"key": "Escape"}), Some("keyboard-0".to_string()))]

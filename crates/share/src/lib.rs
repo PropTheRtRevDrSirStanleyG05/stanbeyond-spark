@@ -195,7 +195,11 @@ impl ShareConfig {
     pub fn export_dir(&self) -> PathBuf {
         match &self.export_dir {
             Some(d) => d.clone(),
-            None => self.workspace_root.join("packaging").join("dist").join("html"),
+            None => self
+                .workspace_root
+                .join("packaging")
+                .join("dist")
+                .join("html"),
         }
     }
 
@@ -239,7 +243,9 @@ pub fn default_key_path() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".config").join("stanbeyond-spark").join("itch.key")
+    home.join(".config")
+        .join("stanbeyond-spark")
+        .join("itch.key")
 }
 
 /// Is there a (non-empty) API key in the slot? Never returns the key.
@@ -321,12 +327,18 @@ mod tests {
         let msg = err.to_string();
         let expected = missing_key_message(&cfg.key_path());
         assert_eq!(msg, expected, "missing-key message must be exact");
-        assert!(msg.contains(ITCH_API_KEYS_URL), "must name the API-keys page");
+        assert!(
+            msg.contains(ITCH_API_KEYS_URL),
+            "must name the API-keys page"
+        );
         assert!(
             msg.contains(&cfg.key_path().display().to_string()),
             "must name the key-slot path"
         );
-        assert!(msg.contains(BUTLER_INSTALL_URL), "must also name the butler install");
+        assert!(
+            msg.contains(BUTLER_INSTALL_URL),
+            "must also name the butler install"
+        );
     }
 
     #[test]
@@ -350,7 +362,10 @@ mod tests {
         assert_eq!(read_api_key(&cfg).unwrap(), "test-key-abc-123");
         assert!(key_present(&cfg));
         // No error path in this crate ever contains the key value.
-        let redacted = redact_secret("butler failed: key test-key-abc-123 rejected", "test-key-abc-123");
+        let redacted = redact_secret(
+            "butler failed: key test-key-abc-123 rejected",
+            "test-key-abc-123",
+        );
         assert!(!redacted.contains("test-key-abc-123"));
         assert!(redacted.contains("[REDACTED]"));
     }
@@ -365,7 +380,10 @@ mod tests {
     #[test]
     fn itch_target_needs_a_user_and_defaults_project_to_name() {
         let (_d, cfg) = tmp_config();
-        assert!(matches!(cfg.itch_target(), Err(ShareError::InvalidConfig(_))));
+        assert!(matches!(
+            cfg.itch_target(),
+            Err(ShareError::InvalidConfig(_))
+        ));
         let cfg = cfg.with_itch("stanley", "");
         // Empty explicit project falls back to the project name.
         assert_eq!(cfg.itch_target().unwrap(), "stanley/my-game");
@@ -382,7 +400,13 @@ mod tests {
     #[test]
     fn export_dir_and_script_default_under_workspace_root() {
         let cfg = ShareConfig::new("/some/ws", "g");
-        assert_eq!(cfg.export_dir(), PathBuf::from("/some/ws/packaging/dist/html"));
-        assert_eq!(cfg.html_script(), PathBuf::from("/some/ws/packaging/html-wasm.sh"));
+        assert_eq!(
+            cfg.export_dir(),
+            PathBuf::from("/some/ws/packaging/dist/html")
+        );
+        assert_eq!(
+            cfg.html_script(),
+            PathBuf::from("/some/ws/packaging/html-wasm.sh")
+        );
     }
 }

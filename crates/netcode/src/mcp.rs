@@ -77,7 +77,9 @@ mod tests {
             assert!(tool.input_schema_json.contains("\"properties\""));
         }
         // The join tool requires its address; the others require nothing.
-        assert!(tools[1].input_schema_json.contains("\"required\":[\"address\"]"));
+        assert!(tools[1]
+            .input_schema_json
+            .contains("\"required\":[\"address\"]"));
         assert!(tools[2].input_schema_json.contains("\"required\":[]"));
     }
 }

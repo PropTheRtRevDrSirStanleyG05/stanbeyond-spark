@@ -140,10 +140,16 @@ pub struct StyledRun {
 
 impl StyledRun {
     pub fn plain(text: impl Into<String>) -> Self {
-        Self { text: text.into(), style: TextStyle::default() }
+        Self {
+            text: text.into(),
+            style: TextStyle::default(),
+        }
     }
     pub fn styled(text: impl Into<String>, style: TextStyle) -> Self {
-        Self { text: text.into(), style }
+        Self {
+            text: text.into(),
+            style,
+        }
     }
 }
 
@@ -157,7 +163,9 @@ pub struct StyledText {
 
 impl StyledText {
     pub fn plain(text: impl Into<String>) -> Self {
-        Self { runs: vec![StyledRun::plain(text)] }
+        Self {
+            runs: vec![StyledRun::plain(text)],
+        }
     }
     pub fn from_runs(runs: Vec<StyledRun>) -> Self {
         Self { runs }
@@ -179,7 +187,9 @@ impl StyledText {
 pub fn styled_from_dialogue_text(text: &str, speaker_color: Rgba) -> StyledText {
     let mut style = TextStyle::default();
     style.color = speaker_color;
-    StyledText { runs: vec![StyledRun::styled(text, style)] }
+    StyledText {
+        runs: vec![StyledRun::styled(text, style)],
+    }
 }
 
 // ------------------------------------------------------------ fonts
@@ -200,7 +210,15 @@ impl FontFormat {
         } else if lower.ends_with(".otf") {
             Ok(FontFormat::Otf)
         } else {
-            Err(RichTextError::UnsupportedFormat(file_name.to_string(), file_name.to_string()))
+            let format = std::path::Path::new(file_name)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(|extension| format!(".{}", extension.to_ascii_lowercase()))
+                .unwrap_or_else(|| "(none)".to_string());
+            Err(RichTextError::UnsupportedFormat(
+                file_name.to_string(),
+                format,
+            ))
         }
     }
 }
@@ -267,7 +285,16 @@ impl FontRegistry {
     /// Duplicate ids replace the previous entry.
     pub fn register(&mut self, import: FontImport) -> Result<(), RichTextError> {
         if !import.file_name.is_empty() {
-            FontFormat::from_file_name(&import.file_name)?;
+            let inferred = FontFormat::from_file_name(&import.file_name)?;
+            if inferred != import.format {
+                return Err(RichTextError::UnsupportedFormat(
+                    import.file_name,
+                    format!(
+                        "declared {:?}, filename implies {:?}",
+                        import.format, inferred
+                    ),
+                ));
+            }
         }
         if let Some(existing) = self.fonts.iter_mut().find(|f| f.id == import.id) {
             *existing = import;
@@ -280,13 +307,27 @@ impl FontRegistry {
     /// Exact variant preferred; falls back to the family's regular
     /// face; with `allow_system_fallback` the system fallback is
     /// returned last. Otherwise a missing family is an error.
-    pub fn resolve(&self, family: &str, bold: bool, italic: bool, allow_system_fallback: bool) -> Result<&FontImport, RichTextError> {
+    pub fn resolve(
+        &self,
+        family: &str,
+        bold: bool,
+        italic: bool,
+        allow_system_fallback: bool,
+    ) -> Result<&FontImport, RichTextError> {
         // Exact variant.
-        if let Some(f) = self.fonts.iter().find(|f| f.family == family && f.bold == bold && f.italic == italic) {
+        if let Some(f) = self
+            .fonts
+            .iter()
+            .find(|f| f.family == family && f.bold == bold && f.italic == italic)
+        {
             return Ok(f);
         }
         // Regular face of the same family.
-        if let Some(f) = self.fonts.iter().find(|f| f.family == family) {
+        if let Some(f) = self
+            .fonts
+            .iter()
+            .find(|f| f.family == family && !f.bold && !f.italic)
+        {
             return Ok(f);
         }
         if allow_system_fallback {
@@ -294,7 +335,10 @@ impl FontRegistry {
                 return Ok(f);
             }
         }
-        Err(RichTextError::FontNotFound(family.to_string(), family.to_string()))
+        Err(RichTextError::FontNotFound(
+            family.to_string(),
+            family.to_string(),
+        ))
     }
     pub fn families(&self) -> Vec<String> {
         let mut out: Vec<String> = self.fonts.iter().map(|f| f.family.clone()).collect();
@@ -302,9 +346,25 @@ impl FontRegistry {
         out.dedup();
         out
     }
+    /// Every licence associated with a family, retaining multiple same-family faces.
+    pub fn grouped_licences(&self) -> HashMap<String, Vec<String>> {
+        let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+        for font in &self.fonts {
+            let licences = grouped.entry(font.family.clone()).or_default();
+            if !licences.contains(&font.licence) {
+                licences.push(font.licence.clone());
+            }
+        }
+        grouped
+    }
+
     /// Licence strings for every registered font (editor "credits" view).
+    /// Kept for compatibility; for families with multiple licences, the last wins.
     pub fn licences(&self) -> HashMap<String, String> {
-        self.fonts.iter().map(|f| (f.family.clone(), f.licence.clone())).collect()
+        self.fonts
+            .iter()
+            .map(|f| (f.family.clone(), f.licence.clone()))
+            .collect()
     }
 }
 
@@ -360,11 +420,13 @@ pub fn layout(text: &StyledText, max_width_px: f32) -> Vec<LaidOutLine> {
         tokens.push(Token::Word(cur));
     }
 
-    let word_width = |w: &[(char, TextStyle)]| -> f32 {
-        w.iter().map(|(_, s)| s.char_advance_px()).sum()
-    };
+    let word_width =
+        |w: &[(char, TextStyle)]| -> f32 { w.iter().map(|(_, s)| s.char_advance_px()).sum() };
     let space_width = |segments: &[(String, TextStyle)]| -> f32 {
-        segments.last().map(|(_, s)| s.char_advance_px()).unwrap_or_else(|| TextStyle::default().char_advance_px())
+        segments
+            .last()
+            .map(|(_, s)| s.char_advance_px())
+            .unwrap_or_else(|| TextStyle::default().char_advance_px())
     };
     // One line under construction: (text, style) segments + width + max font.
     struct Line {
@@ -374,7 +436,11 @@ pub fn layout(text: &StyledText, max_width_px: f32) -> Vec<LaidOutLine> {
     }
     impl Line {
         fn new() -> Self {
-            Self { segments: Vec::new(), width: 0.0, max_font: 0.0 }
+            Self {
+                segments: Vec::new(),
+                width: 0.0,
+                max_font: 0.0,
+            }
         }
         fn is_empty(&self) -> bool {
             self.segments.is_empty()
@@ -396,7 +462,11 @@ pub fn layout(text: &StyledText, max_width_px: f32) -> Vec<LaidOutLine> {
             if self.is_empty() {
                 return;
             }
-            let style = self.segments.last().map(|(_, s)| s.clone()).unwrap_or_default();
+            let style = self
+                .segments
+                .last()
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default();
             let w = style.char_advance_px();
             self.segments.push((" ".to_string(), style));
             self.width += w;
@@ -411,7 +481,11 @@ pub fn layout(text: &StyledText, max_width_px: f32) -> Vec<LaidOutLine> {
             LaidOutLine {
                 text: text.trim_end().to_string(),
                 width_px: self.width,
-                height_px: if self.max_font > 0.0 { self.max_font * 1.2 } else { 0.0 },
+                height_px: if self.max_font > 0.0 {
+                    self.max_font * 1.2
+                } else {
+                    0.0
+                },
                 runs,
             }
         }
@@ -428,7 +502,11 @@ pub fn layout(text: &StyledText, max_width_px: f32) -> Vec<LaidOutLine> {
                 let w = word_width(&word);
                 if w <= max_w {
                     // Normal word: wrap to a new line if it does not fit.
-                    let sep = if line.is_empty() { 0.0 } else { space_width(&line.segments) };
+                    let sep = if line.is_empty() {
+                        0.0
+                    } else {
+                        space_width(&line.segments)
+                    };
                     if !line.is_empty() && line.width + sep + w > max_w {
                         lines.push(std::mem::replace(&mut line, Line::new()).finish());
                     }
@@ -442,7 +520,11 @@ pub fn layout(text: &StyledText, max_width_px: f32) -> Vec<LaidOutLine> {
                     let mut first_chunk = true;
                     loop {
                         // Space before the word's first chunk only.
-                        let sep = if first_chunk && !line.is_empty() { space_width(&line.segments) } else { 0.0 };
+                        let sep = if first_chunk && !line.is_empty() {
+                            space_width(&line.segments)
+                        } else {
+                            0.0
+                        };
                         let avail = max_w - line.width - sep;
                         let mut take = 0usize;
                         let mut acc = 0.0f32;
@@ -485,7 +567,12 @@ pub fn layout(text: &StyledText, max_width_px: f32) -> Vec<LaidOutLine> {
     }
     lines.push(line.finish());
     if lines.is_empty() {
-        lines.push(LaidOutLine { text: String::new(), width_px: 0.0, height_px: 0.0, runs: Vec::new() });
+        lines.push(LaidOutLine {
+            text: String::new(),
+            width_px: 0.0,
+            height_px: 0.0,
+            runs: Vec::new(),
+        });
     }
     lines
 }
@@ -501,8 +588,15 @@ mod tests {
         style.italic = true;
         style.font_size_px = 24.0;
         style.color = Rgba::YELLOW;
-        style.outline = Some(Outline { width_px: 2.0, color: Rgba::BLACK });
-        style.shadow = Some(Shadow { offset_x_px: 2.0, offset_y_px: 2.0, color: Rgba::BLACK });
+        style.outline = Some(Outline {
+            width_px: 2.0,
+            color: Rgba::BLACK,
+        });
+        style.shadow = Some(Shadow {
+            offset_x_px: 2.0,
+            offset_y_px: 2.0,
+            color: Rgba::BLACK,
+        });
         let text = StyledText {
             runs: vec![
                 StyledRun::styled("Hello ", style.clone()),
@@ -521,10 +615,17 @@ mod tests {
         // max width 60px fits "Hello" (48px) but not "Hello world" (105.6px).
         let text = StyledText::plain("Hello world this is a test");
         let lines = layout(&text, 60.0);
-        assert!(lines.len() >= 4, "expected >=4 lines, got {}: {:?}", lines.len(), lines);
+        assert!(
+            lines.len() >= 4,
+            "expected >=4 lines, got {}: {:?}",
+            lines.len(),
+            lines
+        );
         assert_eq!(lines[0].text, "Hello");
         assert_eq!(lines[1].text, "world");
-        assert!(lines.iter().all(|l| l.width_px <= 60.0 + 1e-4 || l.text.len() == 1));
+        assert!(lines
+            .iter()
+            .all(|l| l.width_px <= 60.0 + 1e-4 || l.text.len() == 1));
         // Full width: one line.
         let one = layout(&text, 1000.0);
         assert_eq!(one.len(), 1);
@@ -537,7 +638,11 @@ mod tests {
         let text = StyledText::plain("supercalifragilistic");
         let lines = layout(&text, 30.0);
         // 9.6px/char -> 3 chars per line (28.8px).
-        assert!(lines.len() >= 6, "long word must hard-break, got {}", lines.len());
+        assert!(
+            lines.len() >= 6,
+            "long word must hard-break, got {}",
+            lines.len()
+        );
         assert_eq!(lines.concat_text(), "supercalifragilistic");
         let nl = StyledText::plain("one\ntwo");
         let lines = layout(&nl, 1000.0);
@@ -553,40 +658,114 @@ mod tests {
     #[test]
     fn outline_and_shadow_params_are_preserved() {
         let mut style = TextStyle::default();
-        style.outline = Some(Outline { width_px: 3.0, color: Rgba::RED });
-        style.shadow = Some(Shadow { offset_x_px: 1.0, offset_y_px: 2.0, color: Rgba::BLACK });
-        let text = StyledText { runs: vec![StyledRun::styled("Hi", style)] };
+        style.outline = Some(Outline {
+            width_px: 3.0,
+            color: Rgba::RED,
+        });
+        style.shadow = Some(Shadow {
+            offset_x_px: 1.0,
+            offset_y_px: 2.0,
+            color: Rgba::BLACK,
+        });
+        let text = StyledText {
+            runs: vec![StyledRun::styled("Hi", style)],
+        };
         let lines = layout(&text, 1000.0);
         assert_eq!(lines.len(), 1);
         let s = &lines[0].runs[0].style;
-        assert_eq!(s.outline, Some(Outline { width_px: 3.0, color: Rgba::RED }));
-        assert_eq!(s.shadow, Some(Shadow { offset_x_px: 1.0, offset_y_px: 2.0, color: Rgba::BLACK }));
+        assert_eq!(
+            s.outline,
+            Some(Outline {
+                width_px: 3.0,
+                color: Rgba::RED
+            })
+        );
+        assert_eq!(
+            s.shadow,
+            Some(Shadow {
+                offset_x_px: 1.0,
+                offset_y_px: 2.0,
+                color: Rgba::BLACK
+            })
+        );
     }
 
     #[test]
     fn missing_font_returns_clean_error() {
         let reg = FontRegistry::new();
-        assert!(matches!(reg.resolve("NoSuchFont", false, false, false), Err(RichTextError::FontNotFound(_, _))));
+        assert!(matches!(
+            reg.resolve("NoSuchFont", false, false, false),
+            Err(RichTextError::FontNotFound(_, _))
+        ));
         // With the system fallback registered, fallback resolves.
         let reg = FontRegistry::with_system_fallback();
-        assert_eq!(reg.resolve("NoSuchFont", false, false, true).unwrap().id, "system-fallback");
+        assert_eq!(
+            reg.resolve("NoSuchFont", false, false, true).unwrap().id,
+            "system-fallback"
+        );
         // But without asking for fallback, still an error.
         assert!(reg.resolve("NoSuchFont", false, false, false).is_err());
     }
 
     #[test]
-    fn register_records_licence_and_rejects_bad_format() {
+    fn missing_variant_does_not_resolve_to_a_differently_styled_face() {
         let mut reg = FontRegistry::new();
-        assert!(reg.register(FontImport {
-            id: "open-sans".into(),
-            family: "Open Sans".into(),
-            file_name: "OpenSans-Regular.ttf".into(),
+        reg.register(FontImport {
+            id: "family-bold".into(),
+            family: "Family".into(),
+            file_name: "Family-Bold.ttf".into(),
             format: FontFormat::Ttf,
             licence: "OFL-1.1".into(),
+            bold: true,
+            italic: false,
+        })
+        .unwrap();
+        assert!(reg.resolve("Family", false, false, false).is_err());
+        let fallback = FontRegistry::with_system_fallback();
+        let selected = fallback.resolve("Family", true, true, true).unwrap();
+        assert!(!selected.bold && !selected.italic);
+    }
+
+    #[test]
+    fn register_records_licence_and_rejects_bad_format() {
+        let mut reg = FontRegistry::new();
+        assert!(reg
+            .register(FontImport {
+                id: "open-sans".into(),
+                family: "Open Sans".into(),
+                file_name: "OpenSans-Regular.ttf".into(),
+                format: FontFormat::Ttf,
+                licence: "OFL-1.1".into(),
+                bold: false,
+                italic: false,
+            })
+            .is_ok());
+        assert_eq!(reg.licences()["Open Sans"], "OFL-1.1");
+        let mut mismatch = FontImport {
+            id: "bad-font".into(),
+            family: "Bad Font".into(),
+            file_name: "BadFont.ttf".into(),
+            format: FontFormat::Otf,
+            licence: "MIT".into(),
             bold: false,
             italic: false,
-        }).is_ok());
-        assert_eq!(reg.licences()["Open Sans"], "OFL-1.1");
+        };
+        assert!(reg.register(mismatch.clone()).is_err());
+        assert!(!reg.fonts.iter().any(|font| font.id == "bad-font"));
+        mismatch.file_name = "BadFont.otf".into();
+        reg.register(mismatch).unwrap();
+        let mut second = reg
+            .fonts
+            .iter()
+            .find(|font| font.id == "bad-font")
+            .unwrap()
+            .clone();
+        second.id = "bad-font-bold".into();
+        second.bold = true;
+        second.licence = "Apache-2.0".into();
+        reg.register(second).unwrap();
+        let grouped = reg.grouped_licences();
+        assert_eq!(grouped["Bad Font"], vec!["MIT", "Apache-2.0"]);
         assert!(reg.resolve("Open Sans", false, false, false).is_ok());
         // .woff is not importable in v0.1.
         let bad = reg.register(FontImport {
@@ -599,6 +778,8 @@ mod tests {
             italic: false,
         });
         assert!(matches!(bad, Err(RichTextError::UnsupportedFormat(_, _))));
+        let error = FontFormat::from_file_name("face.woff").unwrap_err();
+        assert!(error.to_string().contains("unsupported format '.woff'"));
         assert!(reg.resolve("Bad", false, false, false).is_err());
     }
 

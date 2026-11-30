@@ -49,9 +49,9 @@ pub mod bindings;
 pub mod catalog;
 pub mod chat;
 pub mod collab_panel;
+pub mod mod_browser_panel;
 #[cfg(feature = "gpui")]
 pub mod modeling;
-pub mod mod_browser_panel;
 pub mod mods_panel;
 pub mod script_panel;
 pub mod share_panel;
@@ -59,6 +59,7 @@ pub mod share_panel;
 pub mod shell;
 pub mod state;
 pub mod tabs;
+pub mod video_preview;
 pub mod vr_panel;
 
 pub use ai_playtest::AiAssist;
@@ -78,6 +79,8 @@ pub use chat::{
 };
 pub use collab_panel::{CollabMode, CollabPanelState, JoinOffer};
 pub use mod_browser_panel::ModBrowserPanel;
+#[cfg(feature = "gpui")]
+pub use modeling::ModelingBackend;
 pub use mods_panel::{EnableOutcome, ModWatcher, ModsPanelState};
 pub use script_panel::{
     highlight_source, language_for_path, new_script_template, HighlightSpan, HighlightedLine,
@@ -86,10 +89,47 @@ pub use script_panel::{
 };
 pub use share_panel::{ExportStage, PublishStage, SharePanelState};
 pub use state::{EditorState, FocusedPanel};
-pub use vr_panel::{VrMode, VrPanelState};
 pub use tabs::{
     EditorTab, EditorTabs, GlbSearchHit, GlbValidation, ModelingTabState, RagExampleSummary,
     Viewport2dState, Viewport3dState,
 };
-#[cfg(feature = "gpui")]
-pub use modeling::ModelingBackend;
+pub use video_preview::VideoPreviewController;
+pub use vr_panel::{VrMode, VrPanelState};
+
+/// Source selected in the script panel when the user starts editor Play.
+/// The open buffer is used verbatim, including unsaved changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayScriptSource {
+    pub language: scripting::ScriptLanguage,
+    pub source: String,
+}
+
+/// Minimal app-owned gameplay session interface consumed by the desktop
+/// editor Play loop. Keeping the interface here avoids an editor/app crate
+/// dependency cycle while allowing the app's `PlaySession` to own runtime.
+pub trait PlaySessionAdapter: 'static {
+    fn scene(&self) -> &engine_core::Scene;
+    fn body_count(&self) -> usize;
+    fn step_ticks(&mut self, ticks: u64);
+
+    /// A terminal script fault is reported here; the session may continue
+    /// advancing physics after the script runtime has been disabled.
+    fn script_error(&self) -> Option<&str> {
+        None
+    }
+
+    /// Take drawing output from startup or the latest successful script
+    /// callback. Physics-only adapters keep the default empty result.
+    fn take_script_draw_commands(&mut self) -> Vec<scripting::ScriptDrawCommand> {
+        Vec::new()
+    }
+}
+
+/// Factory injected by the app into the desktop editor's Play control.
+pub type PlaySessionFactory = Box<
+    dyn FnMut(
+            engine_core::Scene,
+            Option<PlayScriptSource>,
+        ) -> Result<Box<dyn PlaySessionAdapter>, String>
+        + 'static,
+>;

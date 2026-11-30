@@ -381,6 +381,15 @@ pub struct ChatTurn {
     pub scene_changed: bool,
 }
 
+/// One balance suggestion shown in the editor's review list. The
+/// checkbox state lives on `suggestion.accepted`; `status` is filled
+/// after an explicit Apply action and prevents accidental re-application.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BalanceSuggestionReview {
+    pub suggestion: ai_balance::BalancingSuggestion,
+    pub status: Option<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum ChatError {
     #[error("no BYOK endpoint configured — set the BYOK endpoint (local Ollama / LM Studio or cloud) before chatting")]
@@ -454,6 +463,8 @@ fn build_system_prompt_base() -> (String, BasicReferenceSource) {
          do not just describe it.\n\n\
          ## MCP TOOLS (call them with fenced ```tool-call JSON blocks)\n\
          {tool_list}\n\
+         ## AI BALANCE REVIEW\n\
+         `run_ai_balance` only generates suggestions for the editor's review list. Every suggestion starts unchecked. Never claim that a suggestion was applied, never choose or mark a suggestion accepted, and never try to call `apply_balance_suggestion`; only the user can check suggestions and click the editor's Apply button.\n\n\
          ## TOOL-CALL FORMAT\n\
          To call a tool, emit a fenced block like this (one call per block, several blocks allowed):\n\
          ```tool-call\n\
@@ -506,9 +517,7 @@ pub fn ai_assist_section(assist: &AiAssist) -> String {
 
 /// Build the system prompt for the given AI-assist gates: the base
 /// prompt plus the gate section stating the live state.
-pub fn build_system_prompt_with_ai_assist(
-    assist: &AiAssist,
-) -> (String, BasicReferenceSource) {
+pub fn build_system_prompt_with_ai_assist(assist: &AiAssist) -> (String, BasicReferenceSource) {
     let (mut prompt, source) = build_system_prompt_base();
     prompt.push_str(&ai_assist_section(assist));
     (prompt, source)
@@ -540,10 +549,7 @@ pub enum AiAssistRequest {
 /// balancer counts.
 pub fn detect_ai_assist_request(text: &str) -> Option<AiAssistRequest> {
     let lower = text.to_lowercase();
-    if lower.contains("playtest")
-        || lower.contains("play test")
-        || lower.contains("play-test")
-    {
+    if lower.contains("playtest") || lower.contains("play test") || lower.contains("play-test") {
         return Some(AiAssistRequest::Playtest);
     }
     if lower.contains("difficulty balanc")
@@ -666,16 +672,14 @@ pub fn extract_lua_blocks(reply: &str) -> Vec<String> {
 /// user saving from the script panel does. Returns the file names
 /// opened, in source order (Basic blocks first, then Lua blocks,
 /// each group in source order).
-pub fn hand_off_generated_to_script_panel(
-    editor: &mut EditorState,
-    reply: &str,
-) -> Vec<String> {
+pub fn hand_off_generated_to_script_panel(editor: &mut EditorState, reply: &str) -> Vec<String> {
     use scripting::ScriptLanguage;
     let mut opened = Vec::new();
     for block in extract_basic_blocks(reply) {
-        if let Ok(script) = editor
-            .scripts_panel
-            .open_generated("ai-generated", ScriptLanguage::Basic, &block)
+        if let Ok(script) =
+            editor
+                .scripts_panel
+                .open_generated("ai-generated", ScriptLanguage::Basic, &block)
         {
             opened.push(
                 script
@@ -687,9 +691,10 @@ pub fn hand_off_generated_to_script_panel(
         }
     }
     for block in extract_lua_blocks(reply) {
-        if let Ok(script) = editor
-            .scripts_panel
-            .open_generated("ai-generated-lua", ScriptLanguage::Lua, &block)
+        if let Ok(script) =
+            editor
+                .scripts_panel
+                .open_generated("ai-generated-lua", ScriptLanguage::Lua, &block)
         {
             opened.push(
                 script
@@ -766,6 +771,9 @@ pub struct ChatSession {
     /// (all OFF at construction; the shell syncs it on every
     /// toggle via [`ChatSession::set_ai_assist`]).
     ai_assist: AiAssist,
+    /// Latest balance run awaiting the user's per-suggestion checkbox
+    /// choices in the editor.
+    balance_suggestions: Vec<BalanceSuggestionReview>,
     basic_source: BasicReferenceSource,
     pending: Option<PendingConfirmation>,
     runtime: tokio::runtime::Runtime,
@@ -774,14 +782,14 @@ pub struct ChatSession {
 }
 
 /// Build a tokio runtime: multi-thread on native, current-thread
-/// on wasm32. `Runtime::new` needs the `rt-multi-thread` feature,
-/// which tokio refuses on wasm32 — the current-thread builder is
+/// on WebAssembly. `Runtime::new` needs `rt-multi-thread`, which
+/// tokio refuses on wasm targets — the current-thread builder is
 /// the only runtime available there.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn new_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Runtime::new()
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 fn new_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -803,8 +811,7 @@ impl ChatSession {
         let runtime = new_runtime().map_err(|e| ChatError::Runtime(e.to_string()))?;
         let (system_prompt_base, basic_source) = build_system_prompt_base();
         let ai_assist = AiAssist::default();
-        let system_prompt =
-            format!("{system_prompt_base}{}", ai_assist_section(&ai_assist));
+        let system_prompt = format!("{system_prompt_base}{}", ai_assist_section(&ai_assist));
         let mcp = mcp_server::EngineState::new_shared();
         let mut session = Self {
             messages: Vec::new(),
@@ -815,6 +822,7 @@ impl ChatSession {
             system_prompt,
             system_prompt_base,
             ai_assist,
+            balance_suggestions: Vec::new(),
             basic_source,
             pending: None,
             runtime,
@@ -896,11 +904,7 @@ impl ChatSession {
     /// text, never the enforcement.
     pub fn set_ai_assist(&mut self, assist: &AiAssist) {
         self.ai_assist = assist.clone();
-        self.system_prompt = format!(
-            "{}{}",
-            self.system_prompt_base,
-            ai_assist_section(assist)
-        );
+        self.system_prompt = format!("{}{}", self.system_prompt_base, ai_assist_section(assist));
         mcp_server::EngineState::set_ai_gates_on(
             &self.mcp,
             assist.ai_enabled,
@@ -912,6 +916,148 @@ impl ChatSession {
     /// This session's copy of the AI-assist gates.
     pub fn ai_assist(&self) -> &AiAssist {
         &self.ai_assist
+    }
+
+    /// Suggestions from the most recent balance pass, with their
+    /// user-controlled checkbox state and any apply outcome.
+    pub fn balance_suggestions(&self) -> &[BalanceSuggestionReview] {
+        &self.balance_suggestions
+    }
+
+    /// Set one suggestion's checkbox. Returns false for an invalid
+    /// index or a suggestion that has already been applied/attempted.
+    pub fn set_balance_suggestion_accepted(&mut self, index: usize, accepted: bool) -> bool {
+        let Some(review) = self.balance_suggestions.get_mut(index) else {
+            return false;
+        };
+        if review.status.is_some() {
+            return false;
+        }
+        review.suggestion.accepted = accepted;
+        true
+    }
+
+    /// Apply only checked suggestions through the balancer's gated
+    /// `apply_balance_suggestion` dispatcher. The live editor scene is
+    /// synchronized into the MCP state before applying and copied back
+    /// afterward. Each checked suggestion is consumed once, including
+    /// honest `not_addressable` outcomes.
+    pub fn apply_accepted_balance_suggestions(
+        &mut self,
+        editor: &mut EditorState,
+    ) -> Result<String, String> {
+        // Read the current editor gates at the action boundary; a
+        // stale report or stale chat-session copy cannot bypass them.
+        self.set_ai_assist(&editor.ai_assist);
+        ai_balance::mcp::check_gate(&self.ai_assist)?;
+
+        let selected = self
+            .balance_suggestions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, review)| {
+                (review.suggestion.accepted && review.status.is_none()).then_some(index)
+            })
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Err("Select at least one balance suggestion before applying.".to_string());
+        }
+
+        {
+            let mut state = self
+                .mcp
+                .lock()
+                .map_err(|e| format!("MCP state lock poisoned: {e}"))?;
+            state.scene = editor.scene.clone();
+        }
+
+        // The run driver is required by the common dispatcher but is
+        // never invoked for APPLY_TOOL_NAME.
+        let results = {
+            let driver = ai_playtest::McpDriver::new(self.mcp.clone());
+            let run_driver = ai_balance::PlaytestRunDriver::new(&self.ai_assist, &driver);
+            let applier = ai_balance::McpApplier::new(self.mcp.clone());
+            let tools = ai_balance::BalanceTools::new(
+                &self.ai_assist,
+                ai_balance::BalanceConfig::default(),
+                &run_driver,
+                &applier,
+            );
+            selected
+                .iter()
+                .map(|index| {
+                    let suggestion = &self.balance_suggestions[*index].suggestion;
+                    let args = json!({
+                        "target_id": suggestion.target_id,
+                        "target_name": suggestion.target_name,
+                        "kind": suggestion.kind.as_str(),
+                        "before": suggestion.before,
+                        "after": suggestion.after,
+                        "expected_mass_kg": suggestion.expected_mass_kg,
+                        "rationale": suggestion.rationale,
+                        "accepted": true,
+                    });
+                    tools.call(ai_balance::mcp::APPLY_TOOL_NAME, &args)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        {
+            let state = self
+                .mcp
+                .lock()
+                .map_err(|e| format!("MCP state lock poisoned: {e}"))?;
+            editor.scene = state.scene.clone();
+        }
+
+        let mut applied = 0usize;
+        let mut not_addressable = 0usize;
+        let mut failed = 0usize;
+        for (index, result) in selected.into_iter().zip(results) {
+            let review = &mut self.balance_suggestions[index];
+            let status = match result {
+                Err(error) => {
+                    failed += 1;
+                    format!("Apply failed: {error}")
+                }
+                Ok(value) => match value.get("outcome").and_then(Value::as_str) {
+                    Some("applied") => {
+                        applied += 1;
+                        let property = value
+                            .get("property")
+                            .and_then(Value::as_str)
+                            .unwrap_or("property");
+                        let after = value
+                            .get("after")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(review.suggestion.after as f64);
+                        format!("Applied: {property} → {after:.2}")
+                    }
+                    Some("not_addressable") => {
+                        not_addressable += 1;
+                        let reason = value
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("this stat cannot be changed through the current scene API");
+                        format!("Not applied: {reason}")
+                    }
+                    Some("skipped_rejected") => {
+                        failed += 1;
+                        "Not applied: the suggestion was not accepted.".to_string()
+                    }
+                    _ => {
+                        failed += 1;
+                        format!("Apply failed: unexpected dispatcher result {value}")
+                    }
+                },
+            };
+            review.suggestion.accepted = false;
+            review.status = Some(status);
+        }
+
+        Ok(format!(
+            "Applied {applied} selected tweak(s); {not_addressable} not addressable; {failed} failed."
+        ))
     }
 
     /// Tool names the MCP server listed at connect time.
@@ -1078,6 +1224,19 @@ impl ChatSession {
             &applier,
         );
         let report = tools.call(ai_balance::mcp::RUN_TOOL_NAME, args)?;
+        let parsed: ai_balance::BalanceReport = serde_json::from_value(report.clone())
+            .map_err(|e| format!("could not read AI balance report: {e}"))?;
+        self.balance_suggestions = parsed
+            .suggestions
+            .into_iter()
+            .map(|mut suggestion| {
+                suggestion.accepted = false;
+                BalanceSuggestionReview {
+                    suggestion,
+                    status: None,
+                }
+            })
+            .collect();
         serde_json::to_string(&report).map_err(|e| e.to_string())
     }
 
@@ -1444,6 +1603,211 @@ mod tests {
         ChatSession::new(Some(mock.config())).expect("mock session must start")
     }
 
+    fn balance_reviews() -> Vec<BalanceSuggestionReview> {
+        [
+            (
+                ai_balance::TweakKind::Health,
+                100.0,
+                80.0,
+                Some("set_physics mass_kg (durability proxy)".to_string()),
+            ),
+            (ai_balance::TweakKind::Speed, 5.0, 4.5, None),
+            (ai_balance::TweakKind::SpawnRate, 1.0, 0.8, None),
+        ]
+        .into_iter()
+        .map(
+            |(kind, before, after, mcp_mapping)| BalanceSuggestionReview {
+                suggestion: ai_balance::BalancingSuggestion {
+                    target_id: "obj-goblin".to_string(),
+                    target_name: "Goblin".to_string(),
+                    kind,
+                    before,
+                    after,
+                    expected_mass_kg: (kind == ai_balance::TweakKind::Health).then_some(1.0),
+                    rationale: "too hard".to_string(),
+                    accepted: false,
+                    mcp_mapping,
+                },
+                status: None,
+            },
+        )
+        .collect()
+    }
+
+    fn balance_editor() -> EditorState {
+        let mut editor = EditorState::new_empty("Balance review");
+        editor.set_ai_enabled(true);
+        editor.set_ai_balance_enabled(true);
+        editor
+            .add_object(engine_core::GameObject::sprite_2d(
+                "obj-goblin",
+                "Goblin",
+                "goblin.png",
+            ))
+            .expect("balance target must be added");
+        editor
+    }
+
+    fn target_mass_kg(editor: &EditorState) -> f64 {
+        serde_json::to_value(&editor.scene).unwrap()["objects"][0]["physics"]["mass_kg"]
+            .as_f64()
+            .unwrap()
+    }
+
+    #[test]
+    fn explicit_balance_run_populates_unchecked_review_rows() {
+        let mut session = ChatSession::new_without_byok().expect("session must start");
+        let mut editor = balance_editor();
+        let mut assist = editor.ai_assist.clone();
+        assist.max_ticks = 1;
+        session.set_ai_assist(&assist);
+
+        let result = session
+            .call_mcp_tool(
+                &mut editor,
+                ai_balance::mcp::RUN_TOOL_NAME,
+                &json!({"target_id": "obj-goblin", "target_name": "Goblin", "runs": 1}),
+            )
+            .expect("explicit balance run should return a report");
+        let report: ai_balance::BalanceReport =
+            serde_json::from_str(&result).expect("balance report should deserialize");
+
+        assert_eq!(report.runs.len(), 1);
+        assert_eq!(report.suggestions.len(), 3);
+        assert_eq!(report.suggestions[0].expected_mass_kg, Some(1.0));
+        assert_eq!(
+            session.balance_suggestions().len(),
+            report.suggestions.len(),
+            "the editor review list must retain each report suggestion"
+        );
+        assert!(session
+            .balance_suggestions()
+            .iter()
+            .all(|review| !review.suggestion.accepted && review.status.is_none()));
+    }
+
+    #[test]
+    fn balance_suggestions_are_unchecked_and_do_not_mutate_without_selection() {
+        let mut session = ChatSession::new_without_byok().expect("session must start");
+        let mut editor = balance_editor();
+        session.balance_suggestions = balance_reviews();
+
+        assert!(session
+            .balance_suggestions()
+            .iter()
+            .all(|review| !review.suggestion.accepted));
+        let error = session
+            .apply_accepted_balance_suggestions(&mut editor)
+            .expect_err("unchecked suggestions must not be applied");
+        assert!(error.contains("Select at least one"), "got: {error}");
+        assert_eq!(target_mass_kg(&editor), 1.0, "scene must remain unchanged");
+        assert!(session
+            .balance_suggestions()
+            .iter()
+            .all(|review| review.status.is_none()));
+    }
+
+    #[test]
+    fn selected_balance_suggestions_apply_health_and_report_unsupported_stats() {
+        let mut session = ChatSession::new_without_byok().expect("session must start");
+        let mut editor = balance_editor();
+        session.balance_suggestions = balance_reviews();
+        for index in 0..3 {
+            assert!(session.set_balance_suggestion_accepted(index, true));
+        }
+
+        let summary = session
+            .apply_accepted_balance_suggestions(&mut editor)
+            .expect("both gates are on and all three suggestions were checked");
+        assert!(summary.contains("Applied 1 selected tweak(s)"), "{summary}");
+        assert!(summary.contains("2 not addressable"), "{summary}");
+        assert_eq!(target_mass_kg(&editor), 80.0, "health uses the mass proxy");
+
+        let scene = serde_json::to_value(&editor.scene).unwrap();
+        let physics = &scene["objects"][0]["physics"];
+        assert!(physics.get("speed").is_none(), "speed must not be invented");
+        assert_eq!(
+            session.balance_suggestions()[0].status.as_deref(),
+            Some("Applied: mass_kg → 80.00")
+        );
+        assert!(session.balance_suggestions()[1]
+            .status
+            .as_deref()
+            .unwrap()
+            .contains("Not applied: no speed property"));
+        assert!(session.balance_suggestions()[2]
+            .status
+            .as_deref()
+            .unwrap()
+            .contains("Not applied: no spawn-rate property"));
+        assert!(session
+            .balance_suggestions()
+            .iter()
+            .all(|review| !review.suggestion.accepted));
+        assert!(
+            session
+                .apply_accepted_balance_suggestions(&mut editor)
+                .unwrap_err()
+                .contains("Select at least one"),
+            "applied suggestions are one-shot"
+        );
+    }
+
+    #[test]
+    fn stale_balance_suggestion_does_not_overwrite_a_newer_mass() {
+        let mut session = ChatSession::new_without_byok().expect("session must start");
+        let mut editor = balance_editor();
+        let mut assist = editor.ai_assist.clone();
+        assist.max_ticks = 1;
+        session.set_ai_assist(&assist);
+        session
+            .call_mcp_tool(
+                &mut editor,
+                ai_balance::mcp::RUN_TOOL_NAME,
+                &json!({"target_id": "obj-goblin", "target_name": "Goblin", "runs": 1}),
+            )
+            .expect("explicit balance run should return a report");
+        assert!(session.set_balance_suggestion_accepted(0, true));
+
+        editor.scene.objects[0].physics.mass_kg = 5.0;
+        let summary = session
+            .apply_accepted_balance_suggestions(&mut editor)
+            .expect("a stale apply is reported as a failed suggestion");
+        assert!(summary.contains("1 failed"), "{summary}");
+        assert_eq!(target_mass_kg(&editor), 5.0, "newer mass must be preserved");
+        assert!(session.balance_suggestions()[0]
+            .status
+            .as_deref()
+            .unwrap()
+            .contains("stale"));
+    }
+
+    #[test]
+    fn balance_application_rechecks_both_live_ai_gates() {
+        for (ai_enabled, balance_enabled) in [(false, true), (true, false)] {
+            let mut session = ChatSession::new_without_byok().expect("session must start");
+            let mut editor = balance_editor();
+            editor.set_ai_enabled(ai_enabled);
+            editor.set_ai_balance_enabled(balance_enabled);
+            session.balance_suggestions = balance_reviews();
+            assert!(session.set_balance_suggestion_accepted(0, true));
+
+            let error = session
+                .apply_accepted_balance_suggestions(&mut editor)
+                .expect_err("either disabled gate must block application");
+            assert!(
+                error.contains("AI difficulty balancing is disabled"),
+                "{error}"
+            );
+            assert_eq!(
+                target_mass_kg(&editor),
+                1.0,
+                "disabled gate must not mutate"
+            );
+            assert!(session.balance_suggestions()[0].status.is_none());
+        }
+    }
+
     #[test]
     fn system_prompt_includes_full_basic_reference_and_glb_context() {
         let (prompt, source) = build_system_prompt();
@@ -1498,6 +1862,16 @@ mod tests {
         assert!(
             prompt.contains("NEVER put \"confirm\": true"),
             "prompt lacks the no-auto-confirm rule"
+        );
+        assert!(
+            prompt.contains("never choose or mark a suggestion accepted"),
+            "prompt must keep suggestion acceptance under user control"
+        );
+        assert!(
+            prompt.contains(
+                "only the user can check suggestions and click the editor's Apply button"
+            ),
+            "prompt must reserve application for the user's editor action"
         );
     }
 
@@ -1600,20 +1974,16 @@ mod tests {
         assert!(open.is_dirty(), "generated buffer must be unsaved");
         assert!(open.is_new(), "generated buffer must not exist on disk");
         // Nothing was written to the scripts dir.
-        assert!(
-            !editor
-                .scripts_panel
-                .scripts_dir()
-                .join("ai-generated.sb")
-                .exists()
-        );
-        assert!(
-            !editor
-                .scripts_panel
-                .scripts_dir()
-                .join("ai-generated-lua.lua")
-                .exists()
-        );
+        assert!(!editor
+            .scripts_panel
+            .scripts_dir()
+            .join("ai-generated.sb")
+            .exists());
+        assert!(!editor
+            .scripts_panel
+            .scripts_dir()
+            .join("ai-generated-lua.lua")
+            .exists());
         // A reply with no code opens nothing.
         let mut editor2 = EditorState::new_empty("Handoff2");
         assert!(hand_off_generated_to_script_panel(&mut editor2, "plain text").is_empty());
@@ -1830,7 +2200,8 @@ mod tests {
         assert!(prompt.contains("AI ASSIST (OPTIONAL"), "got: {prompt}");
         assert!(prompt.contains("AI master switch (AiAssist.ai_enabled): OFF"));
         assert!(prompt.contains("AI playtester, item 11 (AiAssist.playtest_enabled): DISABLED"));
-        assert!(prompt.contains("AI difficulty balancing, item 12 (AiAssist.balance_enabled): DISABLED"));
+        assert!(prompt
+            .contains("AI difficulty balancing, item 12 (AiAssist.balance_enabled): DISABLED"));
         assert!(prompt.contains("run_ai_playtest"));
         assert!(prompt.contains("run_ai_balance"));
         assert!(
@@ -1846,7 +2217,8 @@ mod tests {
         let (prompt_on, _) = build_system_prompt_with_ai_assist(&on);
         assert!(prompt_on.contains("AI master switch (AiAssist.ai_enabled): ON"));
         assert!(prompt_on.contains("AI playtester, item 11 (AiAssist.playtest_enabled): ENABLED"));
-        assert!(prompt_on.contains("AI difficulty balancing, item 12 (AiAssist.balance_enabled): DISABLED"));
+        assert!(prompt_on
+            .contains("AI difficulty balancing, item 12 (AiAssist.balance_enabled): DISABLED"));
         // set_ai_assist rebuilds the session prompt + pushes the
         // gates into the hosted MCP session.
         let mut session = ChatSession::new_without_byok().expect("session must start");
@@ -1882,10 +2254,7 @@ mod tests {
         );
         assert_eq!(detect_ai_assist_request("add a coin"), None);
         // Difficulty feedback is not a balancer request.
-        assert_eq!(
-            detect_ai_assist_request("this level is too hard"),
-            None
-        );
+        assert_eq!(detect_ai_assist_request("this level is too hard"), None);
         assert_eq!(detect_ai_assist_request("make the jump higher"), None);
     }
 
@@ -1903,7 +2272,10 @@ mod tests {
         assert!(turn.reply.contains("AI master switch"));
         assert!(turn.tool_calls.is_empty());
         assert!(!turn.scene_changed);
-        assert!(mock.requests().is_empty(), "refused request must not call BYOK");
+        assert!(
+            mock.requests().is_empty(),
+            "refused request must not call BYOK"
+        );
         // Do NOT mock.finish(): its accept thread blocks forever
         // when zero requests arrive, and joining it would hang the
         // run. Dropping the mock is safe — the detached thread dies
@@ -1950,10 +2322,17 @@ mod tests {
         let turn = session
             .send(&mut editor, "please playtest my game")
             .expect("gated-on request must flow to the LLM");
-        assert!(turn.reply.contains("discuss the playtest"), "got: {}", turn.reply);
+        assert!(
+            turn.reply.contains("discuss the playtest"),
+            "got: {}",
+            turn.reply
+        );
         assert_eq!(mock.requests().len(), 1, "exactly one LLM call");
         // The LLM call's system prompt states the playtester is on.
-        assert!(mock.requests()[0].contains("ENABLED"), "system prompt must state the gate");
+        assert!(
+            mock.requests()[0].contains("ENABLED"),
+            "system prompt must state the gate"
+        );
         mock.finish();
     }
 

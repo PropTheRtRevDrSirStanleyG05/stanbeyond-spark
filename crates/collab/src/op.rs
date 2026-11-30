@@ -99,9 +99,7 @@ pub const ACTION_VALUES: &[&str] = &[
 ];
 
 /// Object kinds a `kind` set-property may use (editor catalog).
-pub const KIND_VALUES: &[&str] = &[
-    "sprite_2d", "model_3d", "box_3d", "light", "camera", "text",
-];
+pub const KIND_VALUES: &[&str] = &["sprite_2d", "model_3d", "box_3d", "light", "camera", "text"];
 
 /// Physics shapes a `physics.shape` set-property may use.
 pub const SHAPE_VALUES: &[&str] = &["sphere", "box", "capsule", "mesh", "plane"];
@@ -180,8 +178,8 @@ impl PartialEq for Op {
 
 impl Op {
     /// The total-order stamp used for conflict resolution.
-    pub fn stamp(&self) -> (u64, &str) {
-        (self.lamport, self.origin.as_str())
+    pub fn stamp(&self) -> (u64, &str, u64) {
+        (self.lamport, self.origin.as_str(), self.seq)
     }
 
     /// The `(object id, field)` this op writes, if it writes a
@@ -190,12 +188,8 @@ impl Op {
     /// instead (see `CollabDoc`).
     pub fn field_key(&self) -> Option<(String, String)> {
         match &self.kind {
-            OpKind::SetProperty { id, field, .. } => {
-                Some((id.clone(), field.clone()))
-            }
-            OpKind::MoveObject { id, .. } => {
-                Some((id.clone(), "position".to_string()))
-            }
+            OpKind::SetProperty { id, field, .. } => Some((id.clone(), field.clone())),
+            OpKind::MoveObject { id, .. } => Some((id.clone(), "position".to_string())),
             _ => None,
         }
     }
@@ -299,9 +293,12 @@ pub fn validate_game_object(obj: &GameObject) -> Result<(), String> {
     if obj.physics.mass_kg <= 0.0 {
         return Err("physics mass_kg must be > 0".to_string());
     }
+    finite(obj.physics.mass_kg, "physics mass_kg")?;
+    finite(obj.physics.friction, "physics friction")?;
     if obj.physics.friction < 0.0 {
         return Err("physics friction must be >= 0".to_string());
     }
+    finite(obj.physics.restitution, "physics restitution")?;
     if !(0.0..=1.0).contains(&obj.physics.restitution) {
         return Err("physics restitution must be between 0 and 1".to_string());
     }
@@ -312,15 +309,21 @@ pub fn validate_game_object(obj: &GameObject) -> Result<(), String> {
             return Err(format!("material base_colour[{i}] must be between 0 and 1"));
         }
     }
+    finite(obj.material.metallic, "material metallic")?;
+    finite(obj.material.roughness, "material roughness")?;
     if !(0.0..=1.0).contains(&obj.material.metallic)
         || !(0.0..=1.0).contains(&obj.material.roughness)
     {
         return Err("material metallic/roughness must be between 0 and 1".to_string());
     }
+    finite(obj.material.emissive_strength, "material emissive_strength")?;
     if obj.material.emissive_strength < 0.0 {
         return Err("material emissive_strength must be >= 0".to_string());
     }
     if let Some(light) = &obj.light {
+        finite(light.intensity, "light intensity")?;
+        finite(light.range, "light range")?;
+        finite(light.angle_deg, "light angle_deg")?;
         if light.intensity < 0.0 {
             return Err("light intensity must be >= 0".to_string());
         }
@@ -331,6 +334,7 @@ pub fn validate_game_object(obj: &GameObject) -> Result<(), String> {
             return Err("light angle_deg must be between 0 and 180".to_string());
         }
         for (i, c) in light.colour.iter().enumerate() {
+            finite(*c, "light colour")?;
             if !(0.0..=1.0).contains(c) {
                 return Err(format!("light colour[{i}] must be between 0 and 1"));
             }
@@ -395,10 +399,17 @@ pub fn validate_set_property(field: &str, value: &serde_json::Value) -> Result<(
                 return Err(format!("unknown object kind '{s}'"));
             }
         }
-        "physics.enabled" | "physics.is_static" | "physics.ccd"
-        | "behaviours.platformer" | "behaviours.top_down_movement" | "behaviours.draggable"
-        | "behaviours.physics" | "behaviours.tween" | "behaviours.pathfinding"
-        | "light.shadows" | "auto_collider.enabled" => {
+        "physics.enabled"
+        | "physics.is_static"
+        | "physics.ccd"
+        | "behaviours.platformer"
+        | "behaviours.top_down_movement"
+        | "behaviours.draggable"
+        | "behaviours.physics"
+        | "behaviours.tween"
+        | "behaviours.pathfinding"
+        | "light.shadows"
+        | "auto_collider.enabled" => {
             bool_value(value, field)?;
         }
         "physics.mass_kg" => {
@@ -693,7 +704,9 @@ mod tests {
             seq: 1,
             lamport: 1,
             origin: "a".to_string(),
-            kind: OpKind::CreateObject { object: obj.clone() },
+            kind: OpKind::CreateObject {
+                object: obj.clone()
+            },
         })
         .is_err());
         obj.name = "X".to_string();
@@ -702,7 +715,9 @@ mod tests {
             seq: 1,
             lamport: 1,
             origin: "a".to_string(),
-            kind: OpKind::CreateObject { object: obj.clone() },
+            kind: OpKind::CreateObject {
+                object: obj.clone()
+            },
         })
         .is_err());
         obj.scale = Vec3::new(1.0, 1.0, 1.0);
@@ -714,5 +729,55 @@ mod tests {
             kind: OpKind::CreateObject { object: obj },
         })
         .is_err());
+    }
+
+    #[test]
+    fn create_validation_rejects_non_finite_physics_material_and_light_fields() {
+        let mut obj = GameObject::sprite_2d("obj-x", "X", "x.png");
+        let mut cases = Vec::new();
+        obj.physics.mass_kg = f32::NAN;
+        cases.push(obj.clone());
+        obj.physics.mass_kg = 1.0;
+        obj.physics.friction = f32::INFINITY;
+        cases.push(obj.clone());
+        obj.physics.friction = 0.5;
+        obj.physics.restitution = f32::NAN;
+        cases.push(obj.clone());
+        obj.physics.restitution = 0.5;
+        obj.material.metallic = f32::NAN;
+        cases.push(obj.clone());
+        obj.material.metallic = 0.5;
+        obj.material.roughness = f32::INFINITY;
+        cases.push(obj.clone());
+        obj.material.roughness = 0.5;
+        obj.material.emissive_strength = f32::NAN;
+        cases.push(obj.clone());
+        obj.material.emissive_strength = 0.0;
+        let mut light = engine_core::Light::default();
+        light.intensity = f32::NAN;
+        obj.light = Some(light.clone());
+        cases.push(obj.clone());
+        light.intensity = 1.0;
+        light.range = f32::INFINITY;
+        obj.light = Some(light.clone());
+        cases.push(obj.clone());
+        light.range = 1.0;
+        light.angle_deg = f32::NAN;
+        obj.light = Some(light.clone());
+        cases.push(obj.clone());
+        light.angle_deg = 45.0;
+        light.colour[0] = f32::INFINITY;
+        obj.light = Some(light);
+        cases.push(obj);
+
+        for object in cases {
+            let op = Op {
+                seq: 1,
+                lamport: 1,
+                origin: "alice".to_string(),
+                kind: OpKind::CreateObject { object },
+            };
+            assert!(validate_op(&op).is_err());
+        }
     }
 }

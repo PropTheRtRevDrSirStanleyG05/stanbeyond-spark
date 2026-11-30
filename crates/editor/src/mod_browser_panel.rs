@@ -23,9 +23,7 @@
 //! No node graph: browse / search / filter / checkboxes only.
 
 use engine_core::mods::ModEntry;
-use mod_browser::{
-    BrowserListing, CatalogEntry, CommunityCatalog, EnableOutcome, ModBrowserState,
-};
+use mod_browser::{BrowserListing, CatalogEntry, CommunityCatalog, EnableOutcome, ModBrowserState};
 use std::path::{Path, PathBuf};
 
 /// The whole state of the Mod Browser panel.
@@ -255,11 +253,7 @@ mod tests {
         let entry = panel.install("coin", false).unwrap();
         assert_eq!(entry.manifest.name, "Coin Pack");
         assert!(panel.is_installed("Coin Pack"));
-        assert!(fx
-            .mods_dir
-            .join("Coin-Pack")
-            .join("manifest.json")
-            .exists());
+        assert!(fx.mods_dir.join("Coin-Pack").join("manifest.json").exists());
         // Toggle round-trip through the panel.
         assert_eq!(
             panel.set_enabled("Coin Pack", false, false).unwrap(),

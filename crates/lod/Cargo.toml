@@ -1,6 +1,6 @@
 [package]
 name = "lod"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Auto-LOD + occlusion culling model for the STANBEYOND Spark (launch item 29): distance LOD selection, frustum + occluder tests"

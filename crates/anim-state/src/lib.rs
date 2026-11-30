@@ -134,9 +134,20 @@ impl Condition {
                 threshold: parse_f32(param, name)?,
             }),
             "jump_pressed" => Ok(Condition::JumpPressed),
-            "grounded" => Ok(Condition::Grounded {
-                grounded: param.trim().eq_ignore_ascii_case("true"),
-            }),
+            "grounded" => {
+                let value = param.trim();
+                let grounded = if value.eq_ignore_ascii_case("true") {
+                    true
+                } else if value.eq_ignore_ascii_case("false") {
+                    false
+                } else {
+                    return Err(AnimError::UnknownCondition(
+                        format!("grounded needs 'true' or 'false', got '{param}'"),
+                        known,
+                    ));
+                };
+                Ok(Condition::Grounded { grounded })
+            }
             "timer_elapsed" => Ok(Condition::TimerElapsed {
                 seconds: parse_f32(param, name)?,
             }),
@@ -177,12 +188,17 @@ impl Condition {
 }
 
 fn parse_f32(param: &str, name: &str) -> Result<f32, AnimError> {
-    param.trim().parse::<f32>().map_err(|_| {
+    let invalid = || {
         AnimError::UnknownCondition(
-            format!("{name} needs a number parameter, got '{param}'"),
+            format!("{name} needs a finite number parameter, got '{param}'"),
             Condition::known_names().join(", "),
         )
-    })
+    };
+    let value = param.trim().parse::<f32>().map_err(|_| invalid())?;
+    if !value.is_finite() {
+        return Err(invalid());
+    }
+    Ok(value)
 }
 
 /// One transition row: "when in `from`, if `condition`, go to `to`,
@@ -268,26 +284,51 @@ impl StateMachine {
         if !self.states.contains(&self.initial) {
             return Err(AnimError::InvalidMachine(
                 self.name.clone(),
-                format!("initial state {} is not in the states list", self.initial.name()),
+                format!(
+                    "initial state {} is not in the states list",
+                    self.initial.name()
+                ),
             ));
         }
         for (i, row) in self.rows.iter().enumerate() {
             if !self.states.contains(&row.from) {
                 return Err(AnimError::InvalidMachine(
                     self.name.clone(),
-                    format!("row {i}: from-state {} is not in the states list", row.from.name()),
+                    format!(
+                        "row {i}: from-state {} is not in the states list",
+                        row.from.name()
+                    ),
                 ));
             }
             if !self.states.contains(&row.to) {
                 return Err(AnimError::InvalidMachine(
                     self.name.clone(),
-                    format!("row {i}: to-state {} is not in the states list", row.to.name()),
+                    format!(
+                        "row {i}: to-state {} is not in the states list",
+                        row.to.name()
+                    ),
+                ));
+            }
+            let has_non_finite_condition_value = match &row.condition {
+                Condition::SpeedAbove { threshold } | Condition::SpeedBelow { threshold } => {
+                    !threshold.is_finite()
+                }
+                Condition::TimerElapsed { seconds } => !seconds.is_finite(),
+                _ => false,
+            };
+            if has_non_finite_condition_value {
+                return Err(AnimError::InvalidMachine(
+                    self.name.clone(),
+                    format!("row {i}: condition numeric parameter must be finite"),
                 ));
             }
             if row.blend_seconds < 0.0 || !row.blend_seconds.is_finite() {
                 return Err(AnimError::InvalidMachine(
                     self.name.clone(),
-                    format!("row {i}: blend_seconds must be >= 0, got {}", row.blend_seconds),
+                    format!(
+                        "row {i}: blend_seconds must be >= 0, got {}",
+                        row.blend_seconds
+                    ),
                 ));
             }
             if row.from == row.to {
@@ -378,7 +419,9 @@ impl AnimController {
     /// list order; the first whose condition holds wins. A transition
     /// starts a blend from the old state over the row's blend time.
     pub fn step(&mut self, ctx: &AnimContext, dt: f32) -> StepOutcome {
-        self.time_in_state += dt;
+        // Invalid frame deltas must not poison timers or rewind state time.
+        let dt = if dt.is_finite() && dt >= 0.0 { dt } else { 0.0 };
+        self.time_in_state = (self.time_in_state + dt).min(f32::MAX);
         let mut transitioned = false;
 
         // Advance any blend already in progress first, so a transition on
@@ -527,7 +570,11 @@ mod tests {
         };
         let mut c = AnimController::new(attack_first).unwrap();
         let out = c.step(&ctx(5.0, true, true), 0.016);
-        assert_eq!(out.state, AnimState::Attack, "reordered rows flip the winner");
+        assert_eq!(
+            out.state,
+            AnimState::Attack,
+            "reordered rows flip the winner"
+        );
     }
 
     #[test]
@@ -541,6 +588,33 @@ mod tests {
         let bad_json = r#"{"kind": "teleport_now"}"#;
         let err = serde_json::from_str::<Condition>(bad_json).unwrap_err();
         assert!(err.to_string().contains("teleport_now"));
+    }
+
+    #[test]
+    fn grounded_condition_rejects_malformed_boolean_parameters() {
+        assert_eq!(
+            Condition::parse("grounded", " TRUE ").unwrap(),
+            Condition::Grounded { grounded: true }
+        );
+        assert_eq!(
+            Condition::parse("grounded", "false").unwrap(),
+            Condition::Grounded { grounded: false }
+        );
+        let err = Condition::parse("grounded", "maybe").unwrap_err();
+        assert!(err.to_string().contains("grounded"));
+        assert!(err.to_string().contains("maybe"));
+    }
+
+    #[test]
+    fn numeric_conditions_reject_non_finite_parameters() {
+        for (name, param) in [
+            ("speed_above", "NaN"),
+            ("speed_below", "inf"),
+            ("timer_elapsed", "-inf"),
+        ] {
+            let err = Condition::parse(name, param).unwrap_err();
+            assert!(err.to_string().contains("finite"), "{err}");
+        }
     }
 
     #[test]
@@ -568,14 +642,12 @@ mod tests {
             name: "timed".into(),
             states: vec![AnimState::Idle, AnimState::Attack],
             initial: AnimState::Idle,
-            rows: vec![
-                TransitionRow {
-                    from: AnimState::Idle,
-                    condition: Condition::TimerElapsed { seconds: 1.0 },
-                    to: AnimState::Attack,
-                    blend_seconds: 0.0,
-                },
-            ],
+            rows: vec![TransitionRow {
+                from: AnimState::Idle,
+                condition: Condition::TimerElapsed { seconds: 1.0 },
+                to: AnimState::Attack,
+                blend_seconds: 0.0,
+            }],
         };
         let mut c = AnimController::new(machine).unwrap();
         let out = c.step(&ctx(0.0, false, true), 0.5);
@@ -602,6 +674,56 @@ mod tests {
         m.initial = AnimState::Crouch;
         assert!(m.validate().is_err());
         assert!(AnimController::new(m).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_non_finite_condition_values() {
+        let mut machine = StateMachine::locomotion();
+        machine.rows[0].condition = Condition::SpeedAbove {
+            threshold: f32::NAN,
+        };
+        assert!(machine.validate().is_err());
+
+        let mut machine = StateMachine::locomotion();
+        machine.rows[0].condition = Condition::TimerElapsed {
+            seconds: f32::INFINITY,
+        };
+        assert!(AnimController::new(machine).is_err());
+    }
+
+    #[test]
+    fn invalid_frame_delta_does_not_poison_controller() {
+        let mut c = AnimController::new(StateMachine::locomotion()).unwrap();
+        let out = c.step(&ctx(3.0, false, true), 0.1);
+        assert_eq!(out.state, AnimState::Run);
+        for dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1] {
+            let out = c.step(&ctx(3.0, false, true), dt);
+            assert!(
+                c.time_in_state().is_finite(),
+                "timer was poisoned by {dt}: {:?}",
+                c.time_in_state()
+            );
+            assert!(
+                out.blend_progress.is_finite(),
+                "blend was poisoned by {dt}: {:?}",
+                out.blend_progress
+            );
+        }
+    }
+
+    #[test]
+    fn finite_frame_deltas_cannot_overflow_state_time() {
+        let mut c = AnimController::new(StateMachine::locomotion()).unwrap();
+        let out = c.step(&AnimContext::default(), f32::MAX);
+        assert_eq!(out.state, AnimState::Idle);
+        assert!(!out.transitioned);
+        assert_eq!(c.time_in_state(), f32::MAX);
+
+        let out = c.step(&AnimContext::default(), f32::MAX);
+        assert_eq!(out.state, AnimState::Idle);
+        assert!(!out.transitioned);
+        assert_eq!(c.time_in_state(), f32::MAX);
+        assert!(c.time_in_state().is_finite());
     }
 
     #[test]

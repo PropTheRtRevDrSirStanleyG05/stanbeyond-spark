@@ -41,6 +41,8 @@ pub enum PrefabError {
     TemplateInUse(String, usize),
     #[error("override path '{0}' does not exist on the template object")]
     UnknownOverridePath(String),
+    #[error("override path '{0}' is reserved for prefab instance identity")]
+    ReservedOverridePath(String),
     #[error("override value for '{0}' has the wrong type: {1}")]
     BadOverrideValue(String, String),
 }
@@ -76,6 +78,9 @@ impl PrefabTemplate {
 
     /// Is this path overridable for instances of this template?
     pub fn path_overridable(&self, path: &str) -> bool {
+        if matches!(path, "id" | "name") {
+            return false;
+        }
         if self.override_fields.is_empty() {
             return true;
         }
@@ -180,14 +185,23 @@ fn path_exists(root: &Value, path: &str) -> bool {
 /// Apply an instance's overrides to a template object, producing the
 /// live object. The result keeps the template's id/name unless the
 /// overrides change them; the caller stamps the instance id/name on.
+/// Paths are applied lexicographically, so parent paths precede their
+/// descendants and a more-specific nested override wins consistently.
 pub fn apply_overrides(template: &GameObject, overrides: &HashMap<String, Value>) -> GameObject {
     let mut value = serde_json::to_value(template).expect("GameObject serialises");
-    for (path, v) in overrides {
+    let mut ordered_overrides: Vec<_> = overrides.iter().collect();
+    ordered_overrides.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    for (path, v) in ordered_overrides {
         // Paths were validated at set time; a failure here is ignored
         // rather than panicking, so a stale override never breaks a load.
-        let _ = set_path(&mut value, path, v.clone());
+        let mut candidate = value.clone();
+        if set_path(&mut candidate, path, v.clone())
+            && serde_json::from_value::<GameObject>(candidate.clone()).is_ok()
+        {
+            value = candidate;
+        }
     }
-    serde_json::from_value(value).expect("GameObject deserialises")
+    serde_json::from_value(value).unwrap_or_else(|_| template.clone())
 }
 
 /// The prefab store: all templates and all instances in a project.
@@ -270,6 +284,9 @@ impl PrefabStore {
             .templates
             .get(&instance.template_id)
             .ok_or_else(|| PrefabError::UnknownTemplate(instance.template_id.clone()))?;
+        if matches!(path, "id" | "name") {
+            return Err(PrefabError::ReservedOverridePath(path.to_string()));
+        }
         if !template.path_overridable(path) {
             return Err(PrefabError::UnknownOverridePath(path.to_string()));
         }
@@ -406,8 +423,12 @@ mod tests {
     fn instantiate_two_copies_reference_the_template() {
         let mut store = PrefabStore::new();
         store.create_template(coin_template()).unwrap();
-        let a = store.instantiate("prefab-coin", "inst-a", "Coin A").unwrap();
-        let b = store.instantiate("prefab-coin", "inst-b", "Coin B").unwrap();
+        let a = store
+            .instantiate("prefab-coin", "inst-a", "Coin A")
+            .unwrap();
+        let b = store
+            .instantiate("prefab-coin", "inst-b", "Coin B")
+            .unwrap();
         assert_eq!(a.asset.as_deref(), Some("sprites/coin.png"));
         assert_eq!(b.asset.as_deref(), Some("sprites/coin.png"));
         assert_eq!(a.id, "inst-a");
@@ -419,8 +440,12 @@ mod tests {
     fn edit_template_updates_both_copies() {
         let mut store = PrefabStore::new();
         store.create_template(coin_template()).unwrap();
-        store.instantiate("prefab-coin", "inst-a", "Coin A").unwrap();
-        store.instantiate("prefab-coin", "inst-b", "Coin B").unwrap();
+        store
+            .instantiate("prefab-coin", "inst-a", "Coin A")
+            .unwrap();
+        store
+            .instantiate("prefab-coin", "inst-b", "Coin B")
+            .unwrap();
         let mut edited = GameObject::sprite_2d("tmpl-coin", "Coin", "sprites/coin.png");
         edited.physics.mass_kg = 5.0;
         edited.position = Vec3::new(9.0, 0.0, 0.0);
@@ -439,8 +464,12 @@ mod tests {
     fn per_instance_override_survives_a_template_edit() {
         let mut store = PrefabStore::new();
         store.create_template(coin_template()).unwrap();
-        store.instantiate("prefab-coin", "inst-a", "Coin A").unwrap();
-        store.instantiate("prefab-coin", "inst-b", "Coin B").unwrap();
+        store
+            .instantiate("prefab-coin", "inst-a", "Coin A")
+            .unwrap();
+        store
+            .instantiate("prefab-coin", "inst-b", "Coin B")
+            .unwrap();
         // Instance A is heavier than the template.
         store
             .set_override("inst-a", "physics.mass_kg", serde_json::json!(2.5))
@@ -451,11 +480,30 @@ mod tests {
         edited.physics.mass_kg = 4.0;
         edited.position = Vec3::new(3.0, 0.0, 0.0);
         let updated = store.update_template("prefab-coin", edited).unwrap();
-        let a = updated.iter().find(|(id, _)| id == "inst-a").unwrap().1.clone();
-        let b = updated.iter().find(|(id, _)| id == "inst-b").unwrap().1.clone();
-        assert!((a.physics.mass_kg - 2.5).abs() < f32::EPSILON, "override survives");
-        assert!((a.position.x - 3.0).abs() < f32::EPSILON, "non-overridden prop follows template");
-        assert!((b.physics.mass_kg - 4.0).abs() < f32::EPSILON, "plain instance follows template");
+        let a = updated
+            .iter()
+            .find(|(id, _)| id == "inst-a")
+            .unwrap()
+            .1
+            .clone();
+        let b = updated
+            .iter()
+            .find(|(id, _)| id == "inst-b")
+            .unwrap()
+            .1
+            .clone();
+        assert!(
+            (a.physics.mass_kg - 2.5).abs() < f32::EPSILON,
+            "override survives"
+        );
+        assert!(
+            (a.position.x - 3.0).abs() < f32::EPSILON,
+            "non-overridden prop follows template"
+        );
+        assert!(
+            (b.physics.mass_kg - 4.0).abs() < f32::EPSILON,
+            "plain instance follows template"
+        );
         // And the inspector can list exactly what differs on A.
         let overrides = store.overrides_of("inst-a").unwrap();
         assert_eq!(overrides.len(), 1);
@@ -463,10 +511,40 @@ mod tests {
     }
 
     #[test]
+    fn nested_override_wins_over_parent_override() {
+        let mut store = PrefabStore::new();
+        store.create_template(coin_template()).unwrap();
+        store
+            .instantiate("prefab-coin", "inst-a", "Coin A")
+            .unwrap();
+        store
+            .instantiate("prefab-coin", "inst-b", "Coin B")
+            .unwrap();
+
+        let parent = serde_json::json!({"x": 10.0, "y": 20.0, "z": 30.0});
+        store
+            .set_override("inst-a", "position.x", serde_json::json!(5.0))
+            .unwrap();
+        store
+            .set_override("inst-a", "position", parent.clone())
+            .unwrap();
+        store.set_override("inst-b", "position", parent).unwrap();
+        store
+            .set_override("inst-b", "position.x", serde_json::json!(5.0))
+            .unwrap();
+
+        let expected = Vec3::new(5.0, 20.0, 30.0);
+        assert_eq!(store.resolve("inst-a").unwrap().position, expected);
+        assert_eq!(store.resolve("inst-b").unwrap().position, expected);
+    }
+
+    #[test]
     fn clear_override_makes_instance_follow_template_again() {
         let mut store = PrefabStore::new();
         store.create_template(coin_template()).unwrap();
-        store.instantiate("prefab-coin", "inst-a", "Coin A").unwrap();
+        store
+            .instantiate("prefab-coin", "inst-a", "Coin A")
+            .unwrap();
         store
             .set_override("inst-a", "position.x", serde_json::json!(7.0))
             .unwrap();
@@ -480,21 +558,38 @@ mod tests {
     fn delete_template_refused_while_instances_exist() {
         let mut store = PrefabStore::new();
         store.create_template(coin_template()).unwrap();
-        store.instantiate("prefab-coin", "inst-a", "Coin A").unwrap();
+        store
+            .instantiate("prefab-coin", "inst-a", "Coin A")
+            .unwrap();
         assert!(matches!(
             store.delete_template("prefab-coin"),
             Err(PrefabError::TemplateInUse(ref id, 1)) if id == "prefab-coin"
         ));
         store.remove_instance("inst-a").unwrap();
         assert!(store.delete_template("prefab-coin").is_ok());
-        assert!(store.delete_template("prefab-coin").is_err(), "second delete fails");
+        assert!(
+            store.delete_template("prefab-coin").is_err(),
+            "second delete fails"
+        );
     }
 
     #[test]
     fn unknown_override_path_and_wrong_type_are_rejected() {
         let mut store = PrefabStore::new();
         store.create_template(coin_template()).unwrap();
-        store.instantiate("prefab-coin", "inst-a", "Coin A").unwrap();
+        store
+            .instantiate("prefab-coin", "inst-a", "Coin A")
+            .unwrap();
+        for path in ["id", "name"] {
+            assert_eq!(
+                store.set_override("inst-a", path, serde_json::json!("changed")),
+                Err(PrefabError::ReservedOverridePath(path.to_string()))
+            );
+        }
+        assert_eq!(store.resolve("inst-a").unwrap().id, "inst-a");
+        assert_eq!(store.resolve("inst-a").unwrap().name, "Coin A");
+        assert!(!store.templates["prefab-coin"].path_overridable("id"));
+        assert!(!store.templates["prefab-coin"].path_overridable("name"));
         assert_eq!(
             store.set_override("inst-a", "physics.nope", serde_json::json!(1.0)),
             Err(PrefabError::UnknownOverridePath("physics.nope".to_string()))
@@ -512,7 +607,9 @@ mod tests {
     fn array_index_override_path_works() {
         let mut store = PrefabStore::new();
         store.create_template(coin_template()).unwrap();
-        store.instantiate("prefab-coin", "inst-a", "Coin A").unwrap();
+        store
+            .instantiate("prefab-coin", "inst-a", "Coin A")
+            .unwrap();
         store
             .set_override("inst-a", "material.base_colour.0", serde_json::json!(0.5))
             .unwrap();
@@ -533,7 +630,9 @@ mod tests {
             store.instantiate("prefab-nope", "inst-a", "X"),
             Err(PrefabError::UnknownTemplate(_))
         ));
-        store.instantiate("prefab-coin", "inst-a", "Coin A").unwrap();
+        store
+            .instantiate("prefab-coin", "inst-a", "Coin A")
+            .unwrap();
         assert!(matches!(
             store.instantiate("prefab-coin", "inst-a", "Coin A2"),
             Err(PrefabError::DuplicateInstance(_))
@@ -547,13 +646,17 @@ mod tests {
         let mut t = coin_template();
         t.override_fields = vec!["position.x".to_string()];
         store.create_template(t).unwrap();
-        store.instantiate("prefab-coin", "inst-a", "Coin A").unwrap();
+        store
+            .instantiate("prefab-coin", "inst-a", "Coin A")
+            .unwrap();
         store
             .set_override("inst-a", "position.x", serde_json::json!(2.0))
             .unwrap();
         assert_eq!(
             store.set_override("inst-a", "physics.mass_kg", serde_json::json!(9.0)),
-            Err(PrefabError::UnknownOverridePath("physics.mass_kg".to_string()))
+            Err(PrefabError::UnknownOverridePath(
+                "physics.mass_kg".to_string()
+            ))
         );
     }
 
@@ -561,12 +664,30 @@ mod tests {
     fn store_json_round_trips_with_overrides() {
         let mut store = PrefabStore::new();
         store.create_template(coin_template()).unwrap();
-        store.instantiate("prefab-coin", "inst-a", "Coin A").unwrap();
+        store
+            .instantiate("prefab-coin", "inst-a", "Coin A")
+            .unwrap();
         store
             .set_override("inst-a", "physics.mass_kg", serde_json::json!(2.5))
             .unwrap();
         let back = PrefabStore::from_json(&store.to_json().unwrap()).unwrap();
         assert!((back.resolve("inst-a").unwrap().physics.mass_kg - 2.5).abs() < f32::EPSILON);
         assert_eq!(back.templates.len(), 1);
+    }
+
+    #[test]
+    fn malformed_persisted_override_does_not_panic_or_change_the_template_value() {
+        let mut store = PrefabStore::new();
+        store.create_template(coin_template()).unwrap();
+        store
+            .instantiate("prefab-coin", "inst-a", "Coin A")
+            .unwrap();
+        let mut persisted = serde_json::to_value(&store).unwrap();
+        persisted["instances"]["inst-a"]["overrides"]["physics.mass_kg"] =
+            serde_json::json!("not-a-number");
+
+        let loaded = PrefabStore::from_json(&persisted.to_string()).unwrap();
+        let resolved = loaded.resolve("inst-a").unwrap();
+        assert_eq!(resolved.physics.mass_kg, 1.0);
     }
 }

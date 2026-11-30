@@ -18,9 +18,7 @@
 //! Dropdowns/checkboxes only, like every other panel — no node
 //! graph anywhere.
 
-use share::{
-    butler_missing_message, missing_key_message, BundleInfo, PublishOutcome, ShareError,
-};
+use share::{butler_missing_message, missing_key_message, BundleInfo, PublishOutcome, ShareError};
 use std::path::PathBuf;
 
 /// Where the export step is.
@@ -127,7 +125,10 @@ impl SharePanelState {
     /// [`PublishStage::NeedsButler`], both present →
     /// [`PublishStage::Ready`].
     pub fn refresh_preflight(&mut self, key_present: bool, butler_present: bool) {
-        if matches!(self.publish, PublishStage::Published { .. } | PublishStage::Publishing) {
+        if matches!(
+            self.publish,
+            PublishStage::Published { .. } | PublishStage::Publishing
+        ) {
             return;
         }
         self.publish = if !key_present {
@@ -295,7 +296,10 @@ mod tests {
         let mut p = panel();
         p.refresh_preflight(false, true);
         let err = p.begin_publish().unwrap_err();
-        assert!(err.contains(share::ITCH_API_KEYS_URL), "must show the key guidance");
+        assert!(
+            err.contains(share::ITCH_API_KEYS_URL),
+            "must show the key guidance"
+        );
         assert_eq!(p.publish, PublishStage::NeedsKey { guidance: err });
         p.refresh_preflight(true, false);
         let err = p.begin_publish().unwrap_err();
@@ -325,7 +329,10 @@ mod tests {
         );
         assert_eq!(p.exported_bundle_dir(), Some(&PathBuf::from("/tmp/html")));
         p.fail_export("wasm-pack exploded");
-        assert_eq!(p.export, ExportStage::Failed("wasm-pack exploded".to_string()));
+        assert_eq!(
+            p.export,
+            ExportStage::Failed("wasm-pack exploded".to_string())
+        );
         assert_eq!(p.exported_bundle_dir(), None);
     }
 
@@ -344,7 +351,10 @@ mod tests {
         });
         assert!(p.is_published());
         assert_eq!(p.share_link(), Some("https://stanley.itch.io/my-game"));
-        assert_eq!(p.itch_url.as_deref(), Some("https://stanley.itch.io/my-game"));
+        assert_eq!(
+            p.itch_url.as_deref(),
+            Some("https://stanley.itch.io/my-game")
+        );
         // Re-publish after publishing is refused (re-export first).
         assert!(p.begin_publish().is_err());
     }
@@ -373,19 +383,28 @@ mod tests {
         p.refresh_preflight(true, true);
         p.begin_publish().unwrap();
         p.fail_publish(&ShareError::PublishFailed("butler: 404".to_string()));
-        assert_eq!(p.publish, PublishStage::Failed("publish failed: butler: 404".to_string()));
+        assert_eq!(
+            p.publish,
+            PublishStage::Failed("publish failed: butler: 404".to_string())
+        );
     }
 
     #[test]
     fn share_link_prefers_itch_then_lan_then_localhost() {
         let mut p = panel();
         p.set_local_link("http://127.0.0.1:8123/stanbeyond-game.html", None);
-        assert_eq!(p.share_link(), Some("http://127.0.0.1:8123/stanbeyond-game.html"));
+        assert_eq!(
+            p.share_link(),
+            Some("http://127.0.0.1:8123/stanbeyond-game.html")
+        );
         p.set_local_link(
             "http://127.0.0.1:8123/stanbeyond-game.html",
             Some("http://192.168.1.42:8123/stanbeyond-game.html".to_string()),
         );
-        assert_eq!(p.share_link(), Some("http://192.168.1.42:8123/stanbeyond-game.html"));
+        assert_eq!(
+            p.share_link(),
+            Some("http://192.168.1.42:8123/stanbeyond-game.html")
+        );
         p.finish_publish(&PublishOutcome {
             target: "stanley/my-game:html".to_string(),
             url: Some("https://stanley.itch.io/my-game".to_string()),

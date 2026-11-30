@@ -3,7 +3,8 @@
 In-editor profiler (Phase 1, item 4): frame time, draw calls, physics
 cost, VRAM estimate, per-system breakdown, and plain-language
 "what's slow" hints. It wraps/times the existing systems — it
-modifies no renderer or physics code.
+times physics directly and consumes the renderer's measured draw-call
+count and device limits. VRAM use remains an explicitly labelled estimate.
 
 ## The struct the shell displays: `FrameReport`
 
@@ -42,7 +43,7 @@ let mut profiler = Profiler::new();
 profiler.set_adapter_budget(&AdapterBudget {
     adapter_name: renderer.adapter_info().name.clone(),
     backend: format!("{:?}", renderer.adapter_info().backend),
-    max_texture_dimension_2d: Some(8192), // from device.limits()
+    max_texture_dimension_2d: Some(renderer.device_limits().max_texture_dimension_2d),
     total_memory_bytes: None,              // wgpu does not expose this; None is normal
 });
 
@@ -51,8 +52,8 @@ profiler.begin_frame();
 profiler.step_physics_timed(&mut world, dt);          // times the real step
 let t0 = Instant::now();
 let _pixels = renderer.render_to_image(&scene, 1280, 720)?;
-profiler.record_render(t0.elapsed(), profiler::estimate_draw_calls(&scene));
-profiler.record_scene(&scene, 1280, 720);             // draw calls + VRAM estimate
+profiler.record_render(t0.elapsed(), renderer.last_draw_calls());
+profiler.record_scene(&scene, 1280, 720);             // VRAM estimate; preserves measured draw calls
 let report = profiler.end_frame();                    // <-- display this
 ```
 
@@ -65,33 +66,37 @@ let report = profiler.end_frame();                    // <-- display this
 | Frame time, per-system durations | Measured (wall clock, `Instant`) |
 | Physics cost | Measured — real `PhysicsWorld::step` timed |
 | Render cost | Measured by the shell timing `render_to_image` |
-| Draw calls | **Estimated** from the scene (1 per visible object + 1 per object per shadow-casting light) — the renderer exposes no counter in v0.1 |
-| VRAM | **Estimated** from the scene (assumed 1,000 verts × 32 B per 3D object, 256×256 RGBA per sprite, 1024² depth map per shadow light, double-buffered framebuffer) — wgpu exposes no "VRAM used" counter in v0.1 |
+| Draw calls | **Measured** from renderer commands via `Renderer::last_draw_calls()`; counts scene, shadow, and overlay draw submissions, not objects. `estimate_draw_calls` remains a fallback for hosts without a renderer counter. |
+| VRAM | **Estimated** from the scene (assumed 1,000 verts × 32 B per visible 3D object, 256×256 RGBA per visible sprite, one 1024² depth map when a visible shadow-enabled directional light exists, double-buffered framebuffer) — wgpu exposes no "VRAM used" counter in v0.1 |
 
-Both estimates are labelled as estimates in every report and hint;
-they are never presented as GPU measurements.
+In v0.1, at most one visible shadow-enabled directional light casts
+shadows. Point/spot lights and hidden lights do not cast. Text joins
+the sprite quad submission group; it adds no separate estimated texture
+allocation.
 
-## Renderer seam (for the renderer worker — this crate does not edit it)
+VRAM is labelled as an estimate in every report and hint; it is never
+presented as a GPU measurement.
 
-To replace the two estimates with measurements, the renderer needs
-to expose, per `render_to_image` call:
+## Renderer integration
 
-1. A draw-call count (e.g. `Renderer::last_draw_calls(&self) -> u32`,
-   incremented per `draw_indexed`/pass in the render encoder).
-2. Device limits (`Renderer::device_limits(&self) -> wgpu::Limits`)
-   so the shell can fill `AdapterBudget::max_texture_dimension_2d`
-   from real hardware instead of a constant.
+The renderer exposes two measurements/accessors:
 
-Until those land, `estimate_draw_calls` / `estimate_vram_bytes` are
-the documented stand-ins, and their formulas are in the rustdoc.
+- `Renderer::last_draw_calls()` returns the actual number of draw
+  commands recorded for the most recent rendered frame (scene,
+  shadow, and overlay).
+- `Renderer::device_limits()` returns the negotiated wgpu device
+  limits, including `max_texture_dimension_2d`.
+
+Only `estimate_vram_bytes` remains a stand-in; wgpu does not expose
+allocated VRAM usage on all backends.
 
 ## Verification
 
-`cargo test -p profiler` — 6 tests: breakdown sums to frame time
+`cargo test -p profiler` — focused tests cover breakdown sums to frame time
 (systems + unaccounted == frame time, shares ~1.0); hints fire on a
 deliberately slow synthetic workload (physics 75% of frame) and stay
 silent on a trivial scene (plus draw-call and VRAM-pressure rules);
 a real 301-body physics step is timed and recorded (share > 50%);
-draw-call estimate (visible objects + shadow pass, hidden excluded);
+draw-call estimate (batched quad/cube groups, eligible shadow pass);
 VRAM estimate scaling (empty scene == framebuffer only); rolling
 avg/p95/max/fps stats.

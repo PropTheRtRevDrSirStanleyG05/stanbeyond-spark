@@ -8,10 +8,15 @@
 //! off-state with a counting run driver and a counting applier.
 
 use crate::applier::{ApplyOutcome, SuggestionApplier};
-use crate::suggest::{suggest_from_runs, BalanceConfig, BalancingSuggestion, EnemyStats, RunMetrics};
+use crate::suggest::{
+    suggest_from_runs, BalanceConfig, BalancingSuggestion, EnemyStats, RunMetrics,
+};
 use ai_playtest::{AiAssist, PlayDriver, PlaytestRunner};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Bound run requests so one balance pass cannot reserve unbounded memory or work.
+pub const MAX_BALANCE_RUNS: usize = 100;
 
 /// Errors from a balance pass. `Disabled` is the gating outcome.
 #[derive(Debug, Error)]
@@ -20,6 +25,8 @@ pub enum BalanceError {
     Disabled,
     #[error("auto-play run failed: {0}")]
     Run(String),
+    #[error("AI balance run count must be between 1 and {max}, got {count}")]
+    InvalidRunCount { count: usize, max: usize },
 }
 
 /// One auto-play run of the level. The host supplies this; the
@@ -40,9 +47,13 @@ pub struct BalanceReport {
 }
 
 impl BalanceReport {
-    fn build_summary(target_name: &str, runs: &[RunMetrics], suggestions: &[BalancingSuggestion]) -> String {
+    fn build_summary(
+        target_name: &str,
+        runs: &[RunMetrics],
+        suggestions: &[BalancingSuggestion],
+    ) -> String {
         let n = runs.len();
-        let deaths: u32 = runs.iter().map(|r| r.deaths).sum();
+        let deaths: u64 = runs.iter().map(|r| u64::from(r.deaths)).sum();
         let completed = runs.iter().filter(|r| r.completed).count();
         let mut out = format!(
             "Played the level {n} time(s) against {target_name}: {deaths} death(s) in total, {completed}/{n} run(s) completed. "
@@ -59,6 +70,27 @@ impl BalanceReport {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_reports_maximum_deaths_across_runs_without_overflow() {
+        let runs = (0..2)
+            .map(|seed| RunMetrics {
+                seed,
+                deaths: u32::MAX,
+                damage_taken: 0.0,
+                ticks_to_complete: None,
+                completed: true,
+                time_seconds: 10.0,
+            })
+            .collect::<Vec<_>>();
+        let summary = BalanceReport::build_summary("Goblin", &runs, &[]);
+        assert!(summary.contains("8589934590 death(s) in total"));
+    }
+}
+
 /// Runs a balance pass: N auto-play runs, deterministic suggestions,
 /// checkbox-gated application.
 pub struct BalanceSession<'a, R: BalanceRunDriver, A: SuggestionApplier> {
@@ -69,12 +101,7 @@ pub struct BalanceSession<'a, R: BalanceRunDriver, A: SuggestionApplier> {
 }
 
 impl<'a, R: BalanceRunDriver, A: SuggestionApplier> BalanceSession<'a, R, A> {
-    pub fn new(
-        config: &'a AiAssist,
-        balance: BalanceConfig,
-        runs: &'a R,
-        applier: &'a A,
-    ) -> Self {
+    pub fn new(config: &'a AiAssist, balance: BalanceConfig, runs: &'a R, applier: &'a A) -> Self {
         Self {
             config,
             balance,
@@ -93,6 +120,12 @@ impl<'a, R: BalanceRunDriver, A: SuggestionApplier> BalanceSession<'a, R, A> {
     ) -> Result<BalanceReport, BalanceError> {
         if !self.config.balance_on() {
             return Err(BalanceError::Disabled);
+        }
+        if self.balance.runs == 0 || self.balance.runs > MAX_BALANCE_RUNS {
+            return Err(BalanceError::InvalidRunCount {
+                count: self.balance.runs,
+                max: MAX_BALANCE_RUNS,
+            });
         }
         let mut runs = Vec::with_capacity(self.balance.runs);
         for i in 0..self.balance.runs {
@@ -114,17 +147,22 @@ impl<'a, R: BalanceRunDriver, A: SuggestionApplier> BalanceSession<'a, R, A> {
     /// suggestions yield [`ApplyOutcome::SkippedRejected`] and the
     /// applier is never called for them. Accepted suggestions go to
     /// the applier, which may still refuse (`NotAddressable`) when
-    /// the stat cannot be set through the MCP server.
+    /// the stat cannot be set through the MCP server. Both opt-in gates
+    /// are checked again here so a stale or externally supplied report
+    /// cannot mutate the scene after balancing has been disabled.
     pub fn apply_accepted(
         &self,
         report: &BalanceReport,
     ) -> Vec<(BalancingSuggestion, Result<ApplyOutcome, String>)> {
+        let enabled = self.config.balance_on();
         report
             .suggestions
             .iter()
             .map(|s| {
                 if !s.accepted {
                     (s.clone(), Ok(ApplyOutcome::SkippedRejected))
+                } else if !enabled {
+                    (s.clone(), Err(BalanceError::Disabled.to_string()))
                 } else {
                     (s.clone(), self.applier.apply(s))
                 }

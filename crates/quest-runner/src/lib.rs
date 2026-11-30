@@ -39,10 +39,17 @@ pub enum QuestCheck {
     /// At least this many objects exist in the scene.
     ObjectCount { min: usize },
     /// An event row with this `when` (and, if given, `action`) exists.
-    EventExists { when: String, action: Option<String> },
+    EventExists {
+        when: String,
+        action: Option<String>,
+    },
     /// A dotted property path on the named object equals a value,
     /// e.g. `property: "physics.enabled"`, `value: true`.
-    PropertyEquals { name: String, property: String, value: Value },
+    PropertyEquals {
+        name: String,
+        property: String,
+        value: Value,
+    },
     /// The scene tick advanced to at least this value (the
     /// `run_play_test` step advanced it).
     PlayTestRan { min_tick: u64 },
@@ -136,13 +143,23 @@ impl Quest {
                 QuestCheck::ObjectCount { min } if *min == 0 => {
                     problems.push(format!("step '{}' check has min 0 (vacuous)", step.id))
                 }
-                QuestCheck::EventExists { when, .. } if when.is_empty() => {
-                    problems.push(format!("step '{}' event check has an empty 'when'", step.id))
-                }
-                QuestCheck::PlayTestRan { min_tick } if *min_tick == 0 => {
-                    problems.push(format!("step '{}' play-test check has min_tick 0 (vacuous)", step.id))
-                }
+                QuestCheck::EventExists { when, .. } if when.is_empty() => problems.push(format!(
+                    "step '{}' event check has an empty 'when'",
+                    step.id
+                )),
+                QuestCheck::PlayTestRan { min_tick } if *min_tick == 0 => problems.push(format!(
+                    "step '{}' play-test check has min_tick 0 (vacuous)",
+                    step.id
+                )),
                 _ => {}
+            }
+            if let QuestCheck::PropertyEquals { property, .. } = &step.check {
+                if property.split('.').any(|part| part.is_empty()) {
+                    problems.push(format!(
+                        "step '{}' check has an empty property path segment",
+                        step.id
+                    ));
+                }
             }
         }
         problems
@@ -223,13 +240,19 @@ impl QuestRunner {
         if let Some(err) = resp.get("error") {
             return Err(QuestError::ToolFailed(format!(
                 "tool '{tool}' failed: {}",
-                err.get("message").and_then(|m| m.as_str()).unwrap_or("unknown error")
+                err.get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("unknown error")
             )));
         }
         let text = resp["result"]["content"][0]["text"]
             .as_str()
-            .ok_or_else(|| QuestError::ToolFailed(format!("tool '{tool}' returned no text content")))?;
-        serde_json::from_str(text).map_err(|e| QuestError::ToolFailed(format!("tool '{tool}' returned unparseable JSON: {e}")))
+            .ok_or_else(|| {
+                QuestError::ToolFailed(format!("tool '{tool}' returned no text content"))
+            })?;
+        serde_json::from_str(text).map_err(|e| {
+            QuestError::ToolFailed(format!("tool '{tool}' returned unparseable JSON: {e}"))
+        })
     }
 
     /// The current scene + tick, via the `read_scene` tool.
@@ -238,49 +261,95 @@ impl QuestRunner {
     }
 
     /// Evaluate one check against the current scene. `play_test`
-    /// carries the latest `run_play_test` result for the step (its
-    /// `live_physics` flag is reported, not used to pass the check:
-    /// a simulated play test still advances the tick, which is what
-    /// the check measures — the report says honestly which it was).
+    /// carries the latest `run_play_test` result for the step. Its
+    /// reported tick is required for `PlayTestRan`, so an old scene
+    /// tick cannot satisfy a step that ran no play test. The
+    /// `live_physics` flag is reported, not used to pass the check: a
+    /// simulated play test still advances the tick.
     pub fn evaluate_check(
         &mut self,
         check: &QuestCheck,
         play_test: Option<&Value>,
     ) -> Result<(bool, String), QuestError> {
         let scene = self.read_scene()?;
-        let objects = scene["scene"]["objects"].as_array().cloned().unwrap_or_default();
-        let events = scene["scene"]["events"].as_array().cloned().unwrap_or_default();
-        let tick = scene["tick"].as_u64().unwrap_or(0);
+        let objects = scene["scene"]["objects"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let events = scene["scene"]["events"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         Ok(match check {
             QuestCheck::ObjectExists { name } => {
-                let found = objects.iter().any(|o| o["name"].as_str() == Some(name.as_str()));
-                (found, format!("object '{name}' exists: {found} ({} objects in scene)", objects.len()))
+                let found = objects
+                    .iter()
+                    .any(|o| o["name"].as_str() == Some(name.as_str()));
+                (
+                    found,
+                    format!(
+                        "object '{name}' exists: {found} ({} objects in scene)",
+                        objects.len()
+                    ),
+                )
             }
             QuestCheck::ObjectCount { min } => (
                 objects.len() >= *min,
-                format!("object count {} >= {min}: {}", objects.len(), objects.len() >= *min),
+                format!(
+                    "object count {} >= {min}: {}",
+                    objects.len(),
+                    objects.len() >= *min
+                ),
             ),
             QuestCheck::EventExists { when, action } => {
                 let found = events.iter().any(|e| {
                     e["when"].as_str() == Some(when.as_str())
-                        && action.as_ref().map_or(true, |a| e["action"].as_str() == Some(a.as_str()))
+                        && action
+                            .as_ref()
+                            .map_or(true, |a| e["action"].as_str() == Some(a.as_str()))
                 });
                 (
                     found,
-                    format!("event when='{when}' action={action:?} exists: {found} ({} events)", events.len()),
+                    format!(
+                        "event when='{when}' action={action:?} exists: {found} ({} events)",
+                        events.len()
+                    ),
                 )
             }
-            QuestCheck::PropertyEquals { name, property, value } => {
-                let obj = objects.iter().find(|o| o["name"].as_str() == Some(name.as_str()));
-                match obj {
-                    None => (false, format!("object '{name}' not found in scene")),
-                    Some(obj) => {
-                        let mut cur = obj.clone();
-                        for part in property.split('.') {
-                            cur = cur.get(part).cloned().unwrap_or(Value::Null);
+            QuestCheck::PropertyEquals {
+                name,
+                property,
+                value,
+            } => {
+                if property.split('.').any(|part| part.is_empty()) {
+                    (
+                        false,
+                        format!("'{name}' has an empty or malformed property path '{property}'"),
+                    )
+                } else {
+                    let obj = objects
+                        .iter()
+                        .find(|o| o["name"].as_str() == Some(name.as_str()));
+                    match obj {
+                        None => (false, format!("object '{name}' not found in scene")),
+                        Some(obj) => {
+                            let resolved = property
+                                .split('.')
+                                .try_fold(obj, |current, part| current.get(part));
+                            match resolved {
+                                None => (
+                                    false,
+                                    format!("property '{name}.{property}' not found in scene"),
+                                ),
+                                Some(actual) => {
+                                    let ok = actual == value;
+                                    (
+                                        ok,
+                                        format!("'{name}'.{property} = {actual} (expected {value}): {ok}"),
+                                    )
+                                }
+                            }
                         }
-                        let ok = &cur == value;
-                        (ok, format!("'{name}'.{property} = {cur} (expected {value}): {ok}"))
                     }
                 }
             }
@@ -288,11 +357,15 @@ impl QuestRunner {
                 let live = play_test
                     .and_then(|p| p.get("live_physics"))
                     .and_then(|v| v.as_bool());
+                let test_tick = play_test
+                    .and_then(|p| p.get("tick"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let passed = play_test.is_some() && test_tick >= *min_tick;
                 (
-                    tick >= *min_tick,
+                    passed,
                     format!(
-                        "scene tick {tick} >= {min_tick}: {} (play test was {})",
-                        tick >= *min_tick,
+                        "play-test tick {test_tick} >= {min_tick}: {passed} (play test was {})",
                         match live {
                             Some(true) => "LIVE physics",
                             Some(false) => "SIMULATED (no physics stepper attached)",
@@ -343,7 +416,11 @@ impl QuestRunner {
                 }
             }
             let (check_ok, check_detail, live) = if step_failed {
-                (false, "step stopped: an action failed (see above)".to_string(), None)
+                (
+                    false,
+                    "step stopped: an action failed (see above)".to_string(),
+                    None,
+                )
             } else {
                 match self.evaluate_check(&step.check, play_test_result.as_ref()) {
                     Ok((ok, detail)) => {
@@ -369,7 +446,8 @@ impl QuestRunner {
                 break;
             }
         }
-        let completed = failed_step.is_none() && steps.len() == quest.steps.len();
+        let completed =
+            !quest.steps.is_empty() && failed_step.is_none() && steps.len() == quest.steps.len();
         QuestReport {
             quest_id: quest.id.clone(),
             steps,
@@ -397,7 +475,10 @@ mod tests {
         assert_eq!(quest.steps[0].id, "ground");
         assert_eq!(quest.steps[4].id, "play-test");
         let problems = quest.validate();
-        assert!(problems.is_empty(), "quest validation problems: {problems:?}");
+        assert!(
+            problems.is_empty(),
+            "quest validation problems: {problems:?}"
+        );
     }
 
     #[test]
@@ -426,6 +507,26 @@ mod tests {
     }
 
     #[test]
+    fn play_test_check_rejects_a_stale_tick_without_a_test_in_this_step() {
+        let quest = Quest::from_json(
+            r#"{"id":"stale-tick","title":"Stale tick","steps":[
+                {"id":"ran","goal":"run a test","actions":[{"tool":"run_play_test","arguments":{"steps":1}}],"check":{"kind":"play_test_ran","min_tick":1}},
+                {"id":"stale","goal":"must run another test","actions":[{"tool":"list_objects","arguments":{}}],"check":{"kind":"play_test_ran","min_tick":1}}
+            ]}"#,
+        )
+        .unwrap();
+        let mut runner = fresh_runner();
+        let report = runner.run(&quest);
+        assert!(!report.completed);
+        assert_eq!(report.failed_step.as_deref(), Some("stale"));
+        assert!(report.steps[0].check_ok);
+        assert!(!report.steps[1].check_ok);
+        assert!(report.steps[1]
+            .check_detail
+            .contains("play test was not run"));
+    }
+
+    #[test]
     fn validation_catches_unknown_tool_and_empty_steps() {
         let bad = Quest::from_json(
             r#"{"id": "bad", "title": "Bad", "steps": [
@@ -435,11 +536,33 @@ mod tests {
         )
         .unwrap();
         let problems = bad.validate();
-        assert!(problems.iter().any(|p| p.contains("explode_scene")), "{problems:?}");
-        assert!(problems.iter().any(|p| p.contains("duplicate")), "{problems:?}");
-        assert!(problems.iter().any(|p| p.contains("no actions")), "{problems:?}");
+        assert!(
+            problems.iter().any(|p| p.contains("explode_scene")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("duplicate")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("no actions")),
+            "{problems:?}"
+        );
         let empty = Quest::from_json(r#"{"id": "e", "title": "E", "steps": []}"#).unwrap();
         assert!(empty.validate().iter().any(|p| p.contains("no steps")));
+    }
+
+    #[test]
+    fn empty_quest_is_not_reported_completed() {
+        let empty = Quest::from_json(r#"{"id":"empty","title":"Empty","steps":[]}"#).unwrap();
+        assert!(empty.validate().iter().any(|p| p.contains("no steps")));
+
+        let mut runner = fresh_runner();
+        let report = runner.run(&empty);
+
+        assert!(!report.completed);
+        assert!(report.steps.is_empty());
+        assert!(report.failed_step.is_none());
     }
 
     #[test]
@@ -447,11 +570,23 @@ mod tests {
         let quest = Quest::first_game().unwrap();
         let mut runner = fresh_runner();
         let report = runner.run(&quest);
-        assert!(report.completed, "first-game quest failed at {:?}: {report:?}", report.failed_step);
+        assert!(
+            report.completed,
+            "first-game quest failed at {:?}: {report:?}",
+            report.failed_step
+        );
         assert_eq!(report.steps.len(), 5);
         for step in &report.steps {
-            assert!(step.check_ok, "step '{}' check failed: {}", step.id, step.check_detail);
-            assert!(step.actions.iter().all(|a| a.ok), "step '{}' action failed", step.id);
+            assert!(
+                step.check_ok,
+                "step '{}' check failed: {}",
+                step.id, step.check_detail
+            );
+            assert!(
+                step.actions.iter().all(|a| a.ok),
+                "step '{}' action failed",
+                step.id
+            );
         }
         // The built game is really there: hero + coin + ground + event.
         let scene = runner.read_scene().unwrap();
@@ -461,7 +596,10 @@ mod tests {
             .iter()
             .filter_map(|o| o["name"].as_str())
             .collect();
-        assert!(names.contains(&"Ground") && names.contains(&"Hero") && names.contains(&"Coin 1"), "objects: {names:?}");
+        assert!(
+            names.contains(&"Ground") && names.contains(&"Hero") && names.contains(&"Coin 1"),
+            "objects: {names:?}"
+        );
         assert_eq!(scene["scene"]["events"].as_array().unwrap().len(), 1);
         assert_eq!(scene["scene"]["events"][0]["action"], "add_score");
         assert_eq!(scene["tick"], 60);
@@ -489,8 +627,14 @@ mod tests {
         let quest = Quest::first_game().unwrap();
         let mut runner = QuestRunner::new(state);
         let report = runner.run(&quest);
-        assert!(report.completed, "quest failed with live stepper: {report:?}");
-        assert!(report.any_live_physics, "play test should have been LIVE with a stepper attached");
+        assert!(
+            report.completed,
+            "quest failed with live stepper: {report:?}"
+        );
+        assert!(
+            report.any_live_physics,
+            "play test should have been LIVE with a stepper attached"
+        );
         assert_eq!(report.steps[4].live_physics, Some(true));
         // Live proof: the hero actually fell. It starts at y=0 and
         // the ground top is y=-2, so after 1s of real gravity it must
@@ -504,7 +648,10 @@ mod tests {
             .expect("Hero in scene");
         let y = hero["position"]["y"].as_f64().unwrap();
         assert!(y < -0.5, "hero did not fall under live physics: y={y}");
-        assert!((y - (-1.5)).abs() < 0.15, "hero rest y={y} (expected ~-1.5)");
+        assert!(
+            (y - (-1.5)).abs() < 0.15,
+            "hero rest y={y} (expected ~-1.5)"
+        );
     }
 
     #[test]
@@ -522,5 +669,39 @@ mod tests {
         assert_eq!(report.failed_step.as_deref(), Some("bad"));
         assert_eq!(report.steps.len(), 2);
         assert!(!report.steps[1].actions[0].ok);
+    }
+
+    #[test]
+    fn property_equals_rejects_empty_and_missing_paths_even_when_expected_null() {
+        let quest = Quest::from_json(
+            r#"{"id":"empty-property","title":"Empty property","steps":[{"id":"check","goal":"inspect property","actions":[{"tool":"list_objects","arguments":{}}],"check":{"kind":"property_equals","name":"Alpha","property":"","value":null}}]}"#,
+        )
+        .unwrap();
+        assert!(quest
+            .validate()
+            .iter()
+            .any(|problem| problem.contains("empty property path")));
+
+        let mut runner = fresh_runner();
+        runner
+            .call_tool(
+                "create_object",
+                serde_json::json!({
+                    "id": "obj-a",
+                    "name": "Alpha",
+                    "kind": "sprite_2d",
+                    "position": [0.0, 0.0, 0.0]
+                }),
+            )
+            .unwrap();
+        for property in ["", "position..x", "missing"] {
+            let check = QuestCheck::PropertyEquals {
+                name: "Alpha".to_string(),
+                property: property.to_string(),
+                value: Value::Null,
+            };
+            let (ok, detail) = runner.evaluate_check(&check, None).unwrap();
+            assert!(!ok, "invalid or missing path {property:?} passed: {detail}");
+        }
     }
 }

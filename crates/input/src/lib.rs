@@ -137,6 +137,10 @@ pub enum DeviceEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InputEvent {
     pub code: InputCode,
+    /// Device that produced this event. `None` means the origin is unknown;
+    /// it does not match a binding restricted to a specific device.
+    #[serde(default)]
+    pub device_id: Option<String>,
     /// true = pressed / axis active, false = released.
     pub pressed: bool,
     /// Axis value -1.0..=1.0 for axis events, 1.0 for buttons.
@@ -203,7 +207,10 @@ impl BindingProfile {
 
     /// All bindings for one action (may be several).
     pub fn bindings_for(&self, action: &str) -> Vec<&Binding> {
-        self.bindings.iter().filter(|b| b.action == action).collect()
+        self.bindings
+            .iter()
+            .filter(|b| b.action == action)
+            .collect()
     }
 
     /// All distinct actions in this profile.
@@ -283,7 +290,12 @@ impl InputMap {
         self.profiles
             .iter()
             .find(|p| p.name == self.active_profile)
-            .unwrap_or_else(|| &self.profiles[0])
+            .or_else(|| self.profiles.first())
+            .unwrap_or_else(|| {
+                static DEFAULT_PROFILE: std::sync::OnceLock<BindingProfile> =
+                    std::sync::OnceLock::new();
+                DEFAULT_PROFILE.get_or_init(BindingProfile::defaults)
+            })
     }
 
     pub fn active_mut(&mut self) -> &mut BindingProfile {
@@ -291,18 +303,23 @@ impl InputMap {
         if let Some(i) = self.profiles.iter().position(|p| p.name == name) {
             &mut self.profiles[i]
         } else {
+            if self.profiles.is_empty() {
+                self.profiles.push(BindingProfile::defaults());
+            }
             &mut self.profiles[0]
         }
     }
 
     /// Is this action currently triggered by this input event?
     pub fn action_triggered(&self, action: &str, event: &InputEvent) -> bool {
-        event.pressed
-            && self
-                .active()
-                .bindings_for(action)
-                .iter()
-                .any(|b| b.input == event.code)
+        !self.profiles.is_empty()
+            && event.pressed
+            && self.active().bindings_for(action).iter().any(|b| {
+                b.input == event.code
+                    && b.device_id.as_ref().map_or(true, |device_id| {
+                        event.device_id.as_ref() == Some(device_id)
+                    })
+            })
     }
 }
 
@@ -315,8 +332,8 @@ pub fn input_action_dispatch_key(input_type: InputType, action: &str) -> (String
 
 /// A control detector: polls OS devices and produces hot-plug events
 /// + the current device list. Platform backends (gilrs for gamepads,
-/// winit for keyboard/mouse, Android touch) implement this trait in
-/// the editor/renderer crates.
+///   winit for keyboard/mouse, Android touch) implement this trait in
+///   the editor/renderer crates.
 pub trait ControlDetector {
     /// Drain pending hot-plug events (connect/disconnect).
     fn poll_events(&mut self) -> Vec<DeviceEvent>;
@@ -367,7 +384,15 @@ mod tests {
     #[test]
     fn defaults_cover_the_core_actions() {
         let p = BindingProfile::defaults();
-        for action in ["move_up", "move_down", "move_left", "move_right", "jump", "interact", "pause"] {
+        for action in [
+            "move_up",
+            "move_down",
+            "move_left",
+            "move_right",
+            "jump",
+            "interact",
+            "pause",
+        ] {
             assert!(!p.bindings_for(action).is_empty(), "missing {}", action);
         }
         // Jump has keyboard + gamepad + touch bindings.
@@ -407,22 +432,93 @@ mod tests {
         let map = InputMap::default();
         let space = InputEvent {
             code: InputCode::Key("Space".into()),
+            device_id: None,
             pressed: true,
             value: 1.0,
         };
         assert!(map.action_triggered("jump", &space));
         let key_q = InputEvent {
             code: InputCode::Key("Q".into()),
+            device_id: None,
             pressed: true,
             value: 1.0,
         };
         assert!(!map.action_triggered("jump", &key_q));
         let released = InputEvent {
             code: InputCode::Key("Space".into()),
+            device_id: None,
             pressed: false,
             value: 0.0,
         };
         assert!(!map.action_triggered("jump", &released));
+    }
+
+    #[test]
+    fn action_triggered_respects_binding_device_identity() {
+        let mut map = InputMap::default();
+        map.active_mut().bindings = vec![Binding {
+            action: "jump".into(),
+            input: InputCode::GamepadButton("A".into()),
+            device_id: Some("pad-1".into()),
+        }];
+        let event = |device_id: Option<&str>| InputEvent {
+            code: InputCode::GamepadButton("A".into()),
+            device_id: device_id.map(str::to_string),
+            pressed: true,
+            value: 1.0,
+        };
+        assert!(!map.action_triggered("jump", &event(Some("pad-2"))));
+        assert!(map.action_triggered("jump", &event(Some("pad-1"))));
+        assert!(!map.action_triggered("jump", &event(None)));
+    }
+
+    #[test]
+    fn unrestricted_binding_accepts_any_or_unknown_device() {
+        let mut map = InputMap::default();
+        map.active_mut().bindings = vec![Binding {
+            action: "jump".into(),
+            input: InputCode::GamepadButton("A".into()),
+            device_id: None,
+        }];
+        for device_id in [None, Some("pad-1"), Some("pad-2")] {
+            let event = InputEvent {
+                code: InputCode::GamepadButton("A".into()),
+                device_id: device_id.map(str::to_string),
+                pressed: true,
+                value: 1.0,
+            };
+            assert!(map.action_triggered("jump", &event));
+        }
+    }
+
+    #[test]
+    fn empty_profiles_from_json_and_direct_construction_are_safe() {
+        let json = r#"{"profiles":[],"active_profile":"Default"}"#;
+        let mut decoded: InputMap = serde_json::from_str(json).unwrap();
+        let mut direct = InputMap {
+            profiles: Vec::new(),
+            active_profile: "Default".to_string(),
+        };
+        let event = InputEvent {
+            code: InputCode::Key("Space".into()),
+            device_id: None,
+            pressed: true,
+            value: 1.0,
+        };
+
+        assert_eq!(decoded.active().name, "Default");
+        assert!(!decoded.action_triggered("jump", &event));
+        decoded
+            .active_mut()
+            .remap("jump", InputCode::Key("J".into()));
+        assert_eq!(decoded.profiles.len(), 1);
+        assert_eq!(decoded.active().bindings_for("jump").len(), 1);
+
+        assert_eq!(direct.active().name, "Default");
+        assert!(!direct.action_triggered("jump", &event));
+        direct.active_mut().reset_to_defaults();
+        assert_eq!(direct.profiles.len(), 1);
+        assert!(direct.action_triggered("jump", &event));
     }
 
     #[test]

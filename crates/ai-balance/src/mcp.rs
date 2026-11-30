@@ -72,6 +72,7 @@ pub fn apply_tool_definition() -> Value {
                 "kind": { "type": "string", "enum": ["health", "speed", "spawn_rate"] },
                 "before": { "type": "number" },
                 "after": { "type": "number" },
+                "expected_mass_kg": { "type": "number", "description": "Live physics.mass_kg captured by run_ai_balance for the Health durability proxy; apply refuses if the current value changed." },
                 "rationale": { "type": "string" },
                 "accepted": { "type": "boolean", "description": "The suggestion checkbox. Must be true or nothing is applied." }
             },
@@ -89,12 +90,7 @@ pub struct BalanceTools<'a, R: BalanceRunDriver, A: SuggestionApplier> {
 }
 
 impl<'a, R: BalanceRunDriver, A: SuggestionApplier> BalanceTools<'a, R, A> {
-    pub fn new(
-        config: &'a AiAssist,
-        balance: BalanceConfig,
-        runs: &'a R,
-        applier: &'a A,
-    ) -> Self {
+    pub fn new(config: &'a AiAssist, balance: BalanceConfig, runs: &'a R, applier: &'a A) -> Self {
         Self {
             config,
             balance,
@@ -128,30 +124,42 @@ impl<'a, R: BalanceRunDriver, A: SuggestionApplier> BalanceTools<'a, R, A> {
             .unwrap_or(&target_id)
             .to_string();
         let current = EnemyStats {
-            health: args
-                .get("health")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(100.0) as f32,
-            speed: args
-                .get("speed")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(5.0) as f32,
+            health: args.get("health").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32,
+            speed: args.get("speed").and_then(|v| v.as_f64()).unwrap_or(5.0) as f32,
             spawn_rate: args
                 .get("spawn_rate")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(1.0) as f32,
         };
+        if [current.health, current.speed, current.spawn_rate]
+            .iter()
+            .any(|value| !value.is_finite())
+        {
+            return Err(
+                "health, speed, and spawn_rate must be representable as finite f32 values"
+                    .to_string(),
+            );
+        }
         let mut balance = self.balance.clone();
         if let Some(runs) = args.get("runs").and_then(|v| v.as_u64()) {
-            balance.runs = runs as usize;
+            balance.runs = usize::try_from(runs)
+                .map_err(|_| "run count exceeds this platform's supported range".to_string())?;
         }
         let session = BalanceSession::new(self.config, balance, self.runs, self.applier);
-        let report = session
+        let mut report = session
             .run_balance(&target_id, &target_name, current)
             .map_err(|e| match e {
                 BalanceError::Disabled => DISABLED_MESSAGE.to_string(),
                 BalanceError::Run(msg) => msg,
+                invalid @ BalanceError::InvalidRunCount { .. } => invalid.to_string(),
             })?;
+        for suggestion in &mut report.suggestions {
+            if suggestion.kind == TweakKind::Health {
+                suggestion.expected_mass_kg = self
+                    .applier
+                    .capture_health_proxy_mass_kg(&suggestion.target_id)?;
+            }
+        }
         serde_json::to_value(&report).map_err(|e| e.to_string())
     }
 
@@ -182,6 +190,10 @@ impl<'a, R: BalanceRunDriver, A: SuggestionApplier> BalanceTools<'a, R, A> {
                 .and_then(|v| v.as_f64())
                 .ok_or_else(|| "apply_balance_suggestion requires \"after\"".to_string())?
                 as f32,
+            expected_mass_kg: args
+                .get("expected_mass_kg")
+                .and_then(Value::as_f64)
+                .map(|value| value as f32),
             rationale: args
                 .get("rationale")
                 .and_then(|v| v.as_str())
@@ -197,6 +209,7 @@ impl<'a, R: BalanceRunDriver, A: SuggestionApplier> BalanceTools<'a, R, A> {
             // The checkbox is off: report skipped, never call the applier.
             return Ok(json!({ "outcome": "skipped_rejected", "suggestion": suggestion }));
         }
+        crate::suggest::validate_suggestion_values(&suggestion)?;
         match self.applier.apply(&suggestion) {
             Ok(ApplyOutcome::Applied {
                 tool,
@@ -252,7 +265,10 @@ mod tests {
         let err = tools_for(&cfg, &runs, &applier)
             .call(RUN_TOOL_NAME, &json!({"target_id": "obj-goblin"}))
             .unwrap_err();
-        assert!(err.contains("disabled — enable AI, then enable this feature"), "got: {err}");
+        assert!(
+            err.contains("disabled — enable AI, then enable this feature"),
+            "got: {err}"
+        );
         assert_eq!(runs.runs(), 0, "gate 1 off must mean zero auto-play runs");
         assert_eq!(applier.calls(), 0);
     }
@@ -269,7 +285,10 @@ mod tests {
         let err = tools_for(&cfg, &runs, &applier)
             .call(RUN_TOOL_NAME, &json!({"target_id": "obj-goblin"}))
             .unwrap_err();
-        assert!(err.contains("disabled — enable AI, then enable this feature"), "got: {err}");
+        assert!(
+            err.contains("disabled — enable AI, then enable this feature"),
+            "got: {err}"
+        );
         assert_eq!(runs.runs(), 0, "gate 2 off must mean zero auto-play runs");
     }
 
@@ -283,7 +302,10 @@ mod tests {
         let runs = ScriptedRunDriver::hard();
         let applier = CountingApplier::new(InMemoryApplier::new());
         let out = tools_for(&cfg, &runs, &applier)
-            .call(RUN_TOOL_NAME, &json!({"target_id": "obj-goblin", "target_name": "Goblin"}))
+            .call(
+                RUN_TOOL_NAME,
+                &json!({"target_id": "obj-goblin", "target_name": "Goblin"}),
+            )
             .expect("both gates on + explicit call must run");
         assert_eq!(runs.runs(), 5);
         assert_eq!(out["suggestions"].as_array().map(|a| a.len()), Some(3));
@@ -292,7 +314,36 @@ mod tests {
             .unwrap()
             .iter()
             .all(|s| s["accepted"].as_bool() == Some(false)));
-        assert_eq!(applier.calls(), 0, "a run must not apply anything by itself");
+        assert_eq!(
+            applier.calls(),
+            0,
+            "a run must not apply anything by itself"
+        );
+    }
+
+    #[test]
+    fn run_tool_rejects_stat_that_overflows_f32_before_running() {
+        let cfg = AiAssist {
+            ai_enabled: true,
+            balance_enabled: true,
+            ..AiAssist::default()
+        };
+        let runs = ScriptedRunDriver::hard();
+        let applier = CountingApplier::new(InMemoryApplier::new());
+        let err = tools_for(&cfg, &runs, &applier)
+            .call(
+                RUN_TOOL_NAME,
+                &json!({"target_id": "obj-goblin", "health": 1.0e300}),
+            )
+            .unwrap_err();
+
+        assert!(err.contains("finite f32"), "got: {err}");
+        assert_eq!(
+            runs.runs(),
+            0,
+            "invalid stats must be rejected before a run"
+        );
+        assert_eq!(applier.calls(), 0);
     }
 
     #[test]
@@ -330,7 +381,11 @@ mod tests {
             )
             .expect("rejected apply must answer, not error");
         assert_eq!(out["outcome"].as_str(), Some("skipped_rejected"));
-        assert_eq!(applier.calls(), 0, "rejected apply never reaches the applier");
+        assert_eq!(
+            applier.calls(),
+            0,
+            "rejected apply never reaches the applier"
+        );
     }
 
     #[test]
@@ -357,6 +412,33 @@ mod tests {
     }
 
     #[test]
+    fn tool_apply_rejects_out_of_range_health_without_calling_applier() {
+        let cfg = AiAssist {
+            ai_enabled: true,
+            balance_enabled: true,
+            ..AiAssist::default()
+        };
+        let runs = ScriptedRunDriver::hard();
+        let applier = CountingApplier::new(InMemoryApplier::new());
+        let tools = tools_for(&cfg, &runs, &applier);
+
+        for after in [0.0, -5.0, 10_001.0, 1.0e100] {
+            let err = tools
+                .call(
+                    APPLY_TOOL_NAME,
+                    &json!({"target_id": "obj-goblin", "kind": "health", "before": 100.0, "after": after, "accepted": true}),
+                )
+                .unwrap_err();
+            assert!(err.contains("after value"), "got: {err}");
+        }
+        assert_eq!(
+            applier.calls(),
+            0,
+            "invalid suggestions must not be applied"
+        );
+    }
+
+    #[test]
     fn tool_apply_is_gated_too() {
         let cfg = AiAssist {
             ai_enabled: true,
@@ -371,7 +453,10 @@ mod tests {
                 &json!({"target_id": "obj-goblin", "kind": "health", "before": 100.0, "after": 80.0, "accepted": true}),
             )
             .unwrap_err();
-        assert!(err.contains("disabled — enable AI, then enable this feature"), "got: {err}");
+        assert!(
+            err.contains("disabled — enable AI, then enable this feature"),
+            "got: {err}"
+        );
         assert_eq!(applier.calls(), 0);
     }
 

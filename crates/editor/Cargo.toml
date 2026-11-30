@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 engine-core = { path = "../engine-core" }
+video = { path = "../video" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -56,6 +57,11 @@ path = "../scripting"
 path = "../input"
 [dependencies.share]
 path = "../share"
+# Optional native SFX preview for the GPUI shell. The output backend is
+# created only after the user presses a preset button (see `shell.rs`).
+[dependencies.sfx]
+path = "../sfx"
+optional = true
 # Live collaboration panel (Round 2, item 18): the editor owns
 # the panel state; the collab crate owns the op model, the doc,
 # the wire protocol and the session.
@@ -68,11 +74,11 @@ path = "../collab"
 path = "../vr-xr"
 
 # Target-specific tokio (see root Cargo.toml): native gets the
-# multi-thread runtime, wasm32 gets current-thread only — tokio
-# refuses rt-multi-thread (and mio/net) on wasm32.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# multi-thread runtime; the wasm family gets current-thread only —
+# tokio refuses rt-multi-thread and native mio/net there.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(target_family = "wasm")'.dependencies]
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 
 [features]
@@ -81,6 +87,9 @@ tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 # android_ui.rs is always compiled and tested; only the GPU frame
 # render needs this feature.
 android-ui = ["dep:renderer"]
+# Native-only SFX preset preview in the desktop shell. Kept separate
+# from default/headless builds; no audio device is opened at startup.
+native-audio-preview = ["dep:sfx", "sfx/kira-output"]
 
 # Gamepad detection (gilrs 0.11). Not default: gilrs has no Android
 # backend, so Android builds must not pull it in.
@@ -93,10 +102,14 @@ gilrs = ["dep:gilrs"]
 # and the shell injects the live stepper into the chat's MCP server)
 # and the `glb-tab` crate (the 3D Modeling tab runs the real
 # asset-library search + RAG retrieval against its embedded index).
-gpui = ["dep:gpui", "dep:physics", "dep:glb-tab"]
+gpui = ["dep:gpui", "dep:physics", "dep:glb-tab", "dep:image", "dep:renderer"]
 
 [dependencies.gpui]
 version = "=0.2.2"
+optional = true
+[dependencies.image]
+version = "=0.25.10"
+default-features = false
 optional = true
 
 [dependencies.physics]

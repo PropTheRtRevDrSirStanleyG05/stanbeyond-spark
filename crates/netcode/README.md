@@ -19,8 +19,8 @@ two-instance proof"). No built-in AI, no bundled model, no node graph
 | `sim` | `RollbackSim` trait: the seam any sim plugs into — `save_state` / `load_state` / `step` / `checksum`, plus the determinism contract every implementor must meet. |
 | `test_sim` | `DeterministicSim`: integer fixed-point (Q16.16) two-player sim. Proves the core itself without any physics engine in the loop; if the two-instance proof ever fails on this sim, the bug is in the netcode. |
 | `rollback` | `RollbackSession`: snapshots (240-tick ring), prediction, rollback/resimulation, confirmed-prefix checksum comparison, desync reporting. |
-| `transport` | UDP wire protocol (`SPK1` datagrams): `Hello` / `JoinAck` / `Input` (8-tick redundancy window) / `Checksum`. Decoders reject garbage without panicking. |
-| `session` | `NetSession`: host/join handshake, per-tick input + checksum exchange, `settle` phase, outgoing-delay (local latency simulation), live interest-filtered entity replication (`Entity` messages, protocol v2). |
+| `transport` | UDP wire protocol (`SPK1` datagrams): `Hello` / `JoinAck` / `Input` (8-tick redundancy window) / `Checksum` / sequenced `Entity` / `SnapshotAck` (protocol v4). Decoders reject garbage without panicking. |
+| `session` | `NetSession`: host/join handshake, per-tick input + checksum exchange, `settle` phase, outgoing-delay (local latency simulation), live interest-filtered entity replication (`Entity` and `SnapshotAck` messages, protocol v4). |
 | `scene_adapter` | `SceneSim`: the REAL engine sim — engine-core scene + Rapier physics as a `RollbackSim`. |
 | `interest` | Item 56: per-player interest management — the filter stage between the sim and the transport (see below). |
 | `editor` | `NetcodePanelState`: framework-free multiplayer panel state (mode dropdown, host/join, status line) for the editor to adopt. |
@@ -149,15 +149,22 @@ radius refinement: each entity is tested by exact Euclidean
 distance. The chunk stage bounds the work to the neighbourhood;
 the radius test decides membership.
 
-**Snapshot on enter.** An entity crossing the boundary inward gets
-a full-state `OutgoingPacket::Snapshot` carrying its authoritative
-state — never a trickle of deltas (the receiver has no prior state
-for it). An entity already inside gets one `Delta` per tick; an
-entity leaving gets one `Despawn` and then nothing; an entity
-outside produces **zero bytes** for that player. Packets are
-`[type u8] [entity id u32 LE] [payload len u32 LE] [payload…]`
-(9-byte header), with `encode` / `decode` that reject garbage
-without panicking.
+**Snapshots, ACKs, and keyframes.** An entity crossing the boundary
+inward gets a full-state `OutgoingPacket::Snapshot` carrying its
+authoritative state — never a trickle of deltas (the receiver has no
+prior state). The sender retries that snapshot every 10 filtered ticks
+until the exact sequence is acknowledged; deltas are withheld while a
+snapshot is in flight. Acknowledged entities get a full-state keyframe
+every 60 filtered ticks, so a lost delta is eventually repaired. All
+entity packets carry a monotonically advancing sequence, and the
+receiver ignores duplicate or reordered packets. An entity leaving
+gets a `Despawn`; an entity outside produces **zero bytes** for that
+player. Protocol v4 widens absolute tick fields to u64. Packet layout for the entity submessage is `[type u8] [entity id u32 LE]
+[sequence u64 LE] [payload len u32 LE] [payload…]` (17-byte header).
+The `SnapshotAck` message carries `entity_id u32 + sequence u64`. The
+sequence adds 8 bytes to each entity packet relative to protocol v2;
+with the 1,024-byte datagram cap, an entity payload is at most 1,001
+bytes.
 
 **Rollback safety (binding).** Interest filtering applies ONLY to
 the auxiliary entity-update channel (NPCs, props, projectiles
@@ -170,7 +177,7 @@ even express them (it only ever sees `TrackedEntity` values), and
 inputs 5 ticks late and filtering ON still converge to the
 reference checksum history exactly, while a far NPC at 500 m is
 suppressed on every tick (0 bytes) and both players snapshot on
-entry then flow as deltas.
+entry then flow as acknowledged deltas with periodic keyframes.
 
 **Bandwidth accounting (profiler seam).** Every filter keeps
 per-player `BandwidthStats`: total bytes, ticks, last-tick bytes,
@@ -179,10 +186,11 @@ updates. `bytes_per_tick_avg()` (and `bytes_per_second()`, avg ×
 60) is what the profiler shows per player; `summary_line()` is
 the one-line form for the editor status line. All numbers are
 measured from the packets actually produced — a suppressed entity
-contributes exactly 0 bytes. Measured in the rollback proof run
-(120 ticks, 2 players, 1 far NPC): 4,098 bytes total, 34.15 B/tick
-average, 52 B/tick peak (the tick-0 snapshot tick), 120
-suppressions.
+contributes exactly 0 bytes. Measured in the updated rollback proof
+(120 ticks, 2 players, 1 far NPC): 6,036 bytes total, 50.3 B/tick
+average, 68 B/tick peak (two full snapshots), 120 suppressions. This
+proof ACKs snapshots immediately; artificial-delay live runs also count
+ticks during which deltas are withheld while an ACK is in flight.
 
 **Live wiring (2026-11-28).** The filter stage is wired into the
 live path: `NetSession::tick` evaluates the filter every tick (see
@@ -201,9 +209,10 @@ frame), because both sides converge on the same sim state and so
 agree on what was sent. Once per tick, after the sim advances,
 `tick` runs the frame through the session's `InterestFilter` for
 the **remote** player and sends each resulting packet as an
-`Entity` message (`SPK1` magic + version 2 + type 4 + the packet's
-own 9-byte-header encoding). Entity packets travel the normal
-(possibly delayed) send path, like inputs and checksums, and
+`Entity` message (`SPK1` magic + version 3 + type 4 + the packet's
+17-byte-header encoding); the receiver replies with type 5
+`SnapshotAck`. Entity packets travel the normal (possibly delayed)
+send path, like inputs and checksums, and
 `settle` flushes the tail — no entity packet is lost to the delay
 at the end of a session. With no provider set, or filtering
 switched off (`set_interest_enabled(false)`), the session sends no
@@ -364,5 +373,5 @@ the in-workspace `world-streaming` dependency (chunk grid only);
 it brings no new external crate — `world-streaming` itself depends
 only on `serde` (MIT OR Apache-2.0) and `thiserror` (MIT OR
 Apache-2.0), both already in `Cargo.lock`. The item-56 live wiring
-(protocol v2 `Entity` message, session channel,
+(protocol v4 `Entity` / `SnapshotAck` messages, session channel,
 `RemoteEntityView`) added no new dependency at all.

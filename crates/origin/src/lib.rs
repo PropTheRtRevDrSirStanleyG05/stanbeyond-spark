@@ -51,7 +51,7 @@ impl WorldPos {
         let dx = self.x - other.x;
         let dy = self.y - other.y;
         let dz = self.z - other.z;
-        (dx * dx + dy * dy + dz * dz).sqrt()
+        dx.hypot(dy).hypot(dz)
     }
 
     pub fn sub(&self, other: &WorldPos) -> WorldPos {
@@ -112,8 +112,23 @@ pub fn rebase_origin(origin: WorldPos, new_origin: WorldPos) -> (WorldPos, World
     (new_origin, new_origin.sub(&origin))
 }
 
-/// Rebase a batch of cached render positions after the origin moved by
-/// `offset` (in world units). Pure function over slices.
+/// Recompute cached render positions from authoritative world positions
+/// after an origin change. Prefer this to rebasing already-rounded `f32`
+/// render positions when world coordinates are available.
+pub fn recompute_render_positions(
+    world_positions: &[WorldPos],
+    origin: WorldPos,
+) -> Vec<RenderPos> {
+    world_positions
+        .iter()
+        .map(|world| world_to_render(*world, origin))
+        .collect()
+}
+
+/// Lossily rebase cached `f32` render positions by a `f32` offset.
+/// Precision already rounded into the cache cannot be recovered; prefer
+/// [`recompute_render_positions`] from authoritative world coordinates.
+#[deprecated(note = "lossy f32 rebasing; recompute from authoritative WorldPos values instead")]
 pub fn rebase_render_positions(positions: &mut [RenderPos], offset: WorldPos) {
     let ox = offset.x as f32;
     let oy = offset.y as f32;
@@ -214,7 +229,10 @@ mod tests {
         );
         // And a small offset is swallowed entirely.
         let detail = 100_000.001_f64;
-        assert_eq!(detail as f32, 100_000.0_f32, "0.001 detail must vanish in f32 at 100k");
+        assert_eq!(
+            detail as f32, 100_000.0_f32,
+            "0.001 detail must vanish in f32 at 100k"
+        );
         // Near the origin the same cast is fine — the problem is distance.
         assert!(naive_f32_cast_error(0.05) < 1e-9);
     }
@@ -224,13 +242,21 @@ mod tests {
         let origin = WorldPos::new(100_000.0, 0.0, 0.0);
         let world = WorldPos::new(100_000.05, 2.5, -3.25);
         let render = world_to_render(world, origin);
-        assert!((render.x - 0.05_f32).abs() < 1e-6, "render.x = {}", render.x);
+        assert!(
+            (render.x - 0.05_f32).abs() < 1e-6,
+            "render.x = {}",
+            render.x
+        );
         assert!((render.y - 2.5_f32).abs() < 1e-6);
         assert!((render.z + 3.25_f32).abs() < 1e-6);
         // Round-trip through the render position recovers the world
         // position to well under a millimetre.
         let back = render_to_world(render, origin);
-        assert!((back.x - world.x).abs() < 1e-4, "round-trip error {}", (back.x - world.x).abs());
+        assert!(
+            (back.x - world.x).abs() < 1e-4,
+            "round-trip error {}",
+            (back.x - world.x).abs()
+        );
         assert!((back.y - world.y).abs() < 1e-6);
         assert!((back.z - world.z).abs() < 1e-6);
         // Without rebasing, the same round-trip loses the 0.05 detail.
@@ -249,7 +275,10 @@ mod tests {
         assert_eq!(mgr.origin(), WorldPos::zero());
         assert_eq!(mgr.rebase_count, 0);
         let offset = mgr.update(WorldPos::new(5_001.0, 0.0, 0.0));
-        assert!(offset.is_some(), "beyond the threshold a rebase must happen");
+        assert!(
+            offset.is_some(),
+            "beyond the threshold a rebase must happen"
+        );
         assert_eq!(mgr.origin(), WorldPos::new(5_001.0, 0.0, 0.0));
         assert_eq!(mgr.rebase_count, 1);
         // The offset is exactly new_origin - old_origin.
@@ -297,7 +326,11 @@ mod tests {
                 "near-player object lost precision: {near:?} -> {back:?}"
             );
         }
-        assert!(mgr.rebase_count >= 2, "expected several rebases, got {}", mgr.rebase_count);
+        assert!(
+            mgr.rebase_count >= 2,
+            "expected several rebases, got {}",
+            mgr.rebase_count
+        );
         assert_eq!(mgr.origin(), player);
         // Render coords stay small (near the origin) even though the
         // world coords are ~120,000 out.
@@ -312,6 +345,7 @@ mod tests {
         let mut cached = vec![world_to_render(world, origin)];
         assert_eq!(cached[0].x, 6_000.0_f32);
         let (_, offset) = rebase_origin(origin, WorldPos::new(5_000.0, 0.0, 0.0));
+        #[allow(deprecated)]
         rebase_render_positions(&mut cached, offset);
         assert!((cached[0].x - 1_000.0_f32).abs() < 1e-3);
         // The shifted cached value agrees with a fresh conversion.
@@ -320,11 +354,22 @@ mod tests {
     }
 
     #[test]
+    fn recompute_uses_authoritative_world_positions_after_rebase() {
+        let worlds = [WorldPos::new(100_000.05, 0.0, 0.0)];
+        let renders = recompute_render_positions(&worlds, WorldPos::new(100_000.0, 0.0, 0.0));
+        assert!((renders[0].x - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
     fn negative_far_positions_rebase_correctly() {
         let origin = WorldPos::new(-100_000.0, 0.0, 0.0);
         let world = WorldPos::new(-100_000.05, 0.0, 0.0);
         let render = world_to_render(world, origin);
-        assert!((render.x + 0.05_f32).abs() < 1e-6, "render.x = {}", render.x);
+        assert!(
+            (render.x + 0.05_f32).abs() < 1e-6,
+            "render.x = {}",
+            render.x
+        );
         let back = render_to_world(render, origin);
         assert!((back.x - world.x).abs() < 1e-4);
     }
@@ -335,6 +380,20 @@ mod tests {
         let b = WorldPos::new(100_000.0, 0.0, 0.0);
         assert!((a.sub(&b).x - 0.05).abs() < 1e-9);
         assert!((a.distance_to(&b) - 0.05).abs() < 1e-9);
-        assert_eq!(a.add(&WorldPos::new(1.0, 2.0, 3.0)), WorldPos::new(100_001.05, 2.0, 3.0));
+        assert_eq!(
+            a.add(&WorldPos::new(1.0, 2.0, 3.0)),
+            WorldPos::new(100_001.05, 2.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn distance_to_large_finite_positions_does_not_overflow() {
+        let a = WorldPos::new(1.0e200, 1.0e200, 0.0);
+        let distance = a.distance_to(&WorldPos::zero());
+        assert!(
+            distance.is_finite(),
+            "distance unexpectedly overflowed: {distance}"
+        );
+        assert!((distance / 1.0e200 - 2.0_f64.sqrt()).abs() < 1e-15);
     }
 }

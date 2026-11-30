@@ -32,6 +32,9 @@ impl BrushFalloff {
     /// Falloff factor in [0, 1] for normalised distance `d` (0 = centre,
     /// 1 = radius edge).
     pub fn factor(&self, d: f32) -> f32 {
+        if d.is_nan() {
+            return 0.0;
+        }
         let d = d.clamp(0.0, 1.0);
         match self {
             BrushFalloff::Constant => 1.0,
@@ -86,17 +89,34 @@ pub struct Heightmap {
 
 impl Heightmap {
     /// Flat terrain at `base_height`.
+    ///
+    /// If the dimensions overflow or the backing allocation cannot be
+    /// reserved, the requested dimensions are retained and `heights` is empty.
     pub fn new(width: usize, height: usize, cell_size_m: f32, base_height: f32) -> Self {
-        Self { width, height, cell_size_m, heights: vec![base_height; width * height] }
+        // Keep the requested dimensions, but leave an empty backing array
+        // when its size overflows or cannot be reserved.
+        let len = width.checked_mul(height).unwrap_or(0);
+        let mut heights = Vec::new();
+        if len > 0 && heights.try_reserve_exact(len).is_ok() {
+            heights.resize(len, base_height);
+        }
+        Self {
+            width,
+            height,
+            cell_size_m,
+            heights,
+        }
     }
 
     fn idx(&self, x: usize, z: usize) -> usize {
-        z * self.width + x
+        z.checked_mul(self.width)
+            .and_then(|row| row.checked_add(x))
+            .unwrap_or(usize::MAX)
     }
 
     pub fn get(&self, x: usize, z: usize) -> Option<f32> {
         if x < self.width && z < self.height {
-            Some(self.heights[self.idx(x, z)])
+            self.heights.get(self.idx(x, z)).copied()
         } else {
             None
         }
@@ -105,7 +125,9 @@ impl Heightmap {
     pub fn set(&mut self, x: usize, z: usize, h: f32) {
         if x < self.width && z < self.height {
             let i = self.idx(x, z);
-            self.heights[i] = h;
+            if let Some(height) = self.heights.get_mut(i) {
+                *height = h;
+            }
         }
     }
 
@@ -129,7 +151,16 @@ impl Heightmap {
     /// before the stroke, so the result depends only on the grid +
     /// brush, never on iteration order or RNG.
     pub fn apply_brush(&mut self, brush: &Brush) {
-        if brush.radius <= 0.0 {
+        if !brush.radius.is_finite()
+            || !brush.center_x.is_finite()
+            || !brush.center_z.is_finite()
+            || !brush.strength.is_finite()
+            || (matches!(brush.op, BrushOp::Flatten) && !brush.target_height.is_finite())
+            || brush.radius <= 0.0
+            || self.width.checked_mul(self.height) != Some(self.heights.len())
+            || self.width == 0
+            || self.height == 0
+        {
             return;
         }
         let r = brush.radius;
@@ -199,11 +230,21 @@ impl Heightmap {
     /// [`Heightmap::to_heightfield_descriptor`]; `cell_size_m` is
     /// recovered from `scale[0] / cols`).
     pub fn from_heightfield_descriptor(d: &HeightfieldDescriptor) -> Option<Self> {
-        if d.rows == 0 || d.cols == 0 || d.heights.len() != d.rows * d.cols {
+        let expected_len = d.rows.checked_mul(d.cols)?;
+        if d.rows == 0 || d.cols == 0 || d.heights.len() != expected_len {
             return None;
         }
-        let cell_size_m = if d.cols > 0 { d.scale[0] / d.cols as f32 } else { 1.0 };
-        Some(Self { width: d.cols, height: d.rows, cell_size_m, heights: d.heights.clone() })
+        let cell_size_m = if d.cols > 0 {
+            d.scale[0] / d.cols as f32
+        } else {
+            1.0
+        };
+        Some(Self {
+            width: d.cols,
+            height: d.rows,
+            cell_size_m,
+            heights: d.heights.clone(),
+        })
     }
 }
 
@@ -231,7 +272,15 @@ mod tests {
     }
 
     fn brush(op: BrushOp) -> Brush {
-        Brush { op, center_x: 5.0, center_z: 5.0, radius: 2.0, strength: 1.0, falloff: BrushFalloff::Linear, target_height: 0.0 }
+        Brush {
+            op,
+            center_x: 5.0,
+            center_z: 5.0,
+            radius: 2.0,
+            strength: 1.0,
+            falloff: BrushFalloff::Linear,
+            target_height: 0.0,
+        }
     }
 
     #[test]
@@ -240,12 +289,24 @@ mod tests {
         let mut b = flat_map();
         a.apply_brush(&brush(BrushOp::Raise));
         b.apply_brush(&brush(BrushOp::Raise));
-        assert_eq!(a, b, "same brush on identical maps must give identical heights");
-        assert!((a.get(5, 5).unwrap() - 1.0).abs() < 1e-6, "centre gets full strength");
+        assert_eq!(
+            a, b,
+            "same brush on identical maps must give identical heights"
+        );
+        assert!(
+            (a.get(5, 5).unwrap() - 1.0).abs() < 1e-6,
+            "centre gets full strength"
+        );
         // Linear falloff at distance 1 of radius 2 -> factor 0.5.
-        assert!((a.get(6, 5).unwrap() - 0.5).abs() < 1e-6, "1 cell out gets half strength");
+        assert!(
+            (a.get(6, 5).unwrap() - 0.5).abs() < 1e-6,
+            "1 cell out gets half strength"
+        );
         // Distance 2 == radius -> factor 0.
-        assert!((a.get(7, 5).unwrap() - 0.0).abs() < 1e-6, "edge gets nothing");
+        assert!(
+            (a.get(7, 5).unwrap() - 0.0).abs() < 1e-6,
+            "edge gets nothing"
+        );
         // Far outside the brush untouched.
         assert!((a.get(0, 0).unwrap() - 0.0).abs() < 1e-6);
     }
@@ -273,7 +334,10 @@ mod tests {
         m.apply_brush(&b);
         let (lo2, hi2) = m.min_max();
         assert!(hi2 < 10.0, "peak must drop after smoothing: {hi2}");
-        assert!(lo2 >= 0.0, "smoothing never goes below the floor here: {lo2}");
+        assert!(
+            lo2 >= 0.0,
+            "smoothing never goes below the floor here: {lo2}"
+        );
         assert!(hi2 - lo2 < hi - lo, "spread must shrink");
     }
 
@@ -303,6 +367,18 @@ mod tests {
     }
 
     #[test]
+    fn nan_falloff_distance_returns_a_finite_factor() {
+        for falloff in [
+            BrushFalloff::Constant,
+            BrushFalloff::Linear,
+            BrushFalloff::Smooth,
+        ] {
+            let factor = falloff.factor(f32::NAN);
+            assert!(factor.is_finite() && (0.0..=1.0).contains(&factor));
+        }
+    }
+
+    #[test]
     fn heightfield_descriptor_round_trips() {
         let mut m = flat_map();
         m.apply_brush(&brush(BrushOp::Raise));
@@ -310,7 +386,10 @@ mod tests {
         assert_eq!(d.rows, 10);
         assert_eq!(d.cols, 10);
         assert_eq!(d.heights.len(), 100);
-        assert!((d.scale[0] - 10.0).abs() < 1e-6, "x extent = cols * cell_size");
+        assert!(
+            (d.scale[0] - 10.0).abs() < 1e-6,
+            "x extent = cols * cell_size"
+        );
         // Serde round-trip of the descriptor itself.
         let json = serde_json::to_string(&d).unwrap();
         let back: HeightfieldDescriptor = serde_json::from_str(&json).unwrap();
@@ -331,5 +410,70 @@ mod tests {
         let json = serde_json::to_string(&m).unwrap();
         let back: Heightmap = serde_json::from_str(&json).unwrap();
         assert_eq!(m, back);
+    }
+
+    #[test]
+    fn malformed_heightmap_arrays_are_safe_for_access_and_brushing() {
+        let json = r#"{"width":2,"height":2,"cell_size_m":1.0,"heights":[3.0]}"#;
+        let mut malformed: Heightmap = serde_json::from_str(json).unwrap();
+        assert_eq!(malformed.get(0, 0), Some(3.0));
+        assert_eq!(malformed.get(1, 0), None);
+        malformed.set(1, 0, 7.0);
+        assert_eq!(malformed.heights, vec![3.0]);
+        malformed.apply_brush(&brush(BrushOp::Raise));
+        assert_eq!(malformed.heights, vec![3.0]);
+    }
+
+    #[test]
+    fn non_finite_brush_parameters_are_noops() {
+        let cases = [
+            (|b: &mut Brush| b.strength = f32::NAN),
+            (|b: &mut Brush| b.strength = f32::INFINITY),
+            (|b: &mut Brush| b.center_x = f32::NAN),
+            (|b: &mut Brush| b.center_z = f32::INFINITY),
+            (|b: &mut Brush| b.radius = f32::NAN),
+            (|b: &mut Brush| b.radius = f32::INFINITY),
+        ];
+        for configure in cases {
+            let mut map = flat_map();
+            let before = map.clone();
+            let mut stroke = brush(BrushOp::Raise);
+            configure(&mut stroke);
+            map.apply_brush(&stroke);
+            assert_eq!(map, before, "non-finite brush parameter must be a no-op");
+        }
+        for target_height in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut map = flat_map();
+            let before = map.clone();
+            let mut stroke = brush(BrushOp::Flatten);
+            stroke.target_height = target_height;
+            map.apply_brush(&stroke);
+            assert_eq!(map, before, "non-finite flatten target must be a no-op");
+        }
+    }
+
+    #[test]
+    fn overflowing_dimensions_are_rejected_without_panicking() {
+        let descriptor = HeightfieldDescriptor {
+            rows: usize::MAX,
+            cols: 2,
+            heights: vec![],
+            scale: [1.0; 3],
+            origin: [0.0; 3],
+        };
+        assert!(Heightmap::from_heightfield_descriptor(&descriptor).is_none());
+
+        let map = Heightmap::new(usize::MAX, 2, 1.0, 0.0);
+        assert!(map.heights.is_empty());
+        assert_eq!(map.get(usize::MAX - 1, 1), None);
+    }
+
+    #[test]
+    fn unallocatable_non_overflowing_dimensions_fall_back_without_panicking() {
+        let map = Heightmap::new(usize::MAX, 1, 1.0, 2.0);
+        assert_eq!(map.width, usize::MAX);
+        assert_eq!(map.height, 1);
+        assert!(map.heights.is_empty());
+        assert_eq!(map.get(usize::MAX - 1, 0), None);
     }
 }

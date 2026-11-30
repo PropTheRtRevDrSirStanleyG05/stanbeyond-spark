@@ -191,10 +191,16 @@ impl HudBinding {
 
     /// Normalise a raw value into 0..=1 using min/max.
     pub fn fraction(&self, value: f32) -> f32 {
+        if !value.is_finite() || !self.min.is_finite() || !self.max.is_finite() {
+            return 0.0;
+        }
         if self.max <= self.min {
             return 1.0;
         }
-        ((value - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
+        let value = f64::from(value);
+        let min = f64::from(self.min);
+        let max = f64::from(self.max);
+        ((value - min) / (max - min)).clamp(0.0, 1.0) as f32
     }
 }
 
@@ -276,18 +282,49 @@ impl HudWidget {
     /// `container_size` (viewport for top-level widgets, parent rect
     /// for children).
     pub fn resolved_position(&self, container_size: [f32; 2]) -> [f32; 2] {
-        self.anchor.resolve(container_size, self.position, self.size)
+        self.anchor
+            .resolve(container_size, self.position, self.size)
     }
 }
 
 /// The whole HUD: a widget tree (flat list + `parent_id` links) and
 /// the viewport it is laid out in.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Layout {
     pub name: String,
     /// Viewport size in pixels [width, height].
     pub viewport: [f32; 2],
     pub widgets: Vec<HudWidget>,
+}
+
+#[derive(Deserialize)]
+struct LayoutRaw {
+    name: String,
+    viewport: [f32; 2],
+    widgets: Vec<HudWidget>,
+}
+
+impl<'de> Deserialize<'de> for Layout {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = LayoutRaw::deserialize(deserializer)?;
+        let mut ids = std::collections::HashSet::new();
+        for widget in &raw.widgets {
+            if !ids.insert(widget.id.as_str()) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate HUD widget id '{}'",
+                    widget.id
+                )));
+            }
+        }
+        Ok(Self {
+            name: raw.name,
+            viewport: raw.viewport,
+            widgets: raw.widgets,
+        })
+    }
 }
 
 impl Layout {
@@ -299,8 +336,17 @@ impl Layout {
         }
     }
 
+    /// Add a widget, replacing an existing widget with the same ID.
     pub fn add(&mut self, widget: HudWidget) {
-        self.widgets.push(widget);
+        if let Some(existing) = self
+            .widgets
+            .iter_mut()
+            .find(|existing| existing.id == widget.id)
+        {
+            *existing = widget;
+        } else {
+            self.widgets.push(widget);
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<&HudWidget> {
@@ -308,16 +354,37 @@ impl Layout {
     }
 
     pub fn remove(&mut self, id: &str) -> bool {
-        let before = self.widgets.len();
-        self.widgets.retain(|w| w.id != id);
-        // Children of a removed widget are removed too (no orphans).
-        self.widgets.retain(|w| w.parent_id.as_deref() != Some(id));
-        self.widgets.len() != before
+        if !self.widgets.iter().any(|w| w.id == id) {
+            return false;
+        }
+        let mut removed = std::collections::HashSet::from([id.to_string()]);
+        loop {
+            let old_len = removed.len();
+            for widget in &self.widgets {
+                if widget
+                    .parent_id
+                    .as_ref()
+                    .is_some_and(|parent| removed.contains(parent))
+                {
+                    removed.insert(widget.id.clone());
+                }
+            }
+            if removed.len() == old_len {
+                break;
+            }
+        }
+        self.widgets.retain(|w| !removed.contains(&w.id));
+        true
     }
 
     /// Widgets in draw order: z-order ascending, tree order as tiebreak.
     pub fn draw_order(&self) -> Vec<&HudWidget> {
-        let mut widgets: Vec<&HudWidget> = self.widgets.iter().collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut widgets: Vec<&HudWidget> = self
+            .widgets
+            .iter()
+            .filter(|widget| seen.insert(widget.id.as_str()))
+            .collect();
         widgets.sort_by_key(|w| w.z_order);
         widgets
     }
@@ -392,8 +459,49 @@ fn kind_fill(kind: WidgetKind, style: ButtonStyle) -> [f32; 4] {
 /// Output is sorted by z-order ascending (draw order).
 pub fn render_preview(layout: &Layout, values: &HashMap<String, f32>) -> Vec<DrawRect> {
     let mut out: Vec<DrawRect> = Vec::new();
-    // Resolve each widget's absolute rect first (parents before children).
-    let mut rects: HashMap<String, [f32; 4]> = HashMap::new(); // id -> [x, y, w, h]
+    // Resolve geometry recursively, independent of draw order.
+    let mut rects: HashMap<String, [f32; 4]> = HashMap::new();
+    fn resolve(
+        id: &str,
+        layout: &Layout,
+        rects: &mut HashMap<String, [f32; 4]>,
+        visiting: &mut std::collections::HashSet<String>,
+    ) {
+        if rects.contains_key(id) || !visiting.insert(id.to_string()) {
+            return;
+        }
+        let Some(widget) = layout.get(id) else {
+            return;
+        };
+        let (container, origin) = if let Some(parent) = widget.parent_id.as_deref() {
+            resolve(parent, layout, rects, visiting);
+            rects
+                .get(parent)
+                .map(|r| ([r[2], r[3]], [r[0], r[1]]))
+                .unwrap_or((layout.viewport, [0.0, 0.0]))
+        } else {
+            (layout.viewport, [0.0, 0.0])
+        };
+        let local = widget.resolved_position(container);
+        rects.insert(
+            id.to_string(),
+            [
+                origin[0] + local[0],
+                origin[1] + local[1],
+                widget.size[0],
+                widget.size[1],
+            ],
+        );
+        visiting.remove(id);
+    }
+    for widget in &layout.widgets {
+        resolve(
+            &widget.id,
+            layout,
+            &mut rects,
+            &mut std::collections::HashSet::new(),
+        );
+    }
     for widget in layout.draw_order() {
         if !widget.visible {
             continue;
@@ -406,7 +514,12 @@ pub fn render_preview(layout: &Layout, values: &HashMap<String, f32>) -> Vec<Dra
             None => (layout.viewport, [0.0, 0.0]),
         };
         let local = widget.resolved_position(container);
-        let abs = [container_pos[0] + local[0], container_pos[1] + local[1], widget.size[0], widget.size[1]];
+        let abs = [
+            container_pos[0] + local[0],
+            container_pos[1] + local[1],
+            widget.size[0],
+            widget.size[1],
+        ];
         rects.insert(widget.id.clone(), abs);
         let text = substitute(&widget.text, values);
         match widget.kind {
@@ -528,7 +641,10 @@ mod tests {
         let back = Layout::from_json(&json).unwrap();
         assert_eq!(back, layout);
         assert_eq!(back.widgets.len(), 2);
-        assert_eq!(back.get("btn-start").unwrap().button_style, ButtonStyle::Danger);
+        assert_eq!(
+            back.get("btn-start").unwrap().button_style,
+            ButtonStyle::Danger
+        );
     }
 
     #[test]
@@ -560,11 +676,17 @@ mod tests {
         values.insert("player_health".to_string(), 100.0);
         let rects = render_preview(&layout, &values);
         let fill = rects.iter().find(|r| r.kind == "health_bar_fill").unwrap();
-        assert!((fill.width - 200.0).abs() < 0.01, "full health = full width");
+        assert!(
+            (fill.width - 200.0).abs() < 0.01,
+            "full health = full width"
+        );
         values.insert("player_health".to_string(), 50.0);
         let rects = render_preview(&layout, &values);
         let fill = rects.iter().find(|r| r.kind == "health_bar_fill").unwrap();
-        assert!((fill.width - 100.0).abs() < 0.01, "half health = half width");
+        assert!(
+            (fill.width - 100.0).abs() < 0.01,
+            "half health = half width"
+        );
         values.insert("player_health".to_string(), 0.0);
         let rects = render_preview(&layout, &values);
         let fill = rects.iter().find(|r| r.kind == "health_bar_fill").unwrap();
@@ -572,7 +694,16 @@ mod tests {
         // Over max clamps; below min clamps.
         values.insert("player_health".to_string(), 250.0);
         let rects = render_preview(&layout, &values);
-        assert!((rects.iter().find(|r| r.kind == "health_bar_fill").unwrap().width - 200.0).abs() < 0.01);
+        assert!(
+            (rects
+                .iter()
+                .find(|r| r.kind == "health_bar_fill")
+                .unwrap()
+                .width
+                - 200.0)
+                .abs()
+                < 0.01
+        );
     }
 
     #[test]
@@ -584,7 +715,10 @@ mod tests {
         let values = HashMap::new(); // no value at all
         let rects = render_preview(&layout, &values);
         let fill = rects.iter().find(|r| r.kind == "health_bar_fill").unwrap();
-        assert_eq!(fill.width, 0.0, "missing data must never look like full health");
+        assert_eq!(
+            fill.width, 0.0,
+            "missing data must never look like full health"
+        );
     }
 
     #[test]
@@ -620,11 +754,17 @@ mod tests {
         let rects = render_preview(&layout, &values);
         assert_eq!(rects.len(), 2);
         let btn = rects.iter().find(|r| r.widget_id == "btn").unwrap();
-        assert_eq!((btn.x, btn.y, btn.width, btn.height), (300.0, 276.0, 200.0, 48.0));
+        assert_eq!(
+            (btn.x, btn.y, btn.width, btn.height),
+            (300.0, 276.0, 200.0, 48.0)
+        );
         assert_eq!(btn.text, "Play");
         let lbl = rects.iter().find(|r| r.widget_id == "lbl").unwrap();
         assert_eq!((lbl.x, lbl.y), (10.0, 20.0));
-        assert_eq!(lbl.text, "Score: 42", "placeholder substituted from bound values");
+        assert_eq!(
+            lbl.text, "Score: 42",
+            "placeholder substituted from bound values"
+        );
     }
 
     #[test]
@@ -664,18 +804,46 @@ mod tests {
     }
 
     #[test]
+    fn child_geometry_is_independent_of_z_order() {
+        let mut layout = layout_800x600();
+        let mut child = HudWidget::new("child", WidgetKind::Label, [10.0, 10.0]);
+        child.parent_id = Some("parent".into());
+        child.position = [5.0, 6.0];
+        child.z_order = -1;
+        let mut parent = HudWidget::new("parent", WidgetKind::Menu, [100.0, 80.0]);
+        parent.position = [20.0, 30.0];
+        parent.z_order = 5;
+        layout.add(child);
+        layout.add(parent);
+        let result = render_preview(&layout, &HashMap::new());
+        let child = result.iter().find(|r| r.widget_id == "child").unwrap();
+        assert_eq!((child.x, child.y), (25.0, 36.0));
+        assert!(
+            result.iter().position(|r| r.widget_id == "child")
+                < result.iter().position(|r| r.widget_id == "parent")
+        );
+    }
+
+    #[test]
     fn menu_renders_one_row_per_item() {
         let mut layout = layout_800x600();
         let mut menu = HudWidget::new("menu", WidgetKind::Menu, [200.0, 120.0]);
         menu.text = "Pause".to_string();
-        menu.menu_items = vec!["Resume".to_string(), "Quit".to_string(), "Settings".to_string()];
+        menu.menu_items = vec![
+            "Resume".to_string(),
+            "Quit".to_string(),
+            "Settings".to_string(),
+        ];
         layout.add(menu);
         let rects = render_preview(&layout, &HashMap::new());
         let items: Vec<&DrawRect> = rects.iter().filter(|r| r.kind == "menu_item").collect();
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].text, "Resume");
         assert!((items[0].height - 40.0).abs() < 0.01, "120px / 3 items");
-        assert!((items[1].y - 40.0).abs() < 0.01, "second row starts at 40px");
+        assert!(
+            (items[1].y - 40.0).abs() < 0.01,
+            "second row starts at 40px"
+        );
     }
 
     #[test]
@@ -685,6 +853,9 @@ mod tests {
         let mut child = HudWidget::new("c", WidgetKind::Label, [10.0, 10.0]);
         child.parent_id = Some("menu".to_string());
         layout.add(child);
+        let mut grandchild = HudWidget::new("g", WidgetKind::Label, [5.0, 5.0]);
+        grandchild.parent_id = Some("c".to_string());
+        layout.widgets.insert(0, grandchild);
         assert!(layout.remove("menu"));
         assert_eq!(layout.widgets.len(), 0, "child removed with its parent");
         assert!(!layout.remove("menu"));
@@ -696,5 +867,61 @@ mod tests {
         assert_eq!(Anchor::all().len(), 9);
         assert_eq!(WidgetKind::HealthBar.label(), "Health bar");
         assert_eq!(Anchor::BottomRight.label(), "Bottom right");
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+
+    #[test]
+    fn non_finite_bound_value_renders_empty_finite_health_bar() {
+        let mut layout = Layout::new("test", [800.0, 600.0]);
+        let mut bar = HudWidget::new("hp", WidgetKind::HealthBar, [200.0, 20.0]);
+        bar.binding = Some(HudBinding::variable("hp"));
+        layout.add(bar);
+        let values = HashMap::from([("hp".to_string(), f32::NAN)]);
+        let fill = render_preview(&layout, &values)
+            .into_iter()
+            .find(|rect| rect.kind == "health_bar_fill")
+            .unwrap();
+        assert!(fill.width.is_finite());
+        assert_eq!(fill.width, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod duplicate_id_audit_regressions {
+    use super::*;
+
+    #[test]
+    fn duplicate_ids_do_not_redirect_child_geometry() {
+        let mut layout = Layout::new("duplicates", [800.0, 600.0]);
+        let mut first_parent = HudWidget::new("parent", WidgetKind::Label, [100.0, 100.0]);
+        first_parent.position = [100.0, 100.0];
+        layout.widgets.push(first_parent);
+        let mut duplicate_parent = HudWidget::new("parent", WidgetKind::Label, [50.0, 50.0]);
+        duplicate_parent.position = [300.0, 300.0];
+        layout.widgets.push(duplicate_parent);
+        let mut child = HudWidget::new("child", WidgetKind::Label, [20.0, 20.0]);
+        child.parent_id = Some("parent".into());
+        child.position = [10.0, 10.0];
+        layout.widgets.push(child);
+
+        let rects = render_preview(&layout, &HashMap::new());
+        assert_eq!(
+            rects
+                .iter()
+                .filter(|rect| rect.widget_id == "parent")
+                .count(),
+            1,
+            "duplicate IDs must not produce overlapping identity aliases"
+        );
+        let child = rects.iter().find(|rect| rect.widget_id == "child").unwrap();
+        assert_eq!((child.x, child.y), (110.0, 110.0));
+
+        let mut json = serde_json::to_value(&layout).unwrap();
+        json["widgets"][1]["id"] = serde_json::json!("parent");
+        assert!(Layout::from_json(&json.to_string()).is_err());
     }
 }

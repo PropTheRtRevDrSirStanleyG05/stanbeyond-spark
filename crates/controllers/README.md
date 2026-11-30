@@ -41,12 +41,13 @@ per-preset defaults.
   names; `from_input_events(&input_map, &events)` resolves live
   `InputEvent`s against an `InputMap` using only the input crate's
   read-only `action_triggered` (bindings are never mutated here).
-- `BodyState` + `body_state_from_world(&world, id, mass_kg, grounded)`
+- `BodyState` + `body_state_from_world(&world, id, mass_kg, grounded, facing_deg)`
   — reads a body via the physics crate's public getters
   (`position_of` / `velocity_of`), with mass and grounded supplied
-  by the caller when it already knows them. `body_state_from_world_auto(&world, id)`
-  reads all four from the world instead (`mass` / `is_grounded`
-  included) — the per-frame read half of the live loop.
+  by the caller when it already knows them. `body_state_from_world_auto(&world, id, facing_deg)`
+  reads position, velocity, mass, and grounded from the world. Both
+  readers take `facing_deg` from the controller's previous output;
+  initialize it to `0.0`, then carry each `heading_deg` into the next frame.
 - `PhysicsSink` trait + `apply_output(&mut sink, id, output)` — sets
   the velocity, applies the force when non-zero. `InMemorySink`
   records both per id (tests / headless preview). `PhysicsWorldSink`
@@ -66,8 +67,11 @@ real `PhysicsWorld` using the physics crate's public setters
 prove it live: a top-down controller drives a Rapier body through
 the sink (moves right, reaches 6 m/s), and a platformer jump is
 gated on the world's own `is_grounded` query and lifts the body.
-Per-frame loop for the runtime: `body_state_from_world_auto` →
-`step` → `apply_output` to a `PhysicsWorldSink` → `PhysicsWorld::step`.
+Per-frame loop for the runtime: initialize `facing_deg = 0.0`; call
+`body_state_from_world_auto(&world, id, facing_deg)` → `step`; assign
+`facing_deg = output.heading_deg`; then call `apply_output` to a
+`PhysicsWorldSink` → `PhysicsWorld::step`. Feeding the previous heading
+back is required for stateful steering such as the car controller.
 
 ## Editor / runtime seam (for the shell/editor worker)
 
@@ -76,12 +80,13 @@ Per-frame loop for the runtime: `body_state_from_world_auto` →
   `(kind, params)` on the `GameObject` (new scene fields — the
   coordinator/app worker owns the `GameObject` shape, this crate only
   consumes it).
-- Per frame: `body_state_from_world_auto` → `step` → `apply_output`
+- Per frame: `body_state_from_world_auto(&world, id, facing_deg)` → `step`
+  → set `facing_deg = output.heading_deg` → `apply_output`
   to a `PhysicsWorldSink` (borrow the world, apply, drop, then
   `PhysicsWorld::step`) → `PhysicsWorld::step`.
 - HUD/animation can read `ControllerOutput.speed` / `heading_deg`.
 
-## Tests — 17, all passing (`cargo test` in this crate)
+## Tests — 22, all passing (`cargo test` in this crate)
 
 - Platformer jump gives +12 m/s when grounded, leaves the ground;
   no jump while airborne (vertical velocity untouched).
@@ -92,6 +97,8 @@ Per-frame loop for the runtime: `body_state_from_world_auto` →
 - Twin-stick moves right while aiming up (heading 90°), `attacking` set.
 - Car: no steering while parked; accelerates past 10 m/s; steers
   ~120°/s at full speed; engine force is mass × acceleration.
+- Car heading accumulates across live frames when the prior output is
+  fed back through `body_state_from_world_auto`.
 - Car: braking slows it; 5 s of brake reverses it, capped at 8 m/s.
 - Preset + params serde round-trip (`"car"`); params clamp to ranges
   and `out_of_range` names all five wild fields.

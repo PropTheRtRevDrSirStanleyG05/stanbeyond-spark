@@ -31,6 +31,9 @@ pub enum WavError {
 
 /// Write mono `f32` samples (clamped to [-1, 1]) as 16-bit PCM WAV bytes.
 pub fn write_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+    let byte_rate = sample_rate
+        .checked_mul(2)
+        .expect("sample rate is too high for a 16-bit mono WAV byte rate");
     let data_len = samples.len() * 2;
     let mut out = Vec::with_capacity(44 + data_len);
     let push_u32 = |v: u32, out: &mut Vec<u8>| out.extend_from_slice(&v.to_le_bytes());
@@ -43,7 +46,7 @@ pub fn write_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     push_u16(1, &mut out); // PCM
     push_u16(1, &mut out); // mono
     push_u32(sample_rate, &mut out);
-    push_u32(sample_rate * 2, &mut out); // byte rate
+    push_u32(byte_rate, &mut out); // byte rate
     push_u16(2, &mut out); // block align
     push_u16(16, &mut out); // bits per sample
     out.extend_from_slice(b"data");
@@ -89,8 +92,8 @@ pub fn parse_wav_header(bytes: &[u8]) -> Result<WavInfo, WavError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synth::render;
     use crate::jump;
+    use crate::synth::render;
 
     #[test]
     fn wav_header_round_trips_for_a_preset() {
@@ -119,8 +122,26 @@ mod tests {
         let s2 = i16::from_le_bytes(wav[46..48].try_into().unwrap());
         let s3 = i16::from_le_bytes(wav[48..50].try_into().unwrap());
         assert_eq!(s1, 0);
-        assert!(s2 > 16000 && s2 <= 32767, "0.5 -> ~16384, got {s2}");
+        assert!(s2 > 16000, "0.5 -> ~16384, got {s2}");
         assert_eq!(s3, -s2, "symmetric -0.5");
+    }
+
+    #[test]
+    fn wav_byte_rate_matches_sample_rate_at_largest_supported_rate() {
+        let sample_rate = u32::MAX / 2;
+        let wav = write_wav(&[], sample_rate);
+        let byte_rate = u32::from_le_bytes(wav[28..32].try_into().unwrap());
+        assert_eq!(byte_rate, sample_rate * 2);
+        assert_eq!(byte_rate as u64, sample_rate as u64 * 2);
+    }
+
+    #[test]
+    fn wav_rejects_sample_rate_that_would_wrap_byte_rate() {
+        let result = std::panic::catch_unwind(|| write_wav(&[], 2_147_483_648));
+        assert!(
+            result.is_err(),
+            "unsupported byte rate must not wrap into the header"
+        );
     }
 
     #[test]

@@ -38,7 +38,7 @@ fn cross(a: Vec3, b: Vec3) -> Vec3 {
 }
 
 fn length(a: Vec3) -> f32 {
-    dot(a, a).sqrt()
+    a[0].hypot(a[1]).hypot(a[2])
 }
 
 fn normalize(a: Vec3) -> Vec3 {
@@ -73,12 +73,21 @@ pub struct LodModel {
 
 impl LodModel {
     /// Build from levels (sorted by distance; at least one level,
-    /// first starting at 0). Returns `None` on an empty list.
+    /// first starting at 0). Returns `None` on an empty list or when
+    /// any `min_distance` is non-finite.
     pub fn new(model_id: impl Into<String>, mut levels: Vec<LodLevel>) -> Option<Self> {
-        if levels.is_empty() {
+        if levels.is_empty()
+            || levels
+                .iter()
+                .any(|level| !level.min_distance.is_finite() || level.min_distance < 0.0)
+        {
             return None;
         }
-        levels.sort_by(|a, b| a.min_distance.partial_cmp(&b.min_distance).unwrap_or(std::cmp::Ordering::Equal));
+        levels.sort_by(|a, b| {
+            a.min_distance
+                .partial_cmp(&b.min_distance)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         if levels[0].min_distance > 0.0 {
             levels.insert(
                 0,
@@ -89,32 +98,47 @@ impl LodModel {
                 },
             );
         }
-        Some(Self { model_id: model_id.into(), levels })
+        Some(Self {
+            model_id: model_id.into(),
+            levels,
+        })
     }
 
     /// Pick the level for a camera distance (pure function).
-    pub fn select(&self, distance: f32) -> &LodLevel {
+    pub fn select(&self, distance: f32) -> Option<&LodLevel> {
         select_lod(&self.levels, distance)
     }
 
     /// Triangle count the renderer would draw at this distance.
-    pub fn triangles_at(&self, distance: f32) -> u32 {
-        self.select(distance).triangle_count
+    pub fn triangles_at(&self, distance: f32) -> Option<u32> {
+        self.select(distance).map(|level| level.triangle_count)
     }
 }
 
 /// Pure LOD selection: the last level whose `min_distance` is <=
-/// `distance`. Assumes levels sorted ascending by `min_distance`.
-pub fn select_lod(levels: &[LodLevel], distance: f32) -> &LodLevel {
-    let mut chosen = &levels[0];
+/// `distance`. Works even when levels are not sorted by `min_distance`.
+pub fn select_lod(levels: &[LodLevel], distance: f32) -> Option<&LodLevel> {
+    let mut chosen = None;
     for level in levels {
         if distance >= level.min_distance {
-            chosen = level;
-        } else {
-            break;
+            if chosen
+                .map(|current: &LodLevel| level.min_distance >= current.min_distance)
+                .unwrap_or(true)
+            {
+                chosen = Some(level);
+            }
         }
     }
-    chosen
+    chosen.or_else(|| {
+        levels
+            .iter()
+            .filter(|level| level.min_distance.is_finite())
+            .min_by(|a, b| {
+                a.min_distance
+                    .partial_cmp(&b.min_distance)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    })
 }
 
 /// Dropdown-friendly LOD presets for the editor (distances in metres).
@@ -163,7 +187,10 @@ impl Plane {
         let n = normalize(cross(sub(b, a), sub(c, a)));
         let d = -dot(n, a);
         if dot(n, inside) + d < 0.0 {
-            Plane { normal: [-n[0], -n[1], -n[2]], d: -d }
+            Plane {
+                normal: [-n[0], -n[1], -n[2]],
+                d: -d,
+            }
         } else {
             Plane { normal: n, d }
         }
@@ -201,10 +228,22 @@ pub fn frustum_from_camera(
     let near_w = near_h * aspect;
     let far_h = far * tan_half;
     let far_w = far_h * aspect;
-    let nc = [position[0] + f[0] * near, position[1] + f[1] * near, position[2] + f[2] * near];
-    let fc = [position[0] + f[0] * far, position[1] + f[1] * far, position[2] + f[2] * far];
+    let nc = [
+        position[0] + f[0] * near,
+        position[1] + f[1] * near,
+        position[2] + f[2] * near,
+    ];
+    let fc = [
+        position[0] + f[0] * far,
+        position[1] + f[1] * far,
+        position[2] + f[2] * far,
+    ];
     let add = |c: Vec3, a: Vec3, s: f32, b: Vec3, t: f32| -> Vec3 {
-        [c[0] + a[0] * s + b[0] * t, c[1] + a[1] * s + b[1] * t, c[2] + a[2] * s + b[2] * t]
+        [
+            c[0] + a[0] * s + b[0] * t,
+            c[1] + a[1] * s + b[1] * t,
+            c[2] + a[2] * s + b[2] * t,
+        ]
     };
     // Near-plane corners.
     let ntl = add(nc, u, near_h, r, -near_w);
@@ -247,9 +286,21 @@ pub fn aabb_in_frustum(frustum: &Frustum, min: Vec3, max: Vec3) -> bool {
         // Furthest-inside corner: pick max coord where normal is
         // positive, min where negative.
         let corner: Vec3 = [
-            if plane.normal[0] >= 0.0 { max[0] } else { min[0] },
-            if plane.normal[1] >= 0.0 { max[1] } else { min[1] },
-            if plane.normal[2] >= 0.0 { max[2] } else { min[2] },
+            if plane.normal[0] >= 0.0 {
+                max[0]
+            } else {
+                min[0]
+            },
+            if plane.normal[1] >= 0.0 {
+                max[1]
+            } else {
+                min[1]
+            },
+            if plane.normal[2] >= 0.0 {
+                max[2]
+            } else {
+                min[2]
+            },
         ];
         if plane.distance(corner) < 0.0 {
             return false;
@@ -299,7 +350,11 @@ pub fn is_occluded(
     let occ_ang = (occluder.radius / d_occ).clamp(-1.0, 1.0).asin();
     let obj_ang = (object_radius / d_obj).clamp(-1.0, 1.0).asin();
     // Angle between the two directions.
-    let cos_sep = (dot(to_obj, to_occ) / (d_obj * d_occ)).clamp(-1.0, 1.0);
+    let cos_sep = dot(
+        [to_obj[0] / d_obj, to_obj[1] / d_obj, to_obj[2] / d_obj],
+        [to_occ[0] / d_occ, to_occ[1] / d_occ, to_occ[2] / d_occ],
+    )
+    .clamp(-1.0, 1.0);
     let sep = cos_sep.acos();
     // Fully inside iff separation + object angular radius <=
     // occluder angular radius.
@@ -318,7 +373,9 @@ pub fn is_visible(
     if !sphere_in_frustum(frustum, object_center, object_radius) {
         return false;
     }
-    !occluders.iter().any(|o| is_occluded(camera, object_center, object_radius, o))
+    !occluders
+        .iter()
+        .any(|o| is_occluded(camera, object_center, object_radius, o))
 }
 
 #[cfg(test)]
@@ -327,45 +384,177 @@ mod tests {
 
     fn levels() -> Vec<LodLevel> {
         vec![
-            LodLevel { min_distance: 0.0, mesh_ref: "tree_high.glb".into(), triangle_count: 10_000 },
-            LodLevel { min_distance: 15.0, mesh_ref: "tree_mid.glb".into(), triangle_count: 2_000 },
-            LodLevel { min_distance: 40.0, mesh_ref: "tree_low.glb".into(), triangle_count: 200 },
+            LodLevel {
+                min_distance: 0.0,
+                mesh_ref: "tree_high.glb".into(),
+                triangle_count: 10_000,
+            },
+            LodLevel {
+                min_distance: 15.0,
+                mesh_ref: "tree_mid.glb".into(),
+                triangle_count: 2_000,
+            },
+            LodLevel {
+                min_distance: 40.0,
+                mesh_ref: "tree_low.glb".into(),
+                triangle_count: 200,
+            },
         ]
     }
 
     fn camera_frustum() -> Frustum {
         // Camera at origin looking down -Z, 90 deg FOV, 1:1 aspect.
-        frustum_from_camera([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], std::f32::consts::FRAC_PI_2, 1.0, 0.1, 100.0)
+        frustum_from_camera(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+            std::f32::consts::FRAC_PI_2,
+            1.0,
+            0.1,
+            100.0,
+        )
     }
 
     #[test]
     fn lod_switches_at_the_right_distances() {
         let model = LodModel::new("tree", levels()).unwrap();
-        assert_eq!(model.select(0.0).mesh_ref, "tree_high.glb");
-        assert_eq!(model.select(14.9).mesh_ref, "tree_high.glb");
-        assert_eq!(model.select(15.0).mesh_ref, "tree_mid.glb");
-        assert_eq!(model.select(39.9).mesh_ref, "tree_mid.glb");
-        assert_eq!(model.select(40.0).mesh_ref, "tree_low.glb");
-        assert_eq!(model.select(10_000.0).mesh_ref, "tree_low.glb");
-        assert_eq!(model.triangles_at(5.0), 10_000);
-        assert_eq!(model.triangles_at(20.0), 2_000);
-        assert_eq!(model.triangles_at(100.0), 200);
+        assert_eq!(model.select(0.0).unwrap().mesh_ref, "tree_high.glb");
+        assert_eq!(model.select(14.9).unwrap().mesh_ref, "tree_high.glb");
+        assert_eq!(model.select(15.0).unwrap().mesh_ref, "tree_mid.glb");
+        assert_eq!(model.select(39.9).unwrap().mesh_ref, "tree_mid.glb");
+        assert_eq!(model.select(40.0).unwrap().mesh_ref, "tree_low.glb");
+        assert_eq!(model.select(10_000.0).unwrap().mesh_ref, "tree_low.glb");
+        assert_eq!(model.triangles_at(5.0), Some(10_000));
+        assert_eq!(model.triangles_at(20.0), Some(2_000));
+        assert_eq!(model.triangles_at(100.0), Some(200));
+    }
+
+    #[test]
+    fn empty_lod_selection_returns_none() {
+        assert!(select_lod(&[], 10.0).is_none());
+        let model = LodModel::new("empty", vec![]);
+        assert!(model.is_none());
     }
 
     #[test]
     fn lod_model_sorts_levels_and_fills_level_zero() {
         let shuffled = vec![
-            LodLevel { min_distance: 40.0, mesh_ref: "low".into(), triangle_count: 1 },
-            LodLevel { min_distance: 10.0, mesh_ref: "mid".into(), triangle_count: 2 },
+            LodLevel {
+                min_distance: 40.0,
+                mesh_ref: "low".into(),
+                triangle_count: 1,
+            },
+            LodLevel {
+                min_distance: 10.0,
+                mesh_ref: "mid".into(),
+                triangle_count: 2,
+            },
         ];
         let model = LodModel::new("x", shuffled).unwrap();
         // Level 0 auto-filled from the nearest level.
         assert_eq!(model.levels[0].min_distance, 0.0);
         assert_eq!(model.levels[0].mesh_ref, "mid");
-        assert_eq!(model.select(5.0).mesh_ref, "mid");
-        assert_eq!(model.select(10.0).mesh_ref, "mid");
-        assert_eq!(model.select(40.0).mesh_ref, "low");
+        assert_eq!(model.select(5.0).unwrap().mesh_ref, "mid");
+        assert_eq!(model.select(10.0).unwrap().mesh_ref, "mid");
+        assert_eq!(model.select(40.0).unwrap().mesh_ref, "low");
         assert!(LodModel::new("x", vec![]).is_none());
+    }
+
+    #[test]
+    fn lod_model_rejects_nan_threshold_and_keeps_finite_selection_ordered() {
+        let invalid = vec![
+            LodLevel {
+                min_distance: 0.0,
+                mesh_ref: "near".into(),
+                triangle_count: 10,
+            },
+            LodLevel {
+                min_distance: f32::NAN,
+                mesh_ref: "invalid".into(),
+                triangle_count: 5,
+            },
+            LodLevel {
+                min_distance: 15.0,
+                mesh_ref: "far".into(),
+                triangle_count: 1,
+            },
+        ];
+        assert!(LodModel::new("nan", invalid).is_none());
+
+        let finite = LodModel::new(
+            "finite",
+            vec![
+                LodLevel {
+                    min_distance: 15.0,
+                    mesh_ref: "far".into(),
+                    triangle_count: 1,
+                },
+                LodLevel {
+                    min_distance: 0.0,
+                    mesh_ref: "near".into(),
+                    triangle_count: 10,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(finite.select(15.0).unwrap().mesh_ref, "far");
+    }
+
+    #[test]
+    fn lod_model_rejects_negative_threshold() {
+        let negative = vec![LodLevel {
+            min_distance: -1.0,
+            mesh_ref: "negative".into(),
+            triangle_count: 1,
+        }];
+        assert!(LodModel::new("negative", negative).is_none());
+    }
+
+    #[test]
+    fn select_lod_handles_unsorted_public_and_deserialized_levels() {
+        let unsorted = vec![
+            LodLevel {
+                min_distance: 0.0,
+                mesh_ref: "near".into(),
+                triangle_count: 10,
+            },
+            LodLevel {
+                min_distance: 40.0,
+                mesh_ref: "far".into(),
+                triangle_count: 1,
+            },
+            LodLevel {
+                min_distance: 10.0,
+                mesh_ref: "mid".into(),
+                triangle_count: 5,
+            },
+        ];
+        assert_eq!(select_lod(&unsorted, 15.0).unwrap().mesh_ref, "mid");
+
+        let thresholds_above_distance = [
+            LodLevel {
+                min_distance: 20.0,
+                mesh_ref: "far".into(),
+                triangle_count: 1,
+            },
+            LodLevel {
+                min_distance: 10.0,
+                mesh_ref: "mid".into(),
+                triangle_count: 5,
+            },
+        ];
+        assert_eq!(
+            select_lod(&thresholds_above_distance, 5.0)
+                .unwrap()
+                .mesh_ref,
+            "mid"
+        );
+
+        let model: LodModel = serde_json::from_str(
+            r#"{"model_id":"unsorted","levels":[{"min_distance":0.0,"mesh_ref":"near","triangle_count":10},{"min_distance":40.0,"mesh_ref":"far","triangle_count":1},{"min_distance":10.0,"mesh_ref":"mid","triangle_count":5}]}"#,
+        )
+        .unwrap();
+        assert_eq!(model.select(15.0).unwrap().mesh_ref, "mid");
     }
 
     #[test]
@@ -409,7 +598,10 @@ mod tests {
     fn occluder_hides_fully_behind_and_keeps_partially_visible() {
         let camera = [0.0, 0.0, 0.0];
         // Big wall sphere at z=-10, radius 5.
-        let wall = Occluder { center: [0.0, 0.0, -10.0], radius: 5.0 };
+        let wall = Occluder {
+            center: [0.0, 0.0, -10.0],
+            radius: 5.0,
+        };
         // Small object dead-centre behind it: hidden.
         assert!(is_occluded(camera, [0.0, 0.0, -20.0], 0.5, &wall));
         // Same distance but offset so it peeks out past the wall's
@@ -428,12 +620,41 @@ mod tests {
     }
 
     #[test]
+    fn occlusion_handles_large_finite_world_coordinates() {
+        let wall = Occluder {
+            center: [0.0, 0.0, -1.0e20],
+            radius: 5.0e19,
+        };
+        assert!(is_occluded(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, -2.0e20],
+            1.0e18,
+            &wall
+        ));
+    }
+
+    #[test]
     fn is_visible_combines_frustum_and_occlusion() {
         let f = camera_frustum();
         let camera = [0.0, 0.0, 0.0];
-        let wall = Occluder { center: [0.0, 0.0, -10.0], radius: 5.0 };
-        assert!(is_visible(&f, camera, [0.0, 0.0, -5.0], 0.5, &[wall.clone()]));
-        assert!(!is_visible(&f, camera, [0.0, 0.0, -20.0], 0.5, &[wall.clone()]));
+        let wall = Occluder {
+            center: [0.0, 0.0, -10.0],
+            radius: 5.0,
+        };
+        assert!(is_visible(
+            &f,
+            camera,
+            [0.0, 0.0, -5.0],
+            0.5,
+            &[wall.clone()]
+        ));
+        assert!(!is_visible(
+            &f,
+            camera,
+            [0.0, 0.0, -20.0],
+            0.5,
+            &[wall.clone()]
+        ));
         assert!(!is_visible(&f, camera, [0.0, 0.0, 5.0], 0.5, &[wall]));
         assert!(is_visible(&f, camera, [0.0, 0.0, -20.0], 0.5, &[]));
     }
@@ -444,7 +665,10 @@ mod tests {
         let json = serde_json::to_string(&model).unwrap();
         let back: LodModel = serde_json::from_str(&json).unwrap();
         assert_eq!(back, model);
-        let occ = Occluder { center: [1.0, 2.0, 3.0], radius: 4.0 };
+        let occ = Occluder {
+            center: [1.0, 2.0, 3.0],
+            radius: 4.0,
+        };
         let json = serde_json::to_string(&occ).unwrap();
         assert_eq!(serde_json::from_str::<Occluder>(&json).unwrap(), occ);
     }

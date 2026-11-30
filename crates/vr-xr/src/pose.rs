@@ -6,10 +6,11 @@
 //!
 //! - [`Pose::orientation`] is a quaternion `[x, y, z, w]`.
 //! - Euler angles are **radians**, order `Rz * Ry * Rx` — the same
-//!   order `renderer::Mat4::rotation_euler` uses, so a head pose
-//!   converted to a scene camera object's `rotation: Vec3` renders
-//!   the same orientation the pose describes (see
-//!   [`crate::scene::head_pose_to_camera_euler`]).
+//!   order `renderer::Mat4::rotation_euler` uses for object transforms.
+//!   [`crate::scene::head_pose_to_camera_euler`] stores that orientation
+//!   on a scene `Camera` object. Standard scene rendering resolves an
+//!   explicitly active scene camera, but OpenXR still has no stereo
+//!   submitter to render and compose per-eye views.
 //! - Matrices are column-major `[f32; 16]`, the layout WGSL
 //!   `mat4x4<f32>` expects.
 
@@ -25,16 +26,26 @@ pub struct Pose {
 
 impl Pose {
     pub fn identity() -> Self {
-        Self { position: [0.0, 0.0, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] }
+        Self {
+            position: [0.0, 0.0, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        }
     }
 
     pub fn new(position: [f32; 3], orientation: [f32; 4]) -> Self {
-        Self { position, orientation }.normalized()
+        Self {
+            position,
+            orientation,
+        }
+        .normalized()
     }
 
     /// Position + Euler angles (radians, `Rz * Ry * Rx`).
     pub fn from_position_euler(position: [f32; 3], rx: f32, ry: f32, rz: f32) -> Self {
-        Self { position, orientation: quat_from_euler(rx, ry, rz) }
+        Self {
+            position,
+            orientation: quat_from_euler(rx, ry, rz),
+        }
     }
 
     /// True when every component is finite and the quaternion is
@@ -53,20 +64,29 @@ impl Pose {
         let n2 = quat_norm_sq(self.orientation);
         if n2 <= 1e-12 || (n2 - 1.0).abs() < 1e-12 {
             if n2 <= 1e-12 {
-                return Self { position: self.position, orientation: [0.0, 0.0, 0.0, 1.0] };
+                return Self {
+                    position: self.position,
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                };
             }
             return self;
         }
         let n = n2.sqrt();
         let o = self.orientation;
-        Self { position: self.position, orientation: [o[0] / n, o[1] / n, o[2] / n, o[3] / n] }
+        Self {
+            position: self.position,
+            orientation: [o[0] / n, o[1] / n, o[2] / n, o[3] / n],
+        }
     }
 
     /// `self * other`: apply `other` first, then `self`
     /// (parent * child composition, OpenXR space semantics).
     pub fn compose(&self, other: &Pose) -> Pose {
         Pose {
-            position: add3(self.position, quat_rotate_vec(self.orientation, other.position)),
+            position: add3(
+                self.position,
+                quat_rotate_vec(self.orientation, other.position),
+            ),
             orientation: quat_mul(self.orientation, other.orientation),
         }
         .normalized()
@@ -305,7 +325,9 @@ mod tests {
         let view = p.to_view_matrix();
         // view * model applied to the pose position lands at origin.
         let at_origin = mat4_mul_point(view, p.position);
-        assert!(approx(at_origin[0], 0.0) && approx(at_origin[1], 0.0) && approx(at_origin[2], 0.0));
+        assert!(
+            approx(at_origin[0], 0.0) && approx(at_origin[1], 0.0) && approx(at_origin[2], 0.0)
+        );
         // A point 1 m in front of the head is at z = -1 in view space.
         let ahead = p.transform_point([0.0, 0.0, -1.0]);
         let in_view = mat4_mul_point(view, ahead);
@@ -325,12 +347,22 @@ mod tests {
 
     #[test]
     fn invalid_poses_are_rejected() {
-        let nan = Pose { position: [f32::NAN, 0.0, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] };
+        let nan = Pose {
+            position: [f32::NAN, 0.0, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
         assert!(!nan.is_valid());
-        let short = Pose { position: [0.0; 3], orientation: [0.0, 0.0, 0.0, 0.5] };
+        let short = Pose {
+            position: [0.0; 3],
+            orientation: [0.0, 0.0, 0.0, 0.5],
+        };
         assert!(!short.is_valid());
         // A zero quaternion normalizes to identity instead of NaN.
-        let zero = Pose { position: [0.0; 3], orientation: [0.0; 4] }.normalized();
+        let zero = Pose {
+            position: [0.0; 3],
+            orientation: [0.0; 4],
+        }
+        .normalized();
         assert_eq!(zero.orientation, [0.0, 0.0, 0.0, 1.0]);
     }
 

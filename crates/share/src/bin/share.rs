@@ -82,8 +82,7 @@ fn main() {
                 .join("..")
         });
     // Normalize (drop the `../..`) so printed paths are clean.
-    let workspace_root =
-        std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
+    let workspace_root = std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
     let mut config = ShareConfig::new(workspace_root, project);
     config.itch_user = itch_user;
     config.itch_project = itch_project;
@@ -101,8 +100,22 @@ fn main() {
 
 fn cmd_status(config: &ShareConfig) -> i32 {
     println!("key slot: {}", config.key_path().display());
-    println!("itch.io API key: {}", if key_present(config) { "present" } else { "MISSING" });
-    println!("butler: {}", if butler_available(&config.butler_program()) { "installed" } else { "MISSING" });
+    println!(
+        "itch.io API key: {}",
+        if key_present(config) {
+            "present"
+        } else {
+            "MISSING"
+        }
+    );
+    println!(
+        "butler: {}",
+        if butler_available(&config.butler_program()) {
+            "installed"
+        } else {
+            "MISSING"
+        }
+    );
     match config.itch_target() {
         Ok(t) => println!("itch target: {t}:html"),
         Err(_) => println!("itch target: (no user set — pass --itch-user)"),
@@ -122,8 +135,16 @@ fn cmd_export(config: &ShareConfig) -> i32 {
     match export_html(config) {
         Ok(outcome) => {
             println!("exported: {}", outcome.bundle.dir.display());
-            println!("  loader: {} ({} bytes)", outcome.bundle.html_path.display(), outcome.bundle.html_bytes);
-            println!("  wasm:   {} ({} bytes)", outcome.bundle.wasm_path.display(), outcome.bundle.wasm_bytes);
+            println!(
+                "  loader: {} ({} bytes)",
+                outcome.bundle.html_path.display(),
+                outcome.bundle.html_bytes
+            );
+            println!(
+                "  wasm:   {} ({} bytes)",
+                outcome.bundle.wasm_path.display(),
+                outcome.bundle.wasm_bytes
+            );
             0
         }
         Err(e) => {
@@ -133,13 +154,33 @@ fn cmd_export(config: &ShareConfig) -> i32 {
     }
 }
 
-fn zip_path_for(config: &ShareConfig) -> PathBuf {
-    config
+fn zip_path_for(config: &ShareConfig) -> Result<PathBuf, ShareError> {
+    let name = &config.project_name;
+    if name.trim().is_empty()
+        || name == "."
+        || name == ".."
+        || name.chars().any(|character| {
+            character == '/' || character == '\\' || character == ':' || character.is_control()
+        })
+    {
+        return Err(ShareError::InvalidConfig(
+            "project name must be a safe filename without path separators or control characters"
+                .to_string(),
+        ));
+    }
+    Ok(config
         .workspace_root
-        .join(format!("{}-web.zip", config.project_name))
+        .join(format!("{}-web.zip", config.project_name)))
 }
 
 fn cmd_zip(config: &ShareConfig) -> i32 {
+    let zip_path = match zip_path_for(config) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
     let bundle = match export_html(config) {
         Ok(o) => o.bundle,
         Err(e) => {
@@ -147,9 +188,14 @@ fn cmd_zip(config: &ShareConfig) -> i32 {
             return 1;
         }
     };
-    match create_zip(&bundle.dir, &zip_path_for(config)) {
+    match create_zip(&bundle.dir, &zip_path) {
         Ok(info) => {
-            println!("zip: {} ({} bytes, {} files)", info.path.display(), info.bytes, info.entries.len());
+            println!(
+                "zip: {} ({} bytes, {} files)",
+                info.path.display(),
+                info.bytes,
+                info.entries.len()
+            );
             0
         }
         Err(e) => {
@@ -183,7 +229,13 @@ fn cmd_serve(config: &ShareConfig) -> i32 {
 }
 
 fn cmd_publish(config: &ShareConfig, dry_run: bool) -> i32 {
-    let zip_path = zip_path_for(config);
+    let zip_path = match zip_path_for(config) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
     if dry_run {
         return match publish_dry_run(config, &zip_path) {
             Ok(text) => {
@@ -237,4 +289,38 @@ fn _project_url(config: &ShareConfig) -> Option<String> {
         config.itch_user.as_deref()?,
         &config.itch_project_slug(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip_path_rejects_traversal_and_absolute_project_names() {
+        let workspace = PathBuf::from("/tmp/share-workspace");
+        for name in [
+            "../outside",
+            "/tmp/outside",
+            r#"..\outside"#,
+            r#"C:\outside"#,
+            "",
+            "   ",
+        ] {
+            let config = ShareConfig::new(&workspace, name);
+            let error = zip_path_for(&config).unwrap_err();
+            assert!(
+                matches!(&error, ShareError::InvalidConfig(_)),
+                "{name:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn zip_path_keeps_safe_project_names_inside_workspace() {
+        let config = ShareConfig::new("/tmp/share-workspace", "my-game");
+        assert_eq!(
+            zip_path_for(&config).unwrap(),
+            PathBuf::from("/tmp/share-workspace/my-game-web.zip")
+        );
+    }
 }

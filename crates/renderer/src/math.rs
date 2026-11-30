@@ -88,6 +88,64 @@ impl Mat4 {
             .mul(&Self::scale(sx, sy, sz))
     }
 
+    /// Inverse-transpose of the upper-left 3x3 transform, packed as
+    /// three padded columns for WGSL vertex attributes. A singular or
+    /// non-finite transform, or an inverse that cannot be represented
+    /// in `f32`, falls back to identity rather than emitting NaN normals.
+    pub fn normal_matrix(&self) -> [[f32; 4]; 3] {
+        let m = &self.0;
+        // `f32` cofactors/determinants overflow for ordinary finite
+        // transforms such as a uniform 1e20 scale. Widen before
+        // multiplying so the fallback is reserved for truly singular,
+        // non-finite, or unrepresentable inverse matrices.
+        let a = [m[0] as f64, m[1] as f64, m[2] as f64];
+        let b = [m[4] as f64, m[5] as f64, m[6] as f64];
+        let c = [m[8] as f64, m[9] as f64, m[10] as f64];
+        let c0 = cross_f64(b, c);
+        let c1 = cross_f64(c, a);
+        let c2 = cross_f64(a, b);
+        let determinant = dot_f64(a, c0);
+        if !determinant.is_finite() || determinant == 0.0 {
+            return [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ];
+        }
+        let normal_matrix = [
+            [
+                (c0[0] / determinant) as f32,
+                (c0[1] / determinant) as f32,
+                (c0[2] / determinant) as f32,
+                0.0,
+            ],
+            [
+                (c1[0] / determinant) as f32,
+                (c1[1] / determinant) as f32,
+                (c1[2] / determinant) as f32,
+                0.0,
+            ],
+            [
+                (c2[0] / determinant) as f32,
+                (c2[1] / determinant) as f32,
+                (c2[2] / determinant) as f32,
+                0.0,
+            ],
+        ];
+        if normal_matrix
+            .iter()
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ];
+        }
+        normal_matrix
+    }
+
     pub fn mul(&self, other: &Self) -> Self {
         let a = &self.0;
         let b = &other.0;
@@ -200,7 +258,19 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+fn dot_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn cross_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -268,9 +338,66 @@ mod tests {
         assert!((p[0]).abs() < 1e-5 && (p[1]).abs() < 1e-5 && (p[2] + 5.0).abs() < 1e-5);
     }
 
+    #[test]
+    fn non_uniform_scale_normal_matrix_keeps_normals_perpendicular_to_surfaces() {
+        let model = Mat4::trs(0.0, 0.0, 0.0, 0.31, -0.47, 0.82, 2.0, 0.5, 3.0);
+        let normal = [1.0, 1.0, 0.0];
+        let tangent = [1.0, -1.0, 0.0];
+        let normal_matrix = model.normal_matrix();
+        let world_normal = [
+            normal_matrix[0][0] * normal[0]
+                + normal_matrix[1][0] * normal[1]
+                + normal_matrix[2][0] * normal[2],
+            normal_matrix[0][1] * normal[0]
+                + normal_matrix[1][1] * normal[1]
+                + normal_matrix[2][1] * normal[2],
+            normal_matrix[0][2] * normal[0]
+                + normal_matrix[1][2] * normal[1]
+                + normal_matrix[2][2] * normal[2],
+        ];
+        let world_tangent = model.rotate_vector(tangent);
+        assert!(dot(world_normal, world_tangent).abs() < 1e-5);
+    }
+
+    #[test]
+    fn normal_matrix_handles_small_but_invertible_uniform_scale() {
+        let scale = 1e-5;
+        let normal_matrix = Mat4::scale(scale, scale, scale).normal_matrix();
+
+        // Uniform scale leaves the transform invertible at every nonzero
+        // magnitude, and its inverse-transpose is reciprocal scale.
+        for column in 0..3 {
+            for row in 0..3 {
+                let expected = if column == row { 1.0 / scale } else { 0.0 };
+                assert!(
+                    (normal_matrix[column][row] - expected).abs() < 1.0,
+                    "normal matrix [{column}][{row}] = {}, expected {expected}",
+                    normal_matrix[column][row]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normal_matrix_handles_large_but_invertible_uniform_scale() {
+        let scale = 1e20;
+        let normal_matrix = Mat4::scale(scale, scale, scale).normal_matrix();
+        for column in 0..3 {
+            for row in 0..3 {
+                let value = normal_matrix[column][row];
+                if column == row {
+                    assert!(
+                        (value - 1e-20).abs() < 1e-25,
+                        "normal matrix [{column}][{row}] = {value}, expected 1e-20"
+                    );
+                } else {
+                    assert_eq!(value, 0.0);
+                }
+            }
+        }
+    }
+
     fn apply(m: &Mat4, p: [f32; 3]) -> f32 {
-        let x = m.0[0] * p[0] + m.0[4] * p[1] + m.0[8] * p[2] + m.0[12];
-        let y = m.0[1] * p[0] + m.0[5] * p[1] + m.0[9] * p[2] + m.0[13];
         let z = m.0[2] * p[0] + m.0[6] * p[1] + m.0[10] * p[2] + m.0[14];
         let w = m.0[3] * p[0] + m.0[7] * p[1] + m.0[11] * p[2] + m.0[15];
         z / w

@@ -140,10 +140,7 @@ pub fn run_retrieve(backend: &ModelingBackend, state: &mut ModelingTabState, n: 
         })
         .collect();
     if state.retrieved.is_empty() {
-        state.error = Some(format!(
-            "No RAG examples matched \"{}\"",
-            state.rag_prompt
-        ));
+        state.error = Some(format!("No RAG examples matched \"{}\"", state.rag_prompt));
     }
     state.retrieved.len()
 }
@@ -196,13 +193,13 @@ pub fn extract_three_code(reply: &str) -> String {
 /// No bundled model, no second client: the same `byok` crate the
 /// chat uses.
 /// Build a tokio runtime: multi-thread on native, current-thread
-/// on wasm32 (`Runtime::new` needs `rt-multi-thread`, which tokio
-/// refuses on wasm32).
-#[cfg(not(target_arch = "wasm32"))]
+/// on WebAssembly (`Runtime::new` needs `rt-multi-thread`, which
+/// tokio refuses on wasm targets).
+#[cfg(not(target_family = "wasm"))]
 fn new_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Runtime::new()
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 fn new_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -240,10 +237,7 @@ pub fn generate_code(
 /// `state.error` + `state.validation = Invalid(reason)` and the
 /// error is returned — the tab never claims an export worked
 /// unless the file was produced and passed validation.
-pub fn export_generated(
-    state: &mut ModelingTabState,
-    out_path: &Path,
-) -> Result<PathBuf, String> {
+pub fn export_generated(state: &mut ModelingTabState, out_path: &Path) -> Result<PathBuf, String> {
     let code = match &state.generated_code {
         Some(c) if !c.trim().is_empty() => c.clone(),
         _ => {
@@ -426,9 +420,7 @@ mod tests {
                                                 .and_then(|v| v.trim().parse::<usize>().ok())
                                         })
                                         .unwrap_or(0);
-                                    if raw.len()
-                                        >= text.find("\r\n\r\n").unwrap_or(0) + 4 + len
-                                    {
+                                    if raw.len() >= text.find("\r\n\r\n").unwrap_or(0) + 4 + len {
                                         break;
                                     }
                                 }
@@ -569,8 +561,7 @@ mod tests {
         assert_eq!(run_retrieve(&b, &mut st, 2), 2);
         let msgs = generation_messages(&b, &st);
         let mock = MockByok::new(TEST_CUBE_CODE);
-        let code = generate_code(&mock.config(), &msgs)
-            .expect("mock LLM must return code");
+        let code = generate_code(&mock.config(), &msgs).expect("mock LLM must return code");
         mock.finish();
         assert!(
             code.contains("createScene(THREE)"),
@@ -614,20 +605,14 @@ mod tests {
         let mut st = state();
         let out = std::env::temp_dir().join("stanbeyond-modeling-test-none.glb");
         assert!(export_generated(&mut st, &out).is_err());
-        assert!(matches!(
-            st.validation,
-            Some(GlbValidation::Invalid(_))
-        ));
+        assert!(matches!(st.validation, Some(GlbValidation::Invalid(_))));
         // Garbage bytes never validate (proves the validate step
         // without Node).
         let bad = glb_tab::validate_glb_bytes(b"not a glb at all, just text");
         assert!(bad.is_err());
         let mut st2 = state();
         st2.validation = Some(GlbValidation::Invalid(format!("{bad:?}")));
-        assert!(matches!(
-            st2.validation,
-            Some(GlbValidation::Invalid(_))
-        ));
+        assert!(matches!(st2.validation, Some(GlbValidation::Invalid(_))));
     }
 
     #[test]
@@ -641,14 +626,12 @@ mod tests {
             .expect("Goblin asset must exist in the index");
         let mut editor = EditorState::new_empty("LibImport");
         let (id, note) = import_library_asset(&mut editor, &b, &goblin.id).unwrap();
-        let obj = editor
-            .scene
-            .objects
-            .iter()
-            .find(|o| o.id == id)
-            .unwrap();
+        let obj = editor.scene.objects.iter().find(|o| o.id == id).unwrap();
         assert_eq!(obj.kind, engine_core::ObjectKind::Model3d);
-        assert!(note.contains("re-resolution"), "note must be honest: {note}");
+        assert!(
+            note.contains("re-resolution"),
+            "note must be honest: {note}"
+        );
     }
 
     #[test]
@@ -665,8 +648,7 @@ mod tests {
         st.generated_code = Some(TEST_CUBE_CODE.to_string());
         assert!(!st.retrieved.is_empty());
 
-        let session =
-            crate::ChatSession::new_without_byok().expect("chat session must start");
+        let session = crate::ChatSession::new_without_byok().expect("chat session must start");
         assert!(session.mcp_connected());
         for ex in &st.retrieved {
             assert!(

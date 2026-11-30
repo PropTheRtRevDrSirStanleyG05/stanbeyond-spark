@@ -20,16 +20,24 @@ pub enum DialogueError {
     NoStartNode(String),
     #[error("duplicate node id '{0}' in tree '{1}'")]
     DuplicateNode(String, String),
+    #[error("duplicate choice id '{0}' in node '{1}'")]
+    DuplicateChoice(String, String),
     #[error("node '{0}' points at missing node '{1}'")]
     MissingTarget(String, String),
     #[error("node '{0}' not found in tree '{1}'")]
     NodeNotFound(String, String),
+    #[error("dialogue session has already ended")]
+    SessionEnded,
+    #[error("dialogue session is bound to tree '{session}', not '{supplied}'")]
+    TreeMismatch { session: String, supplied: String },
     #[error("choice '{0}' not available at node '{1}' (hidden by conditions or unknown id)")]
     ChoiceNotAvailable(String, String),
     #[error("dialogue tree '{0}' has no node '{1}'")]
     UnknownNode(String, String),
     #[error("quest '{0}' not found in quest log")]
     QuestNotFound(String),
+    #[error("quest '{0}' is not completed yet")]
+    QuestNotCompleted(String),
     #[error("quest '{0}' is already completed")]
     QuestAlreadyCompleted(String),
     #[error("serde error: {0}")]
@@ -54,13 +62,25 @@ pub struct FlagCondition {
 
 impl FlagCondition {
     pub fn is_set(flag: impl Into<String>) -> Self {
-        Self { flag: flag.into(), value: None, negated: false }
+        Self {
+            flag: flag.into(),
+            value: None,
+            negated: false,
+        }
     }
     pub fn equals(flag: impl Into<String>, value: impl Into<String>) -> Self {
-        Self { flag: flag.into(), value: Some(value.into()), negated: false }
+        Self {
+            flag: flag.into(),
+            value: Some(value.into()),
+            negated: false,
+        }
     }
     pub fn not_set(flag: impl Into<String>) -> Self {
-        Self { flag: flag.into(), value: None, negated: true }
+        Self {
+            flag: flag.into(),
+            value: None,
+            negated: true,
+        }
     }
     /// Evaluate against the live flag map.
     pub fn holds(&self, flags: &HashMap<String, String>) -> bool {
@@ -68,7 +88,11 @@ impl FlagCondition {
             None => flags.contains_key(&self.flag),
             Some(v) => flags.get(&self.flag).map(|got| got == v).unwrap_or(false),
         };
-        if self.negated { !present } else { present }
+        if self.negated {
+            !present
+        } else {
+            present
+        }
     }
 }
 
@@ -81,12 +105,18 @@ pub enum DialogueEffect {
     /// Clear a flag entirely.
     ClearFlag { flag: String },
     /// Grant a reward (item / currency / XP) to the player.
-    GiveReward { reward_id: String, #[serde(default = "one")] amount: u32 },
+    GiveReward {
+        reward_id: String,
+        #[serde(default = "one")]
+        amount: u32,
+    },
     /// Set a named game variable (e.g. "reputation" -> "5").
     SetVariable { name: String, value: String },
 }
 
-fn one() -> u32 { 1 }
+fn one() -> u32 {
+    1
+}
 
 /// A reward granted by a choice or a quest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,8 +210,17 @@ pub struct DialogueTree {
 }
 
 impl DialogueTree {
-    pub fn new(id: impl Into<String>, title: impl Into<String>, start_node: impl Into<String>) -> Self {
-        Self { id: id.into(), title: title.into(), start_node: start_node.into(), nodes: Vec::new() }
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        start_node: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            start_node: start_node.into(),
+            nodes: Vec::new(),
+        }
     }
     pub fn node(&self, id: &str) -> Option<&DialogueNode> {
         self.nodes.iter().find(|n| n.id == id)
@@ -192,10 +231,13 @@ impl DialogueTree {
     /// Dropdown-friendly list of every node's id + speaker + first line,
     /// for the editor's node-picker dropdown.
     pub fn node_options(&self) -> Vec<(String, String)> {
-        self.nodes.iter().map(|n| (n.id.clone(), format!("{}: {}", n.speaker, n.text))).collect()
+        self.nodes
+            .iter()
+            .map(|n| (n.id.clone(), format!("{}: {}", n.speaker, n.text)))
+            .collect()
     }
-    /// Validate structure: start exists, no duplicate ids, every
-    /// `next_node` target exists.
+    /// Validate structure: start exists, node IDs and per-node choice IDs
+    /// are unique, and every `next_node` target exists.
     pub fn validate(&self) -> Result<(), DialogueError> {
         if self.node(&self.start_node).is_none() {
             return Err(DialogueError::NoStartNode(self.id.clone()));
@@ -207,7 +249,11 @@ impl DialogueTree {
             }
         }
         for n in &self.nodes {
+            let mut choice_ids = HashSet::new();
             for c in &n.choices {
+                if !choice_ids.insert(c.id.clone()) {
+                    return Err(DialogueError::DuplicateChoice(c.id.clone(), n.id.clone()));
+                }
                 if let Some(t) = &c.next_node {
                     if self.node(t).is_none() {
                         return Err(DialogueError::MissingTarget(n.id.clone(), t.clone()));
@@ -234,6 +280,8 @@ pub struct AdvanceOutcome {
 pub struct DialogueSession {
     pub tree_id: String,
     pub current_node: String,
+    #[serde(default)]
+    pub ended: bool,
     pub flags: HashMap<String, String>,
     pub variables: HashMap<String, String>,
     pub rewards_granted: Vec<Reward>,
@@ -247,6 +295,7 @@ impl DialogueSession {
         Ok(Self {
             tree_id: tree.id.clone(),
             current_node: tree.start_node.clone(),
+            ended: false,
             flags,
             variables: HashMap::new(),
             rewards_granted: Vec::new(),
@@ -255,8 +304,23 @@ impl DialogueSession {
     }
     /// Choices the player can actually see right now (conditions applied).
     pub fn available_choices<'a>(&self, tree: &'a DialogueTree) -> Vec<&'a DialogueChoice> {
+        if self.ended || tree.id != self.tree_id {
+            return Vec::new();
+        }
         match tree.node(&self.current_node) {
-            Some(n) => n.choices.iter().filter(|c| c.available(&self.flags)).collect(),
+            Some(n) => {
+                let mut choice_id_counts: HashMap<&str, usize> = HashMap::new();
+                for choice in &n.choices {
+                    *choice_id_counts.entry(choice.id.as_str()).or_default() += 1;
+                }
+                n.choices
+                    .iter()
+                    .filter(|choice| {
+                        choice.available(&self.flags)
+                            && choice_id_counts.get(choice.id.as_str()) == Some(&1)
+                    })
+                    .collect()
+            }
             None => Vec::new(),
         }
     }
@@ -269,17 +333,54 @@ impl DialogueSession {
             .collect()
     }
     /// Pick a choice by id. Applies its effects, then moves on.
-    pub fn advance(&mut self, tree: &DialogueTree, choice_id: &str) -> Result<AdvanceOutcome, DialogueError> {
-        let node = tree
-            .node(&self.current_node)
-            .ok_or_else(|| DialogueError::NodeNotFound(self.current_node.clone(), tree.id.clone()))?;
+    pub fn advance(
+        &mut self,
+        tree: &DialogueTree,
+        choice_id: &str,
+    ) -> Result<AdvanceOutcome, DialogueError> {
+        if tree.id != self.tree_id {
+            return Err(DialogueError::TreeMismatch {
+                session: self.tree_id.clone(),
+                supplied: tree.id.clone(),
+            });
+        }
+        if self.ended {
+            return Err(DialogueError::SessionEnded);
+        }
+        let node = tree.node(&self.current_node).ok_or_else(|| {
+            DialogueError::NodeNotFound(self.current_node.clone(), tree.id.clone())
+        })?;
+        if node
+            .choices
+            .iter()
+            .filter(|choice| choice.id == choice_id)
+            .count()
+            > 1
+        {
+            return Err(DialogueError::DuplicateChoice(
+                choice_id.to_string(),
+                node.id.clone(),
+            ));
+        }
         let choice = node
             .choices
             .iter()
             .find(|c| c.id == choice_id && c.available(&self.flags))
-            .ok_or_else(|| DialogueError::ChoiceNotAvailable(choice_id.to_string(), node.id.clone()))?
+            .ok_or_else(|| {
+                DialogueError::ChoiceNotAvailable(choice_id.to_string(), node.id.clone())
+            })?
             .clone();
-        let mut outcome = AdvanceOutcome { current_node: None, ended: false, rewards_granted: Vec::new(), flags_set: Vec::new() };
+        if let Some(next) = &choice.next_node {
+            if tree.node(next).is_none() {
+                return Err(DialogueError::UnknownNode(tree.id.clone(), next.clone()));
+            }
+        }
+        let mut outcome = AdvanceOutcome {
+            current_node: None,
+            ended: false,
+            rewards_granted: Vec::new(),
+            flags_set: Vec::new(),
+        };
         for effect in &choice.effects {
             match effect {
                 DialogueEffect::SetFlag { flag, value } => {
@@ -290,7 +391,10 @@ impl DialogueSession {
                     self.flags.remove(flag);
                 }
                 DialogueEffect::GiveReward { reward_id, amount } => {
-                    let r = Reward { reward_id: reward_id.clone(), amount: *amount };
+                    let r = Reward {
+                        reward_id: reward_id.clone(),
+                        amount: *amount,
+                    };
                     self.rewards_granted.push(r.clone());
                     outcome.rewards_granted.push(r);
                 }
@@ -299,16 +403,15 @@ impl DialogueSession {
                 }
             }
         }
-        self.history.push((self.current_node.clone(), choice.id.clone()));
+        self.history
+            .push((self.current_node.clone(), choice.id.clone()));
         match &choice.next_node {
             Some(next) => {
-                if tree.node(next).is_none() {
-                    return Err(DialogueError::UnknownNode(tree.id.clone(), next.clone()));
-                }
                 self.current_node = next.clone();
                 outcome.current_node = Some(next.clone());
             }
             None => {
+                self.ended = true;
                 outcome.ended = true;
             }
         }
@@ -323,7 +426,11 @@ impl DialogueSession {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QuestObjective {
     /// Complete when a flag is set (to `value`, if given).
-    FlagSet { flag: String, #[serde(default, skip_serializing_if = "Option::is_none")] value: Option<String> },
+    FlagSet {
+        flag: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+    },
     /// Complete when the player has talked to an NPC (dialogue tree id).
     TalkTo { npc: String },
     /// Complete when the player is in a given scene.
@@ -352,8 +459,12 @@ impl QuestObjective {
                 None => state.flags.contains_key(flag),
             },
             QuestObjective::TalkTo { npc } => state.talked_to.contains(npc),
-            QuestObjective::ReachScene { scene_id } => state.current_scene.as_deref() == Some(scene_id.as_str()),
-            QuestObjective::Collect { counter, count } => state.counters.get(counter).copied().unwrap_or(0) >= *count,
+            QuestObjective::ReachScene { scene_id } => {
+                state.current_scene.as_deref() == Some(scene_id.as_str())
+            }
+            QuestObjective::Collect { counter, count } => {
+                state.counters.get(counter).copied().unwrap_or(0) >= *count
+            }
         }
     }
 }
@@ -403,7 +514,9 @@ pub struct Quest {
 }
 
 impl Default for QuestStatus {
-    fn default() -> Self { QuestStatus::NotStarted }
+    fn default() -> Self {
+        QuestStatus::NotStarted
+    }
 }
 
 impl Quest {
@@ -424,7 +537,10 @@ impl Quest {
     }
     /// Objective checklist for the editor: (label, done?).
     pub fn objective_checklist(&self, state: &QuestState) -> Vec<(String, bool)> {
-        self.objectives.iter().map(|o| (o.label(), o.is_complete(state))).collect()
+        self.objectives
+            .iter()
+            .map(|o| (o.label(), o.is_complete(state)))
+            .collect()
     }
 }
 
@@ -436,45 +552,59 @@ pub struct QuestLog {
 }
 
 impl QuestLog {
-    pub fn new() -> Self { Self::default() }
-    pub fn add(&mut self, quest: Quest) { self.quests.push(quest); }
-    pub fn get(&self, id: &str) -> Option<&Quest> { self.quests.iter().find(|q| q.id == id) }
-    pub fn get_mut(&mut self, id: &str) -> Option<&mut Quest> { self.quests.iter_mut().find(|q| q.id == id) }
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn add(&mut self, quest: Quest) {
+        self.quests.push(quest);
+    }
+    pub fn get(&self, id: &str) -> Option<&Quest> {
+        self.quests.iter().find(|q| q.id == id)
+    }
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Quest> {
+        self.quests.iter_mut().find(|q| q.id == id)
+    }
     pub fn start(&mut self, id: &str) -> Result<(), DialogueError> {
-        let q = self.get_mut(id).ok_or_else(|| DialogueError::QuestNotFound(id.to_string()))?;
+        let q = self
+            .get_mut(id)
+            .ok_or_else(|| DialogueError::QuestNotFound(id.to_string()))?;
         if q.status == QuestStatus::NotStarted {
             q.status = QuestStatus::Active;
         }
         Ok(())
     }
-    /// Check every active quest against live state. Returns the ids of
-    /// quests that just completed (and marks them Completed). Rewards
-    /// are returned alongside so the caller can grant them once.
-    pub fn check_all(&mut self, state: &QuestState) -> Vec<(String, Vec<Reward>)> {
+    /// Check active quests against live state and return ids that just
+    /// completed. This is a notification only; use `turn_in` to claim rewards.
+    pub fn check_all(&mut self, state: &QuestState) -> Vec<String> {
         let mut done = Vec::new();
         for q in self.quests.iter_mut() {
             if q.status == QuestStatus::Active && q.objectives_complete(state) {
                 q.status = QuestStatus::Completed;
-                done.push((q.id.clone(), q.rewards.clone()));
+                done.push(q.id.clone());
             }
         }
         done
     }
-    /// Claim a completed quest's rewards; marks it TurnedIn.
+    /// Claim a completed quest's rewards exactly once; marks it TurnedIn.
     pub fn turn_in(&mut self, id: &str) -> Result<Vec<Reward>, DialogueError> {
-        let q = self.get_mut(id).ok_or_else(|| DialogueError::QuestNotFound(id.to_string()))?;
+        let q = self
+            .get_mut(id)
+            .ok_or_else(|| DialogueError::QuestNotFound(id.to_string()))?;
         if q.status == QuestStatus::TurnedIn {
             return Err(DialogueError::QuestAlreadyCompleted(id.to_string()));
         }
         if q.status != QuestStatus::Completed {
-            return Err(DialogueError::QuestAlreadyCompleted(id.to_string()));
+            return Err(DialogueError::QuestNotCompleted(id.to_string()));
         }
         q.status = QuestStatus::TurnedIn;
         Ok(q.rewards.clone())
     }
     /// Dropdown-friendly quest list for the editor: (id, title, status).
     pub fn quest_options(&self) -> Vec<(String, String, QuestStatus)> {
-        self.quests.iter().map(|q| (q.id.clone(), q.title.clone(), q.status)).collect()
+        self.quests
+            .iter()
+            .map(|q| (q.id.clone(), q.title.clone(), q.status))
+            .collect()
     }
 }
 
@@ -492,19 +622,32 @@ mod tests {
             choices: vec![
                 DialogueChoice::new("ask_help", "How can I help?")
                     .to("quest_offer")
-                    .effect(DialogueEffect::SetFlag { flag: "met_elder".into(), value: "true".into() }),
+                    .effect(DialogueEffect::SetFlag {
+                        flag: "met_elder".into(),
+                        value: "true".into(),
+                    }),
                 DialogueChoice::new("secret", "Tell me the secret.")
                     .to("secret")
                     .when(FlagCondition::equals("has_key", "true")),
                 DialogueChoice::new("bye", "Goodbye.").to("farewell"),
             ],
         };
-        let mut offer = DialogueNode::new("quest_offer", "Elder", "Fetch 3 planks and the bridge can be mended.");
+        let mut offer = DialogueNode::new(
+            "quest_offer",
+            "Elder",
+            "Fetch 3 planks and the bridge can be mended.",
+        );
         offer.choices.push(
             DialogueChoice::new("accept", "I'll fetch the planks.")
                 .to("farewell")
-                .effect(DialogueEffect::SetFlag { flag: "quest_planks".into(), value: "accepted".into() })
-                .effect(DialogueEffect::GiveReward { reward_id: "map".into(), amount: 1 }),
+                .effect(DialogueEffect::SetFlag {
+                    flag: "quest_planks".into(),
+                    value: "accepted".into(),
+                })
+                .effect(DialogueEffect::GiveReward {
+                    reward_id: "map".into(),
+                    amount: 1,
+                }),
         );
         let secret = DialogueNode::new("secret", "Elder", "The key opens the old cellar.");
         let farewell = DialogueNode::new("farewell", "Elder", "Safe travels.");
@@ -522,14 +665,20 @@ mod tests {
         let binding = s.choice_options(&tree);
         let opts: Vec<&str> = binding.iter().map(|(id, _)| id.as_str()).collect();
         assert!(opts.contains(&"ask_help") && opts.contains(&"bye"));
-        assert!(!opts.contains(&"secret"), "secret choice must be hidden without has_key=true");
+        assert!(
+            !opts.contains(&"secret"),
+            "secret choice must be hidden without has_key=true"
+        );
         // Picking a hidden choice is an error, not a panic.
         assert!(s.advance(&tree, "secret").is_err());
         // With the flag set, the gated choice appears.
         let mut flags = HashMap::new();
         flags.insert("has_key".into(), "true".into());
         let mut s2 = DialogueSession::new(&tree, flags).unwrap();
-        assert!(s2.choice_options(&tree).iter().any(|(id, _)| id == "secret"));
+        assert!(s2
+            .choice_options(&tree)
+            .iter()
+            .any(|(id, _)| id == "secret"));
         let out = s2.advance(&tree, "secret").unwrap();
         assert_eq!(out.current_node.as_deref(), Some("secret"));
         assert!(!out.ended);
@@ -544,10 +693,109 @@ mod tests {
         assert_eq!(s.flags.get("met_elder").map(String::as_str), Some("true"));
         let out = s.advance(&tree, "accept").unwrap();
         assert_eq!(out.current_node.as_deref(), Some("farewell"));
-        assert!(!out.ended, "accept leads to the farewell node, which ends the talk by having no choices");
-        assert_eq!(s.flags.get("quest_planks").map(String::as_str), Some("accepted"));
-        assert_eq!(s.rewards_granted, vec![Reward { reward_id: "map".into(), amount: 1 }]);
+        assert!(
+            !out.ended,
+            "accept leads to the farewell node, which ends the talk by having no choices"
+        );
+        assert_eq!(
+            s.flags.get("quest_planks").map(String::as_str),
+            Some("accepted")
+        );
+        assert_eq!(
+            s.rewards_granted,
+            vec![Reward {
+                reward_id: "map".into(),
+                amount: 1
+            }]
+        );
         assert_eq!(s.history.len(), 2);
+    }
+
+    #[test]
+    fn session_rejects_different_tree_id_for_choices_and_advance() {
+        let tree = sample_tree();
+        let mut session = DialogueSession::new(&tree, HashMap::new()).unwrap();
+        let mut other = tree.clone();
+        other.id = "different".into();
+        other.nodes[0].choices[0].effects = vec![DialogueEffect::SetFlag {
+            flag: "foreign_effect".into(),
+            value: "applied".into(),
+        }];
+
+        assert!(session.available_choices(&other).is_empty());
+        assert!(matches!(
+            session.advance(&other, "ask_help"),
+            Err(DialogueError::TreeMismatch { .. })
+        ));
+        assert!(!session.flags.contains_key("foreign_effect"));
+        assert_eq!(session.current_node, "greet");
+
+        assert!(session
+            .available_choices(&tree)
+            .iter()
+            .any(|c| c.id == "ask_help"));
+        assert!(session.advance(&tree, "ask_help").is_ok());
+    }
+
+    #[test]
+    fn ending_choice_makes_session_terminal() {
+        let mut tree = DialogueTree::new("end", "End", "start");
+        tree.nodes.push(DialogueNode {
+            id: "start".into(),
+            speaker: "NPC".into(),
+            text: "Bye".into(),
+            text_key: String::new(),
+            choices: vec![DialogueChoice::new("bye", "Goodbye")],
+        });
+        let mut session = DialogueSession::new(&tree, HashMap::new()).unwrap();
+        let outcome = session.advance(&tree, "bye").unwrap();
+        assert!(outcome.ended);
+        let state_after_end = session.clone();
+        assert!(session.available_choices(&tree).is_empty());
+        assert!(session.choice_options(&tree).is_empty());
+
+        assert!(matches!(
+            session.advance(&tree, "bye"),
+            Err(DialogueError::SessionEnded)
+        ));
+        assert_eq!(session.history, state_after_end.history);
+    }
+
+    #[test]
+    fn missing_target_error_does_not_mutate_session() {
+        let mut tree = DialogueTree::new("mutable", "Mutable", "start");
+        tree.nodes.push(DialogueNode {
+            id: "start".into(),
+            speaker: "NPC".into(),
+            text: "Go".into(),
+            text_key: String::new(),
+            choices: vec![DialogueChoice::new("go", "Go")
+                .to("removed")
+                .effect(DialogueEffect::SetFlag {
+                    flag: "changed".into(),
+                    value: "yes".into(),
+                })
+                .effect(DialogueEffect::GiveReward {
+                    reward_id: "coin".into(),
+                    amount: 3,
+                })],
+        });
+        tree.nodes
+            .push(DialogueNode::new("removed", "NPC", "Removed later"));
+        let mut session = DialogueSession::new(&tree, HashMap::new()).unwrap();
+        tree.nodes.retain(|node| node.id != "removed");
+        let state_before = session.clone();
+
+        assert!(matches!(
+            session.advance(&tree, "go"),
+            Err(DialogueError::UnknownNode(id, target)) if id == "mutable" && target == "removed"
+        ));
+        assert_eq!(session.current_node, state_before.current_node);
+        assert_eq!(session.flags, state_before.flags);
+        assert_eq!(session.variables, state_before.variables);
+        assert_eq!(session.rewards_granted, state_before.rewards_granted);
+        assert_eq!(session.history, state_before.history);
+        assert_eq!(session.ended, state_before.ended);
     }
 
     #[test]
@@ -557,10 +805,75 @@ mod tests {
         assert!(matches!(bad.validate(), Err(DialogueError::NoStartNode(_))));
         let mut bad2 = DialogueTree::new("bad2", "Bad2", "a");
         bad2.nodes.push(DialogueNode {
-            id: "a".into(), speaker: "X".into(), text: "hi".into(), text_key: String::new(),
+            id: "a".into(),
+            speaker: "X".into(),
+            text: "hi".into(),
+            text_key: String::new(),
             choices: vec![DialogueChoice::new("go", "Go").to("nowhere")],
         });
-        assert!(matches!(bad2.validate(), Err(DialogueError::MissingTarget(_, _))));
+        assert!(matches!(
+            bad2.validate(),
+            Err(DialogueError::MissingTarget(_, _))
+        ));
+    }
+
+    #[test]
+    fn validation_rejects_duplicate_choice_ids_within_a_node() {
+        let mut tree = DialogueTree::new("duplicate", "Duplicate", "start");
+        let mut node = DialogueNode::new("start", "NPC", "Choose");
+        node.choices.push(DialogueChoice::new("same", "First"));
+        node.choices.push(DialogueChoice::new("same", "Second"));
+        tree.nodes.push(node);
+
+        assert!(matches!(
+            tree.validate(),
+            Err(DialogueError::DuplicateChoice(id, node)) if id == "same" && node == "start"
+        ));
+    }
+
+    #[test]
+    fn advance_rejects_duplicate_choice_added_after_session_creation_without_effects() {
+        let mut tree = DialogueTree::new("mutable", "Mutable", "start");
+        let mut node = DialogueNode::new("start", "NPC", "Choose");
+        node.choices.push(
+            DialogueChoice::new("take", "Take")
+                .effect(DialogueEffect::SetFlag {
+                    flag: "first_effect".into(),
+                    value: "applied".into(),
+                })
+                .effect(DialogueEffect::GiveReward {
+                    reward_id: "coin".into(),
+                    amount: 1,
+                }),
+        );
+        tree.nodes.push(node);
+        let mut session = DialogueSession::new(&tree, HashMap::new()).unwrap();
+
+        tree.nodes[0]
+            .choices
+            .push(
+                DialogueChoice::new("take", "Different take").effect(DialogueEffect::SetFlag {
+                    flag: "second_effect".into(),
+                    value: "applied".into(),
+                }),
+            );
+        let state_before = session.clone();
+
+        assert!(
+            session.available_choices(&tree).is_empty(),
+            "choices that advance rejects as duplicate IDs must not be exposed"
+        );
+        assert!(session.choice_options(&tree).is_empty());
+        assert!(matches!(
+            session.advance(&tree, "take"),
+            Err(DialogueError::DuplicateChoice(id, node)) if id == "take" && node == "start"
+        ));
+        assert_eq!(session.current_node, state_before.current_node);
+        assert_eq!(session.flags, state_before.flags);
+        assert_eq!(session.variables, state_before.variables);
+        assert_eq!(session.rewards_granted, state_before.rewards_granted);
+        assert_eq!(session.history, state_before.history);
+        assert_eq!(session.ended, state_before.ended);
     }
 
     #[test]
@@ -574,15 +887,27 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let back: DialogueSession = serde_json::from_str(&json).unwrap();
         assert_eq!(back.current_node, "quest_offer");
-        assert_eq!(back.flags.get("met_elder").map(String::as_str), Some("true"));
+        assert_eq!(
+            back.flags.get("met_elder").map(String::as_str),
+            Some("true")
+        );
     }
 
     #[test]
     fn quest_completes_when_its_flag_is_set() {
         let mut quest = Quest::new("planks", "Mend the Bridge");
-        quest.objectives.push(QuestObjective::FlagSet { flag: "planks_done".into(), value: None });
-        quest.objectives.push(QuestObjective::Collect { counter: "planks".into(), count: 3 });
-        quest.rewards.push(Reward { reward_id: "gold".into(), amount: 50 });
+        quest.objectives.push(QuestObjective::FlagSet {
+            flag: "planks_done".into(),
+            value: None,
+        });
+        quest.objectives.push(QuestObjective::Collect {
+            counter: "planks".into(),
+            count: 3,
+        });
+        quest.rewards.push(Reward {
+            reward_id: "gold".into(),
+            amount: 50,
+        });
         let mut log = QuestLog::new();
         log.add(quest);
         log.start("planks").unwrap();
@@ -590,18 +915,34 @@ mod tests {
         let mut state = QuestState::default();
         state.counters.insert("planks".into(), 2);
         assert!(log.check_all(&state).is_empty());
-        // Flag set + counter reached -> completes, rewards returned once.
+        // Flag set + counter reached -> reports completion without returning rewards.
         state.flags.insert("planks_done".into(), "true".into());
         state.counters.insert("planks".into(), 3);
         let done = log.check_all(&state);
-        assert_eq!(done.len(), 1);
-        assert_eq!(done[0].0, "planks");
-        assert_eq!(done[0].1, vec![Reward { reward_id: "gold".into(), amount: 50 }]);
-        assert!(log.check_all(&state).is_empty(), "already completed: must not re-fire");
+        assert_eq!(done, vec!["planks".to_string()]);
+        assert!(
+            log.check_all(&state).is_empty(),
+            "already completed: must not re-fire"
+        );
         assert_eq!(log.get("planks").unwrap().status, QuestStatus::Completed);
-        assert_eq!(log.turn_in("planks").unwrap().len(), 1);
+        assert_eq!(
+            log.turn_in("planks").unwrap(),
+            vec![Reward {
+                reward_id: "gold".into(),
+                amount: 50
+            }]
+        );
         assert_eq!(log.get("planks").unwrap().status, QuestStatus::TurnedIn);
         assert!(log.turn_in("planks").is_err(), "double turn-in rejected");
+    }
+
+    #[test]
+    fn turn_in_of_not_started_or_active_quest_reports_not_completed() {
+        let mut log = QuestLog::new();
+        log.add(Quest::new("q", "Quest"));
+        assert!(matches!(log.turn_in("q"), Err(DialogueError::QuestNotCompleted(id)) if id == "q"));
+        log.start("q").unwrap();
+        assert!(matches!(log.turn_in("q"), Err(DialogueError::QuestNotCompleted(id)) if id == "q"));
     }
 
     #[test]
@@ -612,20 +953,46 @@ mod tests {
             talked_to: ["elder".into()].into_iter().collect(),
             counters: [("coins".into(), 5)].into_iter().collect(),
         };
-        assert!(QuestObjective::TalkTo { npc: "elder".into() }.is_complete(&state));
-        assert!(!QuestObjective::TalkTo { npc: "smith".into() }.is_complete(&state));
-        assert!(QuestObjective::ReachScene { scene_id: "village".into() }.is_complete(&state));
-        assert!(QuestObjective::Collect { counter: "coins".into(), count: 5 }.is_complete(&state));
-        assert!(!QuestObjective::Collect { counter: "coins".into(), count: 6 }.is_complete(&state));
-        assert!(!QuestObjective::FlagSet { flag: "x".into(), value: None }.is_complete(&state));
+        assert!(QuestObjective::TalkTo {
+            npc: "elder".into()
+        }
+        .is_complete(&state));
+        assert!(!QuestObjective::TalkTo {
+            npc: "smith".into()
+        }
+        .is_complete(&state));
+        assert!(QuestObjective::ReachScene {
+            scene_id: "village".into()
+        }
+        .is_complete(&state));
+        assert!(QuestObjective::Collect {
+            counter: "coins".into(),
+            count: 5
+        }
+        .is_complete(&state));
+        assert!(!QuestObjective::Collect {
+            counter: "coins".into(),
+            count: 6
+        }
+        .is_complete(&state));
+        assert!(!QuestObjective::FlagSet {
+            flag: "x".into(),
+            value: None
+        }
+        .is_complete(&state));
     }
 
     #[test]
     fn quest_serde_round_trip() {
         let mut log = QuestLog::new();
         let mut q = Quest::new("q1", "First Quest");
-        q.objectives.push(QuestObjective::ReachScene { scene_id: "cave".into() });
-        q.rewards.push(Reward { reward_id: "sword".into(), amount: 1 });
+        q.objectives.push(QuestObjective::ReachScene {
+            scene_id: "cave".into(),
+        });
+        q.rewards.push(Reward {
+            reward_id: "sword".into(),
+            amount: 1,
+        });
         log.add(q);
         let json = serde_json::to_string(&log).unwrap();
         let back: QuestLog = serde_json::from_str(&json).unwrap();

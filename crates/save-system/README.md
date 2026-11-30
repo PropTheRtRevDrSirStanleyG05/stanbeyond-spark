@@ -47,6 +47,11 @@ shows "save is corrupted" instead of crashing. A corrupt settings
 file is the same clean error (defaults are NOT silently substituted
 for a corrupt file; only a *missing* file yields defaults).
 
+For bounded loading, each save file is limited to 64 MiB and the
+settings file to 1 MiB. Writes above those limits return
+`SaveError::TooLarge`; oversized files on disk return a clean
+`SaveError::Corrupt` without reading the entire file into memory.
+
 ## Editor-UI seam (for the shell/editor worker)
 
 | UI element | Crate API |

@@ -95,8 +95,16 @@ pub struct ControllerState {
 }
 
 impl ControllerState {
-    pub const BUTTON_NAMES: [&'static str; 8] =
-        ["trigger", "squeeze", "thumbstick_click", "button_a_x", "button_b_y", "menu", "system", "thumbrest_touch"];
+    pub const BUTTON_NAMES: [&'static str; 8] = [
+        "trigger",
+        "squeeze",
+        "thumbstick_click",
+        "button_a_x",
+        "button_b_y",
+        "menu",
+        "system",
+        "thumbrest_touch",
+    ];
 
     pub fn button_pressed(&self, index: usize) -> bool {
         index < 32 && (self.buttons >> index) & 1 == 1
@@ -206,6 +214,7 @@ pub struct MockRuntime {
     running: bool,
     frame_index: u64,
     head_pose: Pose,
+    ipd_m: f32,
     fov: Fov,
     view_size: (u32, u32),
 }
@@ -221,7 +230,8 @@ impl MockRuntime {
         Self {
             running: false,
             frame_index: 0,
-            head_pose: Pose::from_position_euler([0.0, 1.6, 0.0], 0.0, 0.0, 0.0),
+            head_pose: Pose::from_position_euler([0.0, 1.6, 0.15], 0.0, 0.0, 0.0),
+            ipd_m: DEFAULT_IPD_M,
             fov: Fov::symmetric(0.8),
             view_size: (1024, 1024),
         }
@@ -243,12 +253,13 @@ impl MockRuntime {
         // ~31 s, slow enough to watch, fast enough to see move.
         let t = index as f32 * 0.02;
         let yaw = t * 0.2;
-        let head = Pose::from_position_euler(
-            [0.15 * (t * 0.2).sin(), 1.6, 0.15 * (t * 0.2).cos()],
+        let drift = Pose::from_position_euler(
+            [0.15 * (t * 0.2).sin(), 0.0, 0.15 * ((t * 0.2).cos() - 1.0)],
             0.0,
             yaw,
             0.0,
         );
+        let head = self.head_pose.compose(&drift);
         // Controllers: fixed offsets in head space, so they move
         // with the head — like hands held in front of the chest.
         let mk_controller = |hand: Hand, side: f32| {
@@ -267,7 +278,7 @@ impl MockRuntime {
                 buttons: if (index / 30) % 2 == 0 { 1 << 0 } else { 0 },
             }
         };
-        let views = crate::views::stereo_views(&head, DEFAULT_IPD_M, self.fov, self.view_size);
+        let views = crate::views::stereo_views(&head, self.ipd_m, self.fov, self.view_size);
         StereoFrame {
             frame_index: index,
             predicted_display_time_ns: index as i64 * 20_000_000,
@@ -275,7 +286,10 @@ impl MockRuntime {
             head,
             head_tracking: TrackingState::Valid,
             views,
-            controllers: [mk_controller(Hand::Left, -1.0), mk_controller(Hand::Right, 1.0)],
+            controllers: [
+                mk_controller(Hand::Left, -1.0),
+                mk_controller(Hand::Right, 1.0),
+            ],
         }
     }
 }
@@ -290,15 +304,18 @@ impl XrRuntimeBackend for MockRuntime {
             available: true,
             name: "Mock (scripted poses, no headset)".to_string(),
             version: "0.1.0".to_string(),
-            reason: Some("no real runtime — scripted poses only, never claim headset parity".to_string()),
+            reason: Some(
+                "no real runtime — scripted poses only, never claim headset parity".to_string(),
+            ),
             recommended_view_size: self.view_size,
             horizontal_fov_deg: self.fov.horizontal_deg(),
         }
     }
 
-    fn begin_session(&mut self, _config: &VrConfig) -> Result<(), VrError> {
+    fn begin_session(&mut self, config: &VrConfig) -> Result<(), VrError> {
         self.running = true;
         self.frame_index = 0;
+        self.ipd_m = config.ipd_m;
         Ok(())
     }
 
@@ -336,7 +353,10 @@ mod tests {
         let info = null.probe();
         assert!(!info.available);
         assert!(info.status_line().starts_with("No XR runtime"));
-        assert!(matches!(null.begin_session(&VrConfig::default()), Err(VrError::RuntimeUnavailable(_))));
+        assert!(matches!(
+            null.begin_session(&VrConfig::default()),
+            Err(VrError::RuntimeUnavailable(_))
+        ));
         assert!(!null.is_session_running());
         assert!(matches!(null.poll_frame(), Err(VrError::NotRunning)));
     }
@@ -366,6 +386,40 @@ mod tests {
         mock.end_session();
         assert!(!mock.is_session_running());
         assert!(matches!(mock.poll_frame(), Err(VrError::NotRunning)));
+    }
+
+    #[test]
+    fn mock_uses_set_head_pose_as_drift_origin_and_configured_ipd() {
+        let origin = Pose::from_position_euler([2.0, 1.4, -3.0], 0.0, 0.6, 0.0);
+        let mut mock = MockRuntime::new();
+        mock.set_head_pose(origin);
+        mock.begin_session(&VrConfig {
+            ipd_m: 0.074,
+            ..VrConfig::default()
+        })
+        .unwrap();
+        let first = mock.poll_frame().unwrap().unwrap();
+        let later = mock.poll_frame().unwrap().unwrap();
+        assert_eq!(first.head.position, origin.position);
+        assert_eq!(first.head.orientation, origin.orientation);
+        assert_ne!(later.head.position, first.head.position);
+        for frame in [first, later] {
+            let dx = frame.views.right.pose.position[0] - frame.views.left.pose.position[0];
+            let dy = frame.views.right.pose.position[1] - frame.views.left.pose.position[1];
+            let dz = frame.views.right.pose.position[2] - frame.views.left.pose.position[2];
+            assert!(((dx * dx + dy * dy + dz * dz).sqrt() - 0.074).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn mock_default_ipd_is_preserved_at_session_start() {
+        let mut mock = MockRuntime::new();
+        mock.begin_session(&VrConfig::default()).unwrap();
+        let frame = mock.poll_frame().unwrap().unwrap();
+        let dx = frame.views.right.pose.position[0] - frame.views.left.pose.position[0];
+        let dy = frame.views.right.pose.position[1] - frame.views.left.pose.position[1];
+        let dz = frame.views.right.pose.position[2] - frame.views.left.pose.position[2];
+        assert!(((dx * dx + dy * dy + dz * dz).sqrt() - DEFAULT_IPD_M).abs() < 1e-6);
     }
 
     #[test]

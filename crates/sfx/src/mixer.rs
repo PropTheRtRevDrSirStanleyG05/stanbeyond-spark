@@ -26,7 +26,12 @@ pub struct Voice {
 
 impl Voice {
     pub fn new(name: &str, samples: Vec<f32>, volume: f32) -> Self {
-        Self { samples, position: 0, volume, name: name.to_string() }
+        Self {
+            samples,
+            position: 0,
+            volume,
+            name: name.to_string(),
+        }
     }
 
     pub fn finished(&self) -> bool {
@@ -48,7 +53,11 @@ pub struct Mixer {
 
 impl Mixer {
     pub fn new(master_volume: f32) -> Self {
-        Self { master_volume: master_volume.clamp(0.0, 1.0), voices: Vec::new(), last_clipped: 0 }
+        Self {
+            master_volume: master_volume.clamp(0.0, 1.0),
+            voices: Vec::new(),
+            last_clipped: 0,
+        }
     }
 
     /// Add a voice (e.g. `render(&jump(), 44100)`).
@@ -62,28 +71,55 @@ impl Mixer {
     }
 
     /// Mix the next `n` samples. Finished voices are dropped.
-    /// Returns mono PCM in [-1, 1]; `self.last_clipped` counts how
+    /// Returns mono PCM in [-1, 1]; allocation failure returns empty without
+    /// advancing voices. `self.last_clipped` counts how
     /// many samples hit the ceiling on this call (0 = clean mix).
     pub fn mix(&mut self, n: usize) -> Vec<f32> {
-        let mut out = vec![0.0f32; n];
+        // Accumulate wider than the public f32 sample format so a large
+        // collection of finite voices cannot overflow into infinity/NaN.
+        let mut sums = Vec::new();
+        if sums.try_reserve_exact(n).is_err() {
+            self.last_clipped = 0;
+            return Vec::new();
+        }
+        sums.resize(n, 0.0f64);
+        let mut out = Vec::new();
+        if out.try_reserve_exact(n).is_err() {
+            self.last_clipped = 0;
+            return Vec::new();
+        }
         let mut clipped = 0usize;
         for v in &mut self.voices {
-            for i in 0..n {
-                if v.position + i < v.samples.len() {
-                    out[i] += v.samples[v.position + i] * v.volume;
+            let sample_count = n.min(v.samples.len().saturating_sub(v.position));
+            for i in 0..sample_count {
+                let sample_index = v.position + i;
+                if v.samples[sample_index].is_finite() {
+                    let gain = if v.volume.is_finite() {
+                        v.volume.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    sums[i] += f64::from(v.samples[sample_index]) * f64::from(gain);
                 }
             }
-            v.position += n;
+            v.position = v.position.saturating_add(n);
         }
-        for s in &mut out {
-            *s *= self.master_volume;
-            if *s > 1.0 {
-                *s = 1.0;
+        let master = if self.master_volume.is_finite() {
+            self.master_volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        for sum in sums {
+            let sample = sum * f64::from(master);
+            out.push(if sample > 1.0 {
                 clipped += 1;
-            } else if *s < -1.0 {
-                *s = -1.0;
+                1.0
+            } else if sample < -1.0 {
                 clipped += 1;
-            }
+                -1.0
+            } else {
+                sample as f32
+            });
         }
         self.last_clipped = clipped;
         self.voices.retain(|v| !v.finished());
@@ -109,10 +145,21 @@ mod tests {
         let out = m.mix(100);
         assert_eq!(out.len(), 100);
         for s in &out {
-            assert!((*s - 0.4).abs() < 1e-6, "sum of two 0.2 voices must be 0.4, got {s}");
+            assert!(
+                (*s - 0.4).abs() < 1e-6,
+                "sum of two 0.2 voices must be 0.4, got {s}"
+            );
         }
         assert_eq!(m.last_clipped, 0);
         assert_eq!(m.active_voices(), 0, "finished voices are dropped");
+    }
+
+    #[test]
+    fn mixer_returns_empty_when_requested_output_cannot_be_allocated() {
+        let mut mixer = Mixer::new(1.0);
+        assert!(mixer.mix(usize::MAX).is_empty());
+        assert_eq!(mixer.last_clipped, 0);
+        assert!(mixer.voices.is_empty());
     }
 
     #[test]
@@ -121,7 +168,10 @@ mod tests {
         m.add_voice(Voice::new("a", vec![0.8f32; 10], 0.5));
         let out = m.mix(10);
         for s in &out {
-            assert!((*s - 0.2).abs() < 1e-6, "0.8 * 0.5 voice * 0.5 master = 0.2, got {s}");
+            assert!(
+                (*s - 0.2).abs() < 1e-6,
+                "0.8 * 0.5 voice * 0.5 master = 0.2, got {s}"
+            );
         }
     }
 
@@ -137,7 +187,10 @@ mod tests {
             assert!(*s <= 1.0 && *s >= -1.0, "mixer output escaped [-1, 1]: {s}");
         }
         assert_eq!(out[0], 1.0);
-        assert!(m.last_clipped > 0, "the ceiling must have engaged and been counted");
+        assert!(
+            m.last_clipped > 0,
+            "the ceiling must have engaged and been counted"
+        );
     }
 
     #[test]
@@ -147,7 +200,10 @@ mod tests {
         m.add_voice(Voice::new("coin", render(&coin(), 44100), 0.7));
         let out = m.mix(44100);
         assert_eq!(out.len(), 44100);
-        assert!(out.iter().any(|s| s.abs() > 0.05), "mixed presets must be audible");
+        assert!(
+            out.iter().any(|s| s.abs() > 0.05),
+            "mixed presets must be audible"
+        );
         assert!(out.iter().all(|s| s.abs() <= 1.0));
         assert_eq!(m.active_voices(), 0, "both presets finish within 1s");
     }
@@ -159,5 +215,40 @@ mod tests {
         assert_eq!(m.mix(2), vec![0.1, 0.2]);
         assert_eq!(m.mix(2), vec![0.3, 0.4]);
         assert_eq!(m.mix(2), vec![0.0, 0.0], "voice exhausted -> silence");
+    }
+    #[test]
+    fn mixer_sanitizes_non_finite_audio_inputs() {
+        let mut m = Mixer::new(1.0);
+        m.master_volume = f32::NAN;
+        m.add_voice(Voice::new(
+            "bad",
+            vec![f32::NAN, f32::INFINITY, 0.5],
+            f32::INFINITY,
+        ));
+        let out = m.mix(3);
+        assert!(out.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn mixer_drops_voice_with_maximum_finished_position() {
+        let mut voice = Voice::new("finished", vec![0.5], 1.0);
+        voice.position = usize::MAX;
+        let mut m = Mixer::new(1.0);
+        m.add_voice(voice);
+
+        assert_eq!(m.mix(1), vec![0.0]);
+        assert!(m.voices.is_empty(), "finished voices are dropped");
+    }
+
+    #[test]
+    fn mixer_sanitizes_overflow_from_finite_voice_samples() {
+        let mut m = Mixer::new(1.0);
+        for sample in [f32::MAX, f32::MAX, -f32::MAX, -f32::MAX] {
+            m.add_voice(Voice::new("extreme", vec![sample], 1.0));
+        }
+
+        let output = m.mix(1);
+        assert!(output[0].is_finite(), "overflow must not leak NaN/inf");
+        assert_eq!(output[0], 0.0, "symmetric voices cancel");
     }
 }

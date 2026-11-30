@@ -58,13 +58,16 @@ impl ModSource {
 
     /// Sources that can be reloaded live when their file changes.
     pub fn is_hot_reloadable(&self) -> bool {
-        matches!(self, ModSource::Wasm | ModSource::Lua | ModSource::Basic | ModSource::Json)
+        matches!(
+            self,
+            ModSource::Wasm | ModSource::Lua | ModSource::Basic | ModSource::Json
+        )
     }
 }
 
 /// Manifest JSON that sits alongside every mod/addon/script.
 /// Filename: `manifest.json` in the mod's folder, or `<name>.manifest.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ModManifest {
     pub name: String,
     pub version: String,
@@ -89,12 +92,48 @@ pub struct ModManifest {
     pub description: String,
     /// Whether the mod is enabled. Default true for JSON/script,
     /// but native mods are NEVER auto-enabled (see `requires_opt_in`).
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
 }
 
-fn default_true() -> bool {
-    true
+impl<'de> Deserialize<'de> for ModManifest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct ManifestFields {
+            name: String,
+            version: String,
+            engine_version: String,
+            kind: ModKind,
+            source: ModSource,
+            #[serde(default)]
+            entry_point: Option<String>,
+            #[serde(default)]
+            library: Option<String>,
+            #[serde(default)]
+            permissions: Vec<String>,
+            #[serde(default)]
+            description: String,
+            #[serde(default)]
+            enabled: Option<bool>,
+        }
+
+        let fields = ManifestFields::deserialize(deserializer)?;
+        Ok(Self {
+            name: fields.name,
+            version: fields.version,
+            engine_version: fields.engine_version,
+            kind: fields.kind,
+            source: fields.source,
+            entry_point: fields.entry_point,
+            library: fields.library,
+            permissions: fields.permissions,
+            description: fields.description,
+            enabled: fields.enabled.unwrap_or(fields.source != ModSource::Native),
+        })
+    }
 }
 
 impl ModManifest {
@@ -210,7 +249,11 @@ impl ModRegistry {
     }
 
     pub fn add(&mut self, entry: ModEntry) {
-        if let Some(e) = self.entries.iter_mut().find(|e| e.manifest.name == entry.manifest.name) {
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.manifest.name == entry.manifest.name)
+        {
             *e = entry;
         } else {
             self.entries.push(entry);
@@ -247,11 +290,28 @@ impl ModRegistry {
 /// A mod pack: a `.zip` / `.sbmod` single-file bundle containing a
 /// `manifest.json` at the root plus the mod's files (DLL/.so/.wasm/.lua
 /// + assets). Dropped into `mods/`, auto-detected and installed as one
-/// mod. No C# assemblies, no Python mods.
+///   mod. No C# assemblies, no Python mods.
 pub struct ModPack {
     pub manifest: ModManifest,
     /// File names inside the pack (relative paths).
     pub files: Vec<String>,
+}
+
+// Bound both metadata work and decompressed payloads from untrusted archives.
+const MAX_MOD_PACK_ENTRIES: usize = 4096;
+const MAX_MOD_PACK_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
+
+fn account_mod_pack_entry(total: &mut u64, size: u64) -> Result<(), String> {
+    *total = total
+        .checked_add(size)
+        .ok_or_else(|| "mod pack decompressed size overflow".to_string())?;
+    if *total > MAX_MOD_PACK_DECOMPRESSED_BYTES {
+        return Err(format!(
+            "mod pack exceeds decompressed size limit of {} bytes",
+            MAX_MOD_PACK_DECOMPRESSED_BYTES
+        ));
+    }
+    Ok(())
 }
 
 impl ModPack {
@@ -262,16 +322,25 @@ impl ModPack {
             return Err("not a mod pack: missing zip magic (PK\\x03\\x04)".to_string());
         }
         let cursor = std::io::Cursor::new(bytes);
-        let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("invalid mod pack zip: {}", e))?;
+        let mut archive =
+            zip::ZipArchive::new(cursor).map_err(|e| format!("invalid mod pack zip: {}", e))?;
+        if archive.len() > MAX_MOD_PACK_ENTRIES {
+            return Err(format!(
+                "mod pack exceeds entry count limit of {}",
+                MAX_MOD_PACK_ENTRIES
+            ));
+        }
+        let mut decompressed_bytes = 0u64;
         let mut manifest: Option<ModManifest> = None;
         let mut files = Vec::new();
         for i in 0..archive.len() {
             let file = archive
                 .by_index(i)
                 .map_err(|e| format!("invalid mod pack entry {}: {}", i, e))?;
+            account_mod_pack_entry(&mut decompressed_bytes, file.size())?;
             let name = file.name().to_string();
             if name == "manifest.json" {
-                let mut m: ModManifest = serde_json::from_reader(file)
+                let m: ModManifest = serde_json::from_reader(file)
                     .map_err(|e| format!("mod pack manifest.json is invalid: {}", e))?;
                 m.validate()?;
                 manifest = Some(m);
@@ -279,55 +348,236 @@ impl ModPack {
                 files.push(name);
             }
         }
-        let manifest = manifest.ok_or_else(|| "mod pack has no manifest.json at the root".to_string())?;
+        let manifest =
+            manifest.ok_or_else(|| "mod pack has no manifest.json at the root".to_string())?;
         Ok(Self { manifest, files })
     }
+}
+
+fn safe_archive_entry_path(name: &str) -> Result<std::path::PathBuf, String> {
+    // ZIP paths are conventionally slash-separated, but normalize backslashes
+    // too so a Windows path cannot become traversal when installed elsewhere.
+    let normalized = name.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    let has_drive_prefix =
+        bytes.get(1) == Some(&b':') && bytes.first().is_some_and(|b| b.is_ascii_alphabetic());
+    let has_unsafe_component = normalized.split('/').any(|component| {
+        if component.is_empty() {
+            return false;
+        }
+        let windows_normalized = component.trim_end_matches([' ', '.']);
+        component.contains(':')
+            || windows_normalized.is_empty()
+            || windows_normalized == "."
+            || windows_normalized == ".."
+    });
+    let path = std::path::Path::new(&normalized);
+    let has_platform_unsafe_component = path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::RootDir
+                | std::path::Component::ParentDir
+                | std::path::Component::Prefix(_)
+        )
+    });
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || has_drive_prefix
+        || has_unsafe_component
+        || has_platform_unsafe_component
+    {
+        return Err(format!(
+            "mod pack entry '{}' is unsafe (path traversal)",
+            name
+        ));
+    }
+    Ok(path.to_path_buf())
 }
 
 /// Install a pack's bytes into `mods_dir/<sanitized mod name>/`.
 /// Rejects path traversal (entries with `..` or absolute paths) and
 /// refuses to overwrite an already-installed mod of the same name
 /// unless `overwrite` is true. Returns the installed ModEntry.
-pub fn install_pack(bytes: &[u8], mods_dir: &std::path::Path, overwrite: bool) -> Result<ModEntry, String> {
+pub fn install_pack(
+    bytes: &[u8],
+    mods_dir: &std::path::Path,
+    overwrite: bool,
+) -> Result<ModEntry, String> {
     let pack = ModPack::inspect(bytes)?;
     let safe_name: String = pack
         .manifest
         .name
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
+    if safe_name.is_empty() {
+        return Err("mod pack name does not produce a valid install directory".to_string());
+    }
     let target = mods_dir.join(&safe_name);
-    if target.exists() && !overwrite {
+    if std::fs::symlink_metadata(&target).is_ok() && !overwrite {
         return Err(format!(
             "mod '{}' is already installed at {}; pass overwrite to replace it",
             pack.manifest.name,
             target.display()
         ));
     }
-    std::fs::create_dir_all(&target).map_err(|e| format!("cannot create {}: {}", target.display(), e))?;
+
+    // Validate every path before writing any archive content, preventing a
+    // later unsafe entry from leaving an earlier partial extraction behind.
     let cursor = std::io::Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("invalid mod pack zip: {}", e))?;
+    let mut archive =
+        zip::ZipArchive::new(cursor).map_err(|e| format!("invalid mod pack zip: {}", e))?;
+    if archive.len() > MAX_MOD_PACK_ENTRIES {
+        return Err(format!(
+            "mod pack exceeds entry count limit of {}",
+            MAX_MOD_PACK_ENTRIES
+        ));
+    }
+    let mut safe_paths = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
-        let mut file = archive
+        let file = archive
             .by_index(i)
             .map_err(|e| format!("invalid mod pack entry {}: {}", i, e))?;
-        let name = file.name().to_string();
-        if name.contains("..") || name.starts_with('/') || name.starts_with('\\') {
-            return Err(format!("mod pack entry '{}' is unsafe (path traversal)", name));
-        }
-        let out = target.join(&name);
-        if file.is_dir() {
-            std::fs::create_dir_all(&out).map_err(|e| format!("cannot create {}: {}", out.display(), e))?;
-        } else {
-            if let Some(parent) = out.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
-            }
-            let mut f = std::fs::File::create(&out)
-                .map_err(|e| format!("cannot write {}: {}", out.display(), e))?;
-            std::io::copy(&mut file, &mut f).map_err(|e| format!("cannot write {}: {}", out.display(), e))?;
-        }
+        safe_paths.push(safe_archive_entry_path(file.name())?);
     }
+
+    std::fs::create_dir_all(mods_dir)
+        .map_err(|e| format!("cannot create {}: {}", mods_dir.display(), e))?;
+    let staging_root = loop {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let candidate = mods_dir.join(format!(
+            ".{}.staging-{}-{}",
+            safe_name,
+            std::process::id(),
+            nonce
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create {}: {}", candidate.display(), e)),
+        }
+    };
+    let staging_payload = staging_root.join("payload");
+    if let Err(e) = std::fs::create_dir(&staging_payload) {
+        let _ = std::fs::remove_dir_all(&staging_root);
+        return Err(format!(
+            "cannot create {}: {}",
+            staging_payload.display(),
+            e
+        ));
+    }
+
+    let extraction = (|| -> Result<(), String> {
+        let cursor = std::io::Cursor::new(bytes);
+        let mut archive =
+            zip::ZipArchive::new(cursor).map_err(|e| format!("invalid mod pack zip: {}", e))?;
+        let mut extracted_bytes = 0u64;
+        for (i, relative_path) in safe_paths.iter().enumerate() {
+            let file = archive
+                .by_index(i)
+                .map_err(|e| format!("invalid mod pack entry {}: {}", i, e))?;
+            let out = staging_payload.join(relative_path);
+            if file.is_dir() {
+                std::fs::create_dir_all(&out)
+                    .map_err(|e| format!("cannot create {}: {}", out.display(), e))?;
+            } else {
+                let declared_size = file.size();
+                account_mod_pack_entry(&mut extracted_bytes, declared_size)?;
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+                }
+                let mut f = std::fs::File::create(&out)
+                    .map_err(|e| format!("cannot write {}: {}", out.display(), e))?;
+                let copied = std::io::copy(
+                    &mut std::io::Read::take(file, declared_size.saturating_add(1)),
+                    &mut f,
+                )
+                .map_err(|e| format!("cannot write {}: {}", out.display(), e))?;
+                if copied != declared_size {
+                    return Err(format!(
+                        "mod pack entry {} size does not match its ZIP metadata",
+                        i
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = extraction {
+        let _ = std::fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+
+    // Re-check the target after extraction in case another install raced us.
+    let target_exists = std::fs::symlink_metadata(&target).is_ok();
+    if target_exists && !overwrite {
+        let _ = std::fs::remove_dir_all(&staging_root);
+        return Err(format!(
+            "mod '{}' became installed at {}; refusing to overwrite it",
+            pack.manifest.name,
+            target.display()
+        ));
+    }
+    if target_exists {
+        // Keep the previous install in a hidden nested backup until the
+        // staged payload has been promoted. The browser only scans direct
+        // children of mods_dir, so an interrupted cleanup cannot register
+        // the backup as another mod.
+        let backup_root = mods_dir.join(".stanbeyond-install-backups");
+        if let Err(e) = std::fs::create_dir_all(&backup_root) {
+            let _ = std::fs::remove_dir_all(&staging_root);
+            return Err(format!("cannot create {}: {}", backup_root.display(), e));
+        }
+        let backup = loop {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let candidate =
+                backup_root.join(format!("{}-{}-{}", safe_name, std::process::id(), nonce));
+            if std::fs::symlink_metadata(&candidate).is_err() {
+                break candidate;
+            }
+        };
+        if let Err(e) = std::fs::rename(&target, &backup) {
+            let _ = std::fs::remove_dir_all(&staging_root);
+            return Err(format!(
+                "cannot move previous install {}: {}",
+                target.display(),
+                e
+            ));
+        }
+        if let Err(e) = std::fs::rename(&staging_payload, &target) {
+            let rollback = std::fs::rename(&backup, &target);
+            let _ = std::fs::remove_dir_all(&staging_root);
+            return match rollback {
+                Ok(()) => Err(format!("cannot promote new mod pack: {}", e)),
+                Err(restore_error) => Err(format!(
+                    "cannot promote new mod pack: {}; previous install remains at {} because restore failed: {}",
+                    e,
+                    backup.display(),
+                    restore_error
+                )),
+            };
+        }
+        let _ = std::fs::remove_dir_all(&backup);
+        let _ = std::fs::remove_dir(&backup_root);
+    } else if let Err(e) = std::fs::rename(&staging_payload, &target) {
+        let _ = std::fs::remove_dir_all(&staging_root);
+        return Err(format!("cannot promote new mod pack: {}", e));
+    }
+    let _ = std::fs::remove_dir_all(&staging_root);
+
     Ok(ModEntry {
         manifest: pack.manifest,
         folder: "mods".to_string(),
@@ -338,6 +588,16 @@ pub fn install_pack(bytes: &[u8], mods_dir: &std::path::Path, overwrite: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_manifest_without_enabled_is_not_auto_enabled() {
+        let json = r#"{"name":"Native","version":"1.0","engine_version":"0.1.0","kind":"mod","source":"native","entry_point":"register","library":"native.so"}"#;
+        let manifest: ModManifest = serde_json::from_str(json).unwrap();
+        assert!(
+            !manifest.enabled,
+            "native code must require explicit opt-in"
+        );
+    }
 
     fn manifest_json() -> &'static str {
         r#"{
@@ -440,6 +700,20 @@ mod tests {
         buf.into_inner()
     }
 
+    fn pack_with_entry(entry_name: &str) -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("manifest.json", options).unwrap();
+            std::io::Write::write_all(&mut zip, manifest_json().as_bytes()).unwrap();
+            zip.start_file(entry_name, options).unwrap();
+            std::io::Write::write_all(&mut zip, b"payload").unwrap();
+            zip.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
     #[test]
     fn mod_pack_inspect_and_install() {
         let bytes = pack_bytes();
@@ -449,7 +723,9 @@ mod tests {
         let dir = std::env::temp_dir().join("stanbeyond-pack-test-install");
         let _ = std::fs::remove_dir_all(&dir);
         let entry = install_pack(&bytes, &dir, false).unwrap();
-        assert!(std::path::Path::new(&entry.path).join("manifest.json").exists());
+        assert!(std::path::Path::new(&entry.path)
+            .join("manifest.json")
+            .exists());
         assert!(std::path::Path::new(&entry.path)
             .join("assets/coin.png")
             .exists());
@@ -457,6 +733,88 @@ mod tests {
         assert!(install_pack(&bytes, &dir, false).is_err());
         assert!(install_pack(&bytes, &dir, true).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mod_pack_overwrite_removes_files_from_the_previous_version() {
+        let dir =
+            std::env::temp_dir().join(format!("stanbeyond-pack-overwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = install_pack(&pack_bytes(), &dir, false).unwrap();
+        let old_file = std::path::Path::new(&first.path).join("assets/coin.png");
+        assert!(old_file.exists());
+
+        let replacement = install_pack(&pack_with_entry("new-version.txt"), &dir, true).unwrap();
+        assert!(
+            !old_file.exists(),
+            "obsolete files must not survive an overwrite"
+        );
+        assert_eq!(
+            std::fs::read(std::path::Path::new(&replacement.path).join("new-version.txt")).unwrap(),
+            b"payload"
+        );
+        assert!(!dir.join(".stanbeyond-install-backups").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_overwrite_preserves_the_previous_install() {
+        let dir = std::env::temp_dir().join(format!(
+            "stanbeyond-pack-overwrite-failure-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let installed = install_pack(&pack_bytes(), &dir, false).unwrap();
+        let old_file = std::path::Path::new(&installed.path).join("assets/coin.png");
+        assert!(old_file.exists());
+
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("manifest.json", options).unwrap();
+            std::io::Write::write_all(&mut zip, manifest_json().as_bytes()).unwrap();
+            zip.start_file("clash", options).unwrap();
+            std::io::Write::write_all(&mut zip, b"file").unwrap();
+            zip.start_file("clash/child", options).unwrap();
+            std::io::Write::write_all(&mut zip, b"child").unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(install_pack(&buf.into_inner(), &dir, true).is_err());
+        assert!(
+            old_file.exists(),
+            "failed extraction must leave the installed version untouched"
+        );
+        assert_eq!(std::fs::read(old_file).unwrap(), b"fake-png");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mod_pack_rejects_cross_platform_absolute_and_parent_paths_before_writing() {
+        for (index, entry_name) in [
+            "../outside.txt",
+            "..\\outside.txt",
+            "C:/outside.txt",
+            "C:\\outside.txt",
+            "/outside.txt",
+            "\\\\server\\share\\outside.txt",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "stanbeyond-pack-unsafe-{}-{}",
+                std::process::id(),
+                index
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let err = install_pack(&pack_with_entry(entry_name), &dir, false).unwrap_err();
+            assert!(err.contains("unsafe"), "{entry_name:?}: {err}");
+            assert!(
+                !dir.exists(),
+                "unsafe entry {entry_name:?} must be rejected before creating the install directory"
+            );
+        }
     }
 
     #[test]
@@ -470,6 +828,36 @@ mod tests {
             zip.finish().unwrap();
         }
         assert!(ModPack::inspect(&buf.into_inner()).is_err());
+    }
+
+    #[test]
+    fn oversized_compressed_member_is_rejected_without_destination_changes() {
+        let dir =
+            std::env::temp_dir().join(format!("stanbeyond-pack-oversized-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let installed = install_pack(&pack_bytes(), &dir, false).unwrap();
+        let existing = std::path::Path::new(&installed.path).join("assets/coin.png");
+        let before = std::fs::read(&existing).unwrap();
+
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("manifest.json", options).unwrap();
+            std::io::Write::write_all(&mut zip, manifest_json().as_bytes()).unwrap();
+            zip.start_file("large.bin", options).unwrap();
+            let chunk = [0u8; 64 * 1024];
+            for _ in 0..(MAX_MOD_PACK_DECOMPRESSED_BYTES as usize / chunk.len() + 1) {
+                std::io::Write::write_all(&mut zip, &chunk).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let oversized = buf.into_inner();
+        assert!(ModPack::inspect(&oversized).is_err());
+        assert!(install_pack(&oversized, &dir, true).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

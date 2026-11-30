@@ -96,6 +96,10 @@ fn zlib_stored(raw: &[u8]) -> Vec<u8> {
 /// Encode one canvas as a valid PNG (RGBA8, filter 0). Returns the
 /// complete file bytes.
 pub fn export_png(canvas: &PixelCanvas) -> Vec<u8> {
+    // Deserialized canvases need not satisfy the constructor's invariants.
+    if !canvas.has_valid_storage() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // signature
     let mut ihdr = Vec::with_capacity(13);
@@ -137,6 +141,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<PixelCanvas, PngError> {
     let (mut width, mut height) = (0u32, 0u32);
     let mut idat: Vec<u8> = Vec::new();
     let mut saw_ihdr = false;
+    let mut saw_iend = false;
     while pos + 8 <= bytes.len() {
         let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
         let name = &bytes[pos + 4..pos + 8];
@@ -161,6 +166,15 @@ pub fn decode_png(bytes: &[u8]) -> Result<PixelCanvas, PngError> {
                 }
                 width = u32::from_be_bytes(data[0..4].try_into().unwrap());
                 height = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                if width == 0
+                    || height == 0
+                    || width > crate::MAX_SPRITE_SIZE
+                    || height > crate::MAX_SPRITE_SIZE
+                {
+                    return Err(PngError::Unsupported(
+                        "dimensions must be within 1..=MAX_SPRITE_SIZE",
+                    ));
+                }
                 if data[8] != 8 || data[9] != 6 {
                     return Err(PngError::Unsupported(
                         "only 8-bit RGBA (colour type 6) is supported",
@@ -172,13 +186,25 @@ pub fn decode_png(bytes: &[u8]) -> Result<PixelCanvas, PngError> {
                 saw_ihdr = true;
             }
             b"IDAT" => idat.extend_from_slice(data),
-            b"IEND" => break,
+            b"IEND" => {
+                if len != 0 {
+                    return Err(PngError::Corrupt("IEND must be empty"));
+                }
+                if data_end + 4 != bytes.len() {
+                    return Err(PngError::Corrupt("data after IEND"));
+                }
+                saw_iend = true;
+                break;
+            }
             _ => {}
         }
         pos = data_end + 4;
     }
     if !saw_ihdr {
         return Err(PngError::Truncated("missing IHDR"));
+    }
+    if !saw_iend {
+        return Err(PngError::Truncated("missing IEND"));
     }
     if idat.len() < 2 {
         return Err(PngError::Truncated("missing zlib stream"));
@@ -216,6 +242,13 @@ pub fn decode_png(bytes: &[u8]) -> Result<PixelCanvas, PngError> {
         if last {
             break;
         }
+    }
+    if p + 4 != idat.len() {
+        return Err(PngError::Corrupt("invalid zlib Adler-32 trailer"));
+    }
+    let stored_adler = u32::from_be_bytes(idat[p..p + 4].try_into().unwrap());
+    if stored_adler != adler32(&raw) {
+        return Err(PngError::Corrupt("zlib Adler-32 mismatch"));
     }
     let stride = width as usize * 4 + 1;
     if raw.len() < stride * height as usize {
@@ -259,8 +292,16 @@ impl SpriteFile {
             .collect();
         Self {
             name: name.to_string(),
-            width: animation.frames.first().map(|f| f.canvas.width).unwrap_or(0),
-            height: animation.frames.first().map(|f| f.canvas.height).unwrap_or(0),
+            width: animation
+                .frames
+                .first()
+                .map(|f| f.canvas.width)
+                .unwrap_or(0),
+            height: animation
+                .frames
+                .first()
+                .map(|f| f.canvas.height)
+                .unwrap_or(0),
             frame_durations_ms: animation.frames.iter().map(|f| f.duration_ms).collect(),
             palette_name: palette_name.to_string(),
             frame_files,
@@ -312,6 +353,75 @@ mod tests {
     }
 
     #[test]
+    fn decode_rejects_export_without_final_iend_chunk() {
+        let mut bytes = export_png(&canvas_4x3());
+        bytes.truncate(bytes.len() - 12);
+        assert!(matches!(
+            decode_png(&bytes),
+            Err(PngError::Truncated("missing IEND"))
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_bytes_after_iend() {
+        let mut bytes = export_png(&canvas_4x3());
+        bytes.extend_from_slice(b"trailing data");
+        assert!(matches!(decode_png(&bytes), Err(PngError::Corrupt(_))));
+    }
+
+    #[test]
+    fn decode_rejects_bad_adler_trailer_even_with_valid_idat_crc() {
+        let mut bytes = export_png(&canvas_4x3());
+        let idat_start = 33;
+        let idat_len =
+            u32::from_be_bytes(bytes[idat_start..idat_start + 4].try_into().unwrap()) as usize;
+        let idat_data_start = idat_start + 8;
+        let trailer_byte = idat_data_start + idat_len - 1;
+        bytes[trailer_byte] ^= 1;
+        let crc_start = idat_data_start + idat_len;
+        let crc = crc32(&bytes[idat_start + 4..crc_start]);
+        bytes[crc_start..crc_start + 4].copy_from_slice(&crc.to_be_bytes());
+        assert!(matches!(
+            decode_png(&bytes),
+            Err(PngError::Corrupt("zlib Adler-32 mismatch"))
+        ));
+    }
+
+    #[test]
+    fn export_rejects_malformed_canvas_dimensions_and_pixel_storage() {
+        let malformed = [
+            PixelCanvas {
+                width: 0,
+                height: 1,
+                pixels: Vec::new(),
+            },
+            PixelCanvas {
+                width: 1,
+                height: 0,
+                pixels: Vec::new(),
+            },
+            PixelCanvas {
+                width: crate::MAX_SPRITE_SIZE + 1,
+                height: 1,
+                pixels: Vec::new(),
+            },
+            PixelCanvas {
+                width: 2,
+                height: 2,
+                pixels: vec![Rgba::BLACK; 3],
+            },
+            PixelCanvas {
+                width: 1,
+                height: 1,
+                pixels: vec![Rgba::BLACK; 2],
+            },
+        ];
+        for canvas in malformed {
+            assert!(export_png(&canvas).is_empty());
+        }
+    }
+
+    #[test]
     fn export_round_trips_a_large_canvas() {
         // 128x128 RGBA = 65,664 raw bytes > one 65,535-byte stored block.
         let mut c = PixelCanvas::transparent(128, 128);
@@ -326,10 +436,7 @@ mod tests {
 
     #[test]
     fn export_frame_png_matches_each_frame() {
-        let mut anim = SpriteAnimation::new(
-            "walk",
-            Frame::new(canvas_4x3(), 100),
-        );
+        let mut anim = SpriteAnimation::new("walk", Frame::new(canvas_4x3(), 100));
         let mut second = PixelCanvas::transparent(4, 3);
         second.set(1, 1, Rgba::rgb(0, 255, 0));
         anim.add_frame(Frame::new(second, 200));
@@ -341,6 +448,18 @@ mod tests {
             Some(Rgba::rgb(0, 255, 0))
         );
         assert!(export_frame_png(&anim, 2).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_invalid_dimensions_before_pixel_allocation() {
+        for (width, height) in [(0u32, 1u32), (1, 0), (257, 1), (1, 257)] {
+            let mut bytes = export_png(&PixelCanvas::transparent(1, 1));
+            bytes[16..20].copy_from_slice(&width.to_be_bytes());
+            bytes[20..24].copy_from_slice(&height.to_be_bytes());
+            let crc = crc32(&bytes[12..29]);
+            bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+            assert!(matches!(decode_png(&bytes), Err(PngError::Unsupported(_))));
+        }
     }
 
     #[test]

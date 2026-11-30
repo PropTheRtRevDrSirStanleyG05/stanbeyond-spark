@@ -8,14 +8,12 @@
 //!   [`PhysicsWorld`](physics::PhysicsWorld) step and times it with
 //!   `Instant`. The caller owns the world; the profiler only times.
 //! - **Render**: the shell times its own `renderer.render_to_image`
-//!   call (the renderer exposes no timing or draw-call API in v0.1)
-//!   and records it with [`Profiler::record_render`], together with
-//!   the draw-call count from [`estimate_draw_calls`]. See
-//!   `README.md` for the renderer seam: a real draw-call counter
-//!   belongs in the renderer, not here.
+//!   call and records it with [`Profiler::record_render`], together
+//!   with `renderer.last_draw_calls()`. [`estimate_draw_calls`] remains
+//!   available as a fallback for hosts without renderer measurements.
 //! - **Frame time**: `begin_frame` / `end_frame` bracket the whole
-//!   frame; per-system timings recorded inside must sum to ~the
-//!   frame time (the remainder is reported as `unaccounted`).
+//!   frame; per-system timings recorded inside are proportionally
+//!   capped at the reported frame time (the remainder is `unaccounted`).
 //! - **VRAM**: estimated from the scene (per-object geometry +
 //!   textures, see [`estimate_vram_bytes`]) against an adapter
 //!   budget the shell supplies from `renderer.adapter_info()` +
@@ -27,7 +25,7 @@
 //! struct, see README.md). Hints are plain language, e.g.
 //! "Physics took 62% of the frame — try fewer dynamic bodies".
 
-use engine_core::{Light, ObjectKind, Scene};
+use engine_core::{Light, LightType, ObjectKind, Scene};
 use physics::PhysicsWorld;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -111,7 +109,10 @@ impl FrameReport {
     }
     /// The system's duration, if it was recorded this frame.
     pub fn system_duration(&self, name: &str) -> Option<Duration> {
-        self.systems.iter().find(|s| s.name == name).map(|s| s.duration)
+        self.systems
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.duration)
     }
     pub fn has_hint(&self, code: &str) -> bool {
         self.hints.iter().any(|h| h.code == code)
@@ -123,29 +124,36 @@ impl FrameReport {
 /// The renderer exposes no draw-call counter in v0.1, so this is the
 /// honest model, documented so the shell can replace it with a real
 /// counter when the renderer seam lands (see README.md):
-/// - 1 draw call per visible object (each object is one instanced
-///   quad/cube draw in the v0.1 renderer),
-/// - +1 shadow-map pass draw call per visible object when any light
-///   in the scene casts shadows (the v0.1 renderer runs one shadow
-///   pass over the scene per shadow-casting directional light; the
-///   model charges one extra call per object per such light),
-/// - +0 for hidden objects, lights, cameras and text (text is not
-///   drawn by the v0.1 renderer).
+/// - Visible sprites and text share one quad submission group; visible
+///   3D models and boxes share one cube submission group.
+/// - Each nonempty group is submitted once in the scene and, if a
+///   shadow caster is active, once in the shadow pass.
+/// - v0.1 uses at most the first visible shadow-enabled directional
+///   light. Point/spot lights and hidden lights do not cast shadows.
+/// - Hidden objects and other non-rendered kinds add no submissions.
 pub fn estimate_draw_calls(scene: &Scene) -> u32 {
-    let visible_objects = scene
+    let has_quads = scene
         .objects
         .iter()
-        .filter(|o| o.visible && matches!(o.kind, ObjectKind::Sprite2d | ObjectKind::Model3d | ObjectKind::Box3d))
-        .count() as u32;
-    let shadow_lights = scene
+        .any(|o| o.visible && matches!(o.kind, ObjectKind::Sprite2d | ObjectKind::Text));
+    let has_cubes = scene
         .objects
         .iter()
-        .filter(|o| {
-            o.kind == ObjectKind::Light
-                && o.light.as_ref().map(|l: &Light| l.shadows).unwrap_or(false)
-        })
-        .count() as u32;
-    visible_objects + visible_objects * shadow_lights
+        .any(|o| o.visible && matches!(o.kind, ObjectKind::Model3d | ObjectKind::Box3d));
+    let groups = u32::from(has_quads) + u32::from(has_cubes);
+    groups * (1 + u32::from(has_shadow_caster(scene)))
+}
+
+/// v0.1 supports shadows from at most one visible directional light.
+fn has_shadow_caster(scene: &Scene) -> bool {
+    scene.objects.iter().any(|o| {
+        o.visible
+            && o.kind == ObjectKind::Light
+            && o.light
+                .as_ref()
+                .map(|light: &Light| light.shadows && light.light_type == LightType::Directional)
+                .unwrap_or(false)
+    })
 }
 
 /// Estimate scene VRAM in bytes (an estimate, not a measurement).
@@ -155,11 +163,13 @@ pub fn estimate_draw_calls(scene: &Scene) -> u32 {
 /// assumed 1,000 vertices per object when no importer data exists
 /// (the scene carries no vertex counts in v0.1 — the estimate says
 /// so); per 2D sprite, one 256x256 RGBA texture (256 KiB); plus one
-/// 1024x1024 depth shadow map (4 MiB) per shadow-casting light; plus
+/// 1024x1024 depth shadow map (4 MiB) when a visible directional
+/// shadow caster is active (v0.1 uses at most one); plus
 /// the framebuffer itself (width*height*4 bytes * 2 for double
 /// buffering). The shell passes the real render size; the default
 /// here is 1280x720. This is deliberately conservative and labelled
-/// an estimate everywhere it is shown.
+/// an estimate everywhere it is shown. Arithmetic saturates at
+/// `u64::MAX` rather than panicking or wrapping.
 pub fn estimate_vram_bytes(scene: &Scene, width: u32, height: u32) -> u64 {
     let mut bytes: u64 = 0;
     for obj in &scene.objects {
@@ -168,25 +178,22 @@ pub fn estimate_vram_bytes(scene: &Scene, width: u32, height: u32) -> u64 {
         }
         match obj.kind {
             ObjectKind::Model3d | ObjectKind::Box3d => {
-                bytes += 1_000 * 32; // assumed vertices * vertex size
+                bytes = bytes.saturating_add(1_000 * 32); // assumed vertices * vertex size
             }
             ObjectKind::Sprite2d => {
-                bytes += 256 * 256 * 4; // one 256x256 RGBA texture
+                bytes = bytes.saturating_add(256 * 256 * 4); // one 256x256 RGBA texture
             }
             _ => {}
         }
     }
-    let shadow_lights = scene
-        .objects
-        .iter()
-        .filter(|o| {
-            o.kind == ObjectKind::Light
-                && o.light.as_ref().map(|l: &Light| l.shadows).unwrap_or(false)
-        })
-        .count() as u64;
-    bytes += shadow_lights * 1024 * 1024 * 4; // 1024x1024 depth map
-    bytes += (width as u64) * (height as u64) * 4 * 2; // double-buffered framebuffer
-    bytes
+    if has_shadow_caster(scene) {
+        bytes = bytes.saturating_add(1024 * 1024 * 4); // one 1024x1024 depth map
+    }
+    let framebuffer_bytes = (width as u64)
+        .saturating_mul(height as u64)
+        .saturating_mul(4)
+        .saturating_mul(2);
+    bytes.saturating_add(framebuffer_bytes)
 }
 
 /// Plain-language hints for a frame. Pure function of the report
@@ -221,7 +228,11 @@ pub fn hints_for(
             };
             hints.push(ProfilerHint {
                 code: format!("{}_hot", sys.name),
-                severity: if sys.share >= 0.75 { "critical".into() } else { "warning".into() },
+                severity: if sys.share >= 0.75 {
+                    "critical".into()
+                } else {
+                    "warning".into()
+                },
                 message: format!(
                     "{} took {}% of the frame ({:.1} ms) — {}",
                     sys.name,
@@ -242,7 +253,8 @@ pub fn hints_for(
         });
     }
     if let Some(budget_bytes) = vram_budget_bytes {
-        if budget_bytes > 0 && vram_estimate_bytes * 10 >= budget_bytes * 8 {
+        if budget_bytes > 0 && u128::from(vram_estimate_bytes) * 10 >= u128::from(budget_bytes) * 8
+        {
             hints.push(ProfilerHint {
                 code: "vram_pressure".to_string(),
                 severity: "warning".to_string(),
@@ -264,6 +276,7 @@ pub struct Profiler {
     frame_start: Option<Instant>,
     systems: HashMap<String, Duration>,
     draw_calls: u32,
+    render_recorded: bool,
     vram_estimate_bytes: u64,
     vram_budget_bytes: Option<u64>,
     frame_times: Vec<Duration>,
@@ -283,6 +296,7 @@ impl Profiler {
             frame_start: None,
             systems: HashMap::new(),
             draw_calls: 0,
+            render_recorded: false,
             vram_estimate_bytes: 0,
             vram_budget_bytes: None,
             frame_times: Vec::new(),
@@ -295,6 +309,7 @@ impl Profiler {
         self.frame_start = Some(Instant::now());
         self.systems.clear();
         self.draw_calls = 0;
+        self.render_recorded = false;
         self.vram_estimate_bytes = 0;
     }
 
@@ -323,18 +338,22 @@ impl Profiler {
         self.record("physics", start.elapsed());
     }
 
-    /// Record a render pass: its wall duration plus the draw-call
-    /// count for the frame (from [`estimate_draw_calls`] until the
-    /// renderer exposes a real counter).
+    /// Record a render pass: its wall duration plus a draw-call count.
+    /// Prefer the real value from `Renderer::last_draw_calls`; an
+    /// estimate from [`estimate_draw_calls`] remains a valid fallback.
     pub fn record_render(&mut self, duration: Duration, draw_calls: u32) {
         self.record("render", duration);
         self.draw_calls = draw_calls;
+        self.render_recorded = true;
     }
 
     /// Record the scene's VRAM estimate for this frame (see
-    /// [`estimate_vram_bytes`]).
+    /// [`estimate_vram_bytes`]). If no render count was recorded, also
+    /// preserve the historical estimated draw-call fallback.
     pub fn record_scene(&mut self, scene: &Scene, width: u32, height: u32) {
-        self.draw_calls = estimate_draw_calls(scene);
+        if !self.render_recorded {
+            self.draw_calls = estimate_draw_calls(scene);
+        }
         self.vram_estimate_bytes = estimate_vram_bytes(scene, width, height);
     }
 
@@ -366,37 +385,69 @@ impl Profiler {
     /// for tests and for hosts that measure the frame time themselves
     /// (e.g. a GPU timestamp query whose frame time is authoritative
     /// and may legitimately exceed the wall-clock bracket). The
-    /// breakdown invariant holds either way: recorded systems +
-    /// `unaccounted` == `frame_time`. When the recorded systems
-    /// exceed the given frame time, `unaccounted` saturates at zero
-    /// and the report still sums — a frame cannot be shorter than
-    /// the work recorded inside it, so a negative remainder would be
-    /// a lie; the caller should pass a frame time that covers the
-    /// recorded systems.
+    /// breakdown invariant holds either way: reported system durations
+    /// + `unaccounted` == `frame_time`. If recorded system timings
+    /// exceed the given frame time, they are proportionally scaled in
+    /// the report so accounted time and normalized shares cannot
+    /// exceed the authoritative frame duration.
     pub fn end_frame_with_duration(&mut self, frame_time: Duration) -> FrameReport {
+        self.frame_start.take();
         let accounted: Duration = self.systems.values().sum();
-        let unaccounted = frame_time.saturating_sub(accounted);
+        let reported_accounted = accounted.min(frame_time);
+        let unaccounted = frame_time - reported_accounted;
         let mut systems: Vec<SystemTiming> = self
             .systems
             .iter()
             .map(|(name, duration)| SystemTiming {
                 name: name.clone(),
-                duration: *duration,
+                duration: if accounted > frame_time && !accounted.is_zero() {
+                    Duration::from_nanos(
+                        ((duration.as_nanos() * frame_time.as_nanos()) / accounted.as_nanos())
+                            as u64,
+                    )
+                } else {
+                    *duration
+                },
                 share: if frame_time.is_zero() {
                     0.0
                 } else {
-                    duration.as_secs_f64() / frame_time.as_secs_f64()
+                    if accounted > frame_time && !accounted.is_zero() {
+                        duration.as_secs_f64() / accounted.as_secs_f64()
+                    } else {
+                        duration.as_secs_f64() / frame_time.as_secs_f64()
+                    }
                 },
             })
             .collect();
         systems.sort_by(|a, b| b.duration.cmp(&a.duration));
-        let hints = hints_for(
+        let mut hints = hints_for(
             frame_time,
             &systems,
             self.draw_calls,
             self.vram_estimate_bytes,
             self.vram_budget_bytes,
         );
+        // `hints_for` remains the compatibility API with its 60 fps default.
+        if frame_time <= self.frame_budget {
+            hints.retain(|hint| hint.code != "over_budget");
+        } else if let Some(hint) = hints.iter_mut().find(|hint| hint.code == "over_budget") {
+            hint.severity = if frame_time > self.frame_budget.saturating_mul(2) {
+                "critical".into()
+            } else {
+                "warning".into()
+            };
+            hint.message = format!(
+                "Frame took {:.1} ms — over the {:.1} ms budget. Something in the breakdown below is eating the frame.",
+                frame_time.as_secs_f64() * 1000.0,
+                self.frame_budget.as_secs_f64() * 1000.0
+            );
+        } else {
+            hints.push(ProfilerHint {
+                code: "over_budget".into(),
+                severity: if frame_time > self.frame_budget.saturating_mul(2) { "critical".into() } else { "warning".into() },
+                message: format!("Frame took {:.1} ms — over the {:.1} ms budget. Something in the breakdown below is eating the frame.", frame_time.as_secs_f64() * 1000.0, self.frame_budget.as_secs_f64() * 1000.0),
+            });
+        }
         self.frame_index += 1;
         self.frame_times.push(frame_time);
         if self.frame_times.len() > 600 {
@@ -405,7 +456,11 @@ impl Profiler {
         let mut sorted = self.frame_times.clone();
         sorted.sort();
         let p95 = *sorted
-            .get(((sorted.len() as f64 * 0.95).ceil() as usize).saturating_sub(1).min(sorted.len().saturating_sub(1)))
+            .get(
+                ((sorted.len() as f64 * 0.95).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(sorted.len().saturating_sub(1)),
+            )
             .unwrap_or(&frame_time);
         let max = *sorted.last().unwrap_or(&frame_time);
         let avg = self.frame_times.iter().sum::<Duration>() / (self.frame_times.len() as u32);
@@ -448,13 +503,17 @@ impl Profiler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::{GameObject, Light, ObjectKind, PhysicsProps, QualityMode, FrameGenMode, Shape, Vec3};
+    use engine_core::{
+        FrameGenMode, GameObject, Light, LightType, ObjectKind, PhysicsProps, QualityMode, Shape,
+        Vec3,
+    };
 
     fn scene_with(objects: Vec<GameObject>) -> Scene {
         Scene {
             name: "Test".to_string(),
             objects,
             events: vec![],
+            active_camera_id: None,
             background: [0.0, 0.0, 0.0],
             lighting_quality: QualityMode::Auto,
             frame_gen: FrameGenMode::Auto,
@@ -508,7 +567,10 @@ mod tests {
         assert_eq!(report.unaccounted, Duration::ZERO);
         let share_sum: f64 = report.systems.iter().map(|s| s.share).sum();
         assert!((share_sum - 1.0).abs() < 1e-9, "share sum {share_sum}");
-        assert_eq!(report.systems[0].name, "render", "systems sorted slowest first");
+        assert_eq!(
+            report.systems[0].name, "render",
+            "systems sorted slowest first"
+        );
 
         // Wall-clock path: no recorded systems, so the whole (tiny)
         // frame is unaccounted and the invariant still holds.
@@ -520,42 +582,140 @@ mod tests {
     }
 
     #[test]
+    fn over_recorded_system_time_is_scaled_to_frame_duration() {
+        let mut p = Profiler::new();
+        p.begin_frame();
+        p.record("physics", Duration::from_millis(10));
+        p.record("render", Duration::from_millis(10));
+
+        let report = p.end_frame_with_duration(Duration::from_millis(10));
+        let accounted: Duration = report.systems.iter().map(|s| s.duration).sum();
+        let share_sum: f64 = report.systems.iter().map(|s| s.share).sum();
+        assert_eq!(accounted, Duration::from_millis(10));
+        assert_eq!(accounted + report.unaccounted, report.frame_time);
+        assert_eq!(report.unaccounted, Duration::ZERO);
+        assert!(report
+            .systems
+            .iter()
+            .all(|s| s.duration == Duration::from_millis(5)));
+        assert!(share_sum <= 1.0, "share sum {share_sum}");
+        assert!((share_sum - 1.0).abs() < 1e-9, "share sum {share_sum}");
+    }
+
+    #[test]
+    fn measured_render_calls_survive_scene_estimate_recording() {
+        let scene = scene_with(vec![dynamic_box("box", 0.0, 0.0)]);
+        let mut profiler = Profiler::new();
+        profiler.begin_frame();
+        profiler.record_render(Duration::from_millis(2), 7);
+        profiler.record_scene(&scene, 64, 64);
+        let report = profiler.end_frame_with_duration(Duration::from_millis(4));
+        assert_eq!(report.draw_calls, 7);
+        assert!(report.vram_estimate_bytes > 0);
+
+        let mut fallback_profiler = Profiler::new();
+        fallback_profiler.begin_frame();
+        fallback_profiler.record_scene(&scene, 64, 64);
+        let fallback = fallback_profiler.end_frame_with_duration(Duration::from_millis(1));
+        assert_eq!(fallback.draw_calls, estimate_draw_calls(&scene));
+    }
+
+    #[test]
+    fn explicit_duration_then_end_frame_falls_back_to_recorded_durations() {
+        let mut p = Profiler::new();
+        p.begin_frame();
+        p.record("physics", Duration::from_millis(37));
+        let explicit = p.end_frame_with_duration(Duration::from_millis(50));
+        assert_eq!(explicit.frame_time, Duration::from_millis(50));
+
+        let fallback = p.end_frame();
+        assert_eq!(fallback.frame_time, Duration::from_millis(37));
+        assert_eq!(fallback.unaccounted, Duration::ZERO);
+    }
+
+    #[test]
     fn hints_fire_on_slow_physics_and_stay_silent_on_trivial_scene() {
         // Deliberately slow synthetic workload: physics 15 ms of a
         // 20 ms frame (75%, over the 16.7 ms budget) -> physics_hot
         // + over_budget hints.
         let hints = hints_for(
             Duration::from_millis(20),
-            &[SystemTiming { name: "physics".into(), duration: Duration::from_millis(15), share: 0.75 }],
+            &[SystemTiming {
+                name: "physics".into(),
+                duration: Duration::from_millis(15),
+                share: 0.75,
+            }],
             10,
             1_000_000,
             None,
         );
-        assert!(hints.iter().any(|h| h.code == "physics_hot"), "hints: {hints:?}");
+        assert!(
+            hints.iter().any(|h| h.code == "physics_hot"),
+            "hints: {hints:?}"
+        );
         assert!(hints.iter().any(|h| h.code == "over_budget"));
         let hot = hints.iter().find(|h| h.code == "physics_hot").unwrap();
         assert!(hot.message.contains("75%"), "hint message: {}", hot.message);
-        assert!(hot.message.contains("fewer dynamic bodies"), "hint message: {}", hot.message);
+        assert!(
+            hot.message.contains("fewer dynamic bodies"),
+            "hint message: {}",
+            hot.message
+        );
 
         // Trivial scene: 1 ms frame, tiny systems, few draw calls.
         let hints = hints_for(
             Duration::from_millis(1),
-            &[SystemTiming { name: "physics".into(), duration: Duration::from_micros(100), share: 0.1 }],
+            &[SystemTiming {
+                name: "physics".into(),
+                duration: Duration::from_micros(100),
+                share: 0.1,
+            }],
             3,
             1_000_000,
             None,
         );
-        assert!(hints.is_empty(), "trivial scene should produce no hints, got {hints:?}");
+        assert!(
+            hints.is_empty(),
+            "trivial scene should produce no hints, got {hints:?}"
+        );
 
         // Many draw calls on their own fire a hint.
         let hints = hints_for(Duration::from_millis(10), &[], 500, 1_000_000, None);
         assert!(hints.iter().any(|h| h.code == "many_draw_calls"));
 
         // VRAM pressure only fires when a budget is known and exceeded.
-        let hints = hints_for(Duration::from_millis(10), &[], 10, 900_000_000, Some(1_000_000_000));
+        let hints = hints_for(
+            Duration::from_millis(10),
+            &[],
+            10,
+            900_000_000,
+            Some(1_000_000_000),
+        );
         assert!(hints.iter().any(|h| h.code == "vram_pressure"));
         let hints = hints_for(Duration::from_millis(10), &[], 10, 900_000_000, None);
         assert!(!hints.iter().any(|h| h.code == "vram_pressure"));
+    }
+
+    #[test]
+    fn vram_pressure_ratio_is_overflow_safe_at_u64_boundaries() {
+        let max = u64::MAX;
+
+        // A tiny budget with a maximal estimate must not panic or lose
+        // the pressure hint when the ratio comparison is evaluated.
+        let hints = hints_for(Duration::from_millis(10), &[], 0, max, Some(1));
+        assert!(hints.iter().any(|h| h.code == "vram_pressure"));
+
+        // Near-max values exercise both sides of the 80% threshold.
+        let hints = hints_for(Duration::from_millis(10), &[], 0, max - 1, Some(max));
+        assert!(hints.iter().any(|h| h.code == "vram_pressure"));
+        let hints = hints_for(Duration::from_millis(10), &[], 0, max / 2, Some(max));
+        assert!(!hints.iter().any(|h| h.code == "vram_pressure"));
+    }
+
+    #[test]
+    fn vram_estimate_saturates_for_maximum_framebuffer_dimensions() {
+        let scene = scene_with(vec![]);
+        assert_eq!(estimate_vram_bytes(&scene, u32::MAX, u32::MAX), u64::MAX);
     }
 
     #[test]
@@ -564,7 +724,11 @@ mod tests {
         // that must take measurable time and be recorded honestly.
         let mut objects = vec![ground()];
         for i in 0..300 {
-            objects.push(dynamic_box(&format!("box-{i}"), (i % 20) as f32 - 10.0, 5.0 + (i / 20) as f32));
+            objects.push(dynamic_box(
+                &format!("box-{i}"),
+                (i % 20) as f32 - 10.0,
+                5.0 + (i / 20) as f32,
+            ));
         }
         let scene = scene_with(objects);
         let mut world = PhysicsWorld::from_scene(&scene);
@@ -574,27 +738,102 @@ mod tests {
         p.step_physics_timed(&mut world, 1.0 / 60.0);
         let report = p.end_frame();
         let physics = report.system_duration("physics").expect("physics recorded");
-        assert!(!physics.is_zero(), "a 301-body step must take measurable time");
-        println!("301-body physics step took {physics:?} (frame {:?})", report.frame_time);
+        assert!(
+            !physics.is_zero(),
+            "a 301-body step must take measurable time"
+        );
+        println!(
+            "301-body physics step took {physics:?} (frame {:?})",
+            report.frame_time
+        );
         // With 301 bodies the physics share of the frame should be
         // dominant — and if it crosses 50% the hint fires. The
         // assertion is on the recorded share, not on the hint, so a
         // fast machine does not fail the test.
-        assert!(report.system_share("physics") > 0.5, "physics share {}", report.system_share("physics"));
+        assert!(
+            report.system_share("physics") > 0.5,
+            "physics share {}",
+            report.system_share("physics")
+        );
     }
 
     #[test]
-    fn draw_call_estimate_counts_visible_objects_and_shadow_pass() {
+    fn draw_call_estimate_batches_submission_groups_and_shadow_pass() {
         let mut scene = scene_with(vec![dynamic_box("a", 0.0, 1.0), dynamic_box("b", 2.0, 1.0)]);
-        assert_eq!(estimate_draw_calls(&scene), 2);
-        // One shadow-casting light adds one shadow-pass call per object.
+        assert_eq!(estimate_draw_calls(&scene), 1, "boxes share the cube group");
+        // A single eligible directional light adds one shadow submission
+        // for the nonempty cube group, not one per object.
         let mut sun = GameObject::light_object("sun", "Sun", Light::directional(1.0));
         sun.position = Vec3::new(0.0, 5.0, 0.0);
         scene.objects.push(sun);
-        assert_eq!(estimate_draw_calls(&scene), 4);
-        // Hiding an object removes it from the count.
+        assert_eq!(estimate_draw_calls(&scene), 2);
+        // Hiding one object does not empty the batched group.
         scene.objects[0].visible = false;
         assert_eq!(estimate_draw_calls(&scene), 2);
+        // Hiding the shadow light removes its shadow pass and shadow map.
+        scene.objects[2].visible = false;
+        assert_eq!(estimate_draw_calls(&scene), 1);
+        assert_eq!(estimate_vram_bytes(&scene, 1, 1), 1_000 * 32 + 8);
+    }
+
+    #[test]
+    fn draw_call_estimate_batches_text_and_sprites_as_quads() {
+        let mut sprite = GameObject::sprite_2d("sprite", "Sprite", "sprites/s.png");
+        sprite.visible = true;
+        let mut text = GameObject::model_3d("text", "Text", "");
+        text.kind = ObjectKind::Text;
+        let scene = scene_with(vec![sprite, text, dynamic_box("box", 0.0, 0.0)]);
+        assert_eq!(estimate_draw_calls(&scene), 2);
+    }
+
+    #[test]
+    fn only_visible_directional_shadow_caster_adds_one_map_and_group_passes() {
+        let mut quad = GameObject::sprite_2d("sprite", "Sprite", "sprites/s.png");
+        quad.visible = true;
+        let cube = dynamic_box("box", 0.0, 0.0);
+        let baseline = scene_with(vec![quad.clone(), cube.clone()]);
+        let framebuffer = 8;
+        let objects_vram = 256 * 256 * 4 + 1_000 * 32;
+
+        let mut point = GameObject::light_object("point", "Point", Light::point(1.0, 10.0));
+        point.light.as_mut().unwrap().shadows = true;
+        let point_scene = scene_with(vec![quad.clone(), cube.clone(), point]);
+        assert_eq!(estimate_draw_calls(&point_scene), 2);
+        assert_eq!(
+            estimate_vram_bytes(&point_scene, 1, 1),
+            objects_vram + framebuffer
+        );
+
+        let mut spot = GameObject::light_object("spot", "Spot", Light::directional(1.0));
+        spot.light.as_mut().unwrap().light_type = LightType::Spot;
+        spot.light.as_mut().unwrap().shadows = true;
+        let spot_scene = scene_with(vec![quad.clone(), cube.clone(), spot]);
+        assert_eq!(estimate_draw_calls(&spot_scene), 2);
+        assert_eq!(
+            estimate_vram_bytes(&spot_scene, 1, 1),
+            objects_vram + framebuffer
+        );
+
+        let mut hidden_sun = GameObject::light_object("hidden", "Hidden", Light::directional(1.0));
+        hidden_sun.visible = false;
+        let hidden_scene = scene_with(vec![quad.clone(), cube.clone(), hidden_sun]);
+        assert_eq!(estimate_draw_calls(&hidden_scene), 2);
+        assert_eq!(
+            estimate_vram_bytes(&hidden_scene, 1, 1),
+            objects_vram + framebuffer
+        );
+
+        let mut sun = GameObject::light_object("sun", "Sun", Light::directional(1.0));
+        sun.light.as_mut().unwrap().shadows = true;
+        let mut another_sun = GameObject::light_object("sun2", "Sun 2", Light::directional(1.0));
+        another_sun.light.as_mut().unwrap().shadows = true;
+        let multiple = scene_with(vec![quad, cube, sun, another_sun]);
+        assert_eq!(estimate_draw_calls(&multiple), 4);
+        assert_eq!(
+            estimate_vram_bytes(&multiple, 1, 1),
+            objects_vram + framebuffer + 1024 * 1024 * 4
+        );
+        assert_eq!(estimate_draw_calls(&baseline), 2);
     }
 
     #[test]
@@ -602,13 +841,39 @@ mod tests {
         let empty = scene_with(vec![]);
         let one = scene_with(vec![dynamic_box("a", 0.0, 1.0)]);
         let fb = 1280u64 * 720 * 4 * 2;
-        assert_eq!(estimate_vram_bytes(&empty, 1280, 720), fb, "empty scene VRAM is just the framebuffer");
-        assert!(estimate_vram_bytes(&one, 1280, 720) > fb, "a 3D object must add VRAM");
+        assert_eq!(
+            estimate_vram_bytes(&empty, 1280, 720),
+            fb,
+            "empty scene VRAM is just the framebuffer"
+        );
+        assert!(
+            estimate_vram_bytes(&one, 1280, 720) > fb,
+            "a 3D object must add VRAM"
+        );
         // A sprite adds one 256x256 RGBA texture.
         let mut sprite = GameObject::sprite_2d("s", "S", "sprites/s.png");
         sprite.visible = true;
         let with_sprite = scene_with(vec![sprite]);
-        assert_eq!(estimate_vram_bytes(&with_sprite, 1280, 720), fb + 256 * 256 * 4);
+        assert_eq!(
+            estimate_vram_bytes(&with_sprite, 1280, 720),
+            fb + 256 * 256 * 4
+        );
+    }
+
+    #[test]
+    fn configured_frame_budget_drives_over_budget_hint() {
+        let mut p = Profiler::new();
+        p.set_frame_budget(Duration::from_millis(40));
+        let report = p.end_frame_with_duration(Duration::from_millis(30));
+        assert!(!report.has_hint("over_budget"));
+        assert_eq!(report.frame_budget, Duration::from_millis(40));
+        let report = p.end_frame_with_duration(Duration::from_millis(41));
+        let hint = report
+            .hints
+            .iter()
+            .find(|h| h.code == "over_budget")
+            .unwrap();
+        assert!(hint.message.contains("40.0 ms"));
     }
 
     #[test]

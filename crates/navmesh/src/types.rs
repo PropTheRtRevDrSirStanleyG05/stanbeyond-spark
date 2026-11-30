@@ -1,8 +1,8 @@
 //! Core navmesh types: points, rects, triangles, errors, dropdown enums.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BinaryHeap, HashMap};
 use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 
 /// A point on the XZ ground plane.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -37,7 +37,12 @@ pub struct Rect {
 impl Rect {
     pub fn new(min_x: f32, min_z: f32, max_x: f32, max_z: f32) -> Self {
         debug_assert!(max_x >= min_x && max_z >= min_z, "inverted rect");
-        Self { min_x, min_z, max_x, max_z }
+        Self {
+            min_x,
+            min_z,
+            max_x,
+            max_z,
+        }
     }
 
     pub fn width(&self) -> f32 {
@@ -46,6 +51,17 @@ impl Rect {
 
     pub fn depth(&self) -> f32 {
         self.max_z - self.min_z
+    }
+
+    /// Whether the rectangle is ordered and its coordinates and extents are finite.
+    pub fn is_finite(&self) -> bool {
+        [self.min_x, self.min_z, self.max_x, self.max_z]
+            .into_iter()
+            .all(f32::is_finite)
+            && self.max_x >= self.min_x
+            && self.max_z >= self.min_z
+            && self.width().is_finite()
+            && self.depth().is_finite()
     }
 
     pub fn contains(&self, p: Vec2) -> bool {
@@ -144,6 +160,7 @@ pub struct Triangle {
 
 /// A generated navmesh: vertices, triangles, and edge adjacency.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "NavMeshRaw")]
 pub struct NavMesh {
     pub vertices: Vec<Vec2>,
     pub triangles: Vec<Triangle>,
@@ -158,13 +175,156 @@ pub struct NavMesh {
     pub agent_radius: f32,
 }
 
+#[derive(Deserialize)]
+struct NavMeshRaw {
+    vertices: Vec<Vec2>,
+    triangles: Vec<Triangle>,
+    neighbours: Vec<Vec<usize>>,
+    inflated_obstacles: Vec<Rect>,
+    bounds: Rect,
+    agent_radius: f32,
+}
+
+impl TryFrom<NavMeshRaw> for NavMesh {
+    type Error = NavmeshError;
+
+    fn try_from(raw: NavMeshRaw) -> Result<Self, Self::Error> {
+        let mesh = Self {
+            vertices: raw.vertices,
+            triangles: raw.triangles,
+            neighbours: raw.neighbours,
+            inflated_obstacles: raw.inflated_obstacles,
+            bounds: raw.bounds,
+            agent_radius: raw.agent_radius,
+        };
+        mesh.validate()?;
+        Ok(mesh)
+    }
+}
+
 impl NavMesh {
+    /// Validate public mesh data before operations that index its topology.
+    pub fn validate(&self) -> Result<(), NavmeshError> {
+        if !self.bounds.is_finite()
+            || self.bounds.width() <= 0.0
+            || self.bounds.depth() <= 0.0
+            || !self.agent_radius.is_finite()
+            || self.agent_radius <= 0.0
+        {
+            return Err(NavmeshError::InvalidMesh(
+                "invalid bounds or agent radius".into(),
+            ));
+        }
+        if self
+            .vertices
+            .iter()
+            .any(|v| !v.x.is_finite() || !v.z.is_finite())
+        {
+            return Err(NavmeshError::InvalidMesh(
+                "vertices must contain only finite coordinates".into(),
+            ));
+        }
+        if self.neighbours.len() != self.triangles.len() {
+            return Err(NavmeshError::InvalidMesh(
+                "neighbour list must match the triangle count".into(),
+            ));
+        }
+        for triangle in &self.triangles {
+            if triangle
+                .verts
+                .iter()
+                .any(|&i| i as usize >= self.vertices.len())
+                || !triangle.centroid.x.is_finite()
+                || !triangle.centroid.z.is_finite()
+            {
+                return Err(NavmeshError::InvalidMesh(
+                    "triangle has invalid vertices or centroid".into(),
+                ));
+            }
+            let a = self.vertices[triangle.verts[0] as usize];
+            let b = self.vertices[triangle.verts[1] as usize];
+            let c = self.vertices[triangle.verts[2] as usize];
+            let v0_x = c.x - a.x;
+            let v0_z = c.z - a.z;
+            let v1_x = b.x - a.x;
+            let v1_z = b.z - a.z;
+            let doubled_area = v0_x * v1_z - v1_x * v0_z;
+            if !doubled_area.is_finite() || doubled_area.abs() < 1e-9 {
+                return Err(NavmeshError::InvalidMesh(
+                    "triangle has zero or unresolvable area".into(),
+                ));
+            }
+            let expected_centroid = Vec2::new(
+                ((a.x as f64 + b.x as f64 + c.x as f64) / 3.0) as f32,
+                ((a.z as f64 + b.z as f64 + c.z as f64) / 3.0) as f32,
+            );
+            if triangle.centroid != expected_centroid {
+                return Err(NavmeshError::InvalidMesh(
+                    "triangle centroid does not match its vertices".into(),
+                ));
+            }
+        }
+        if self
+            .neighbours
+            .iter()
+            .flatten()
+            .any(|&i| i >= self.triangles.len())
+        {
+            return Err(NavmeshError::InvalidMesh(
+                "neighbour index exceeds the triangle count".into(),
+            ));
+        }
+        for (triangle_index, neighbours) in self.neighbours.iter().enumerate() {
+            let mut seen = Vec::with_capacity(3);
+            for &neighbour_index in neighbours {
+                if neighbour_index == triangle_index || seen.contains(&neighbour_index) {
+                    return Err(NavmeshError::InvalidMesh(
+                        "triangle neighbours contain a self-link or duplicate".into(),
+                    ));
+                }
+                seen.push(neighbour_index);
+                if !self.neighbours[neighbour_index].contains(&triangle_index) {
+                    return Err(NavmeshError::InvalidMesh(
+                        "triangle neighbour links must be reciprocal".into(),
+                    ));
+                }
+                let triangle = &self.triangles[triangle_index];
+                let neighbour = &self.triangles[neighbour_index];
+                let shared_vertices = triangle
+                    .verts
+                    .iter()
+                    .filter(|&&vertex| neighbour.verts.contains(&vertex))
+                    .count();
+                if shared_vertices != 2 {
+                    return Err(NavmeshError::InvalidMesh(
+                        "neighbouring triangles must share exactly one edge".into(),
+                    ));
+                }
+            }
+        }
+        if self.inflated_obstacles.iter().any(|r| !r.is_finite()) {
+            return Err(NavmeshError::InvalidMesh(
+                "inflated obstacles must have finite bounds".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Triangle containing `p`, or `None` when `p` is on blocked ground.
     pub fn triangle_containing(&self, p: Vec2) -> Option<usize> {
+        if !p.x.is_finite() || !p.z.is_finite() {
+            return None;
+        }
         self.triangles.iter().position(|t| {
-            let a = self.vertices[t.verts[0] as usize];
-            let b = self.vertices[t.verts[1] as usize];
-            let c = self.vertices[t.verts[2] as usize];
+            let Some(&a) = self.vertices.get(t.verts[0] as usize) else {
+                return false;
+            };
+            let Some(&b) = self.vertices.get(t.verts[1] as usize) else {
+                return false;
+            };
+            let Some(&c) = self.vertices.get(t.verts[2] as usize) else {
+                return false;
+            };
             point_in_triangle(p, a, b, c)
         })
     }
@@ -172,6 +332,15 @@ impl NavMesh {
     /// Nearest triangle centroid to `p` (used when `p` itself is on
     /// blocked ground: the agent starts from the closest walkable spot).
     pub fn nearest_triangle(&self, p: Vec2) -> Option<usize> {
+        if !p.x.is_finite()
+            || !p.z.is_finite()
+            || self
+                .triangles
+                .iter()
+                .any(|t| !t.centroid.x.is_finite() || !t.centroid.z.is_finite())
+        {
+            return None;
+        }
         self.triangles
             .iter()
             .enumerate()
@@ -185,37 +354,52 @@ impl NavMesh {
     }
 
     /// A* from `start` to `goal`, returning a smoothed waypoint list
-    /// (start point, intermediate waypoints, goal point).
+    /// (start point, intermediate waypoints, goal point). A start outside
+    /// walkable ground is snapped to the nearest triangle centroid.
     ///
     /// Errors are values, never panics: an unreachable goal, a start
     /// with no walkable ground anywhere, or an empty mesh all return
     /// [`NavmeshError`].
     pub fn find_path(&self, start: Vec2, goal: Vec2) -> Result<Vec<Vec2>, NavmeshError> {
+        if !start.x.is_finite()
+            || !start.z.is_finite()
+            || !goal.x.is_finite()
+            || !goal.z.is_finite()
+        {
+            return Err(NavmeshError::InvalidInput(
+                "path endpoints must be finite".into(),
+            ));
+        }
+        self.validate()?;
         if self.triangles.is_empty() {
             return Err(NavmeshError::NoWalkableArea);
         }
-        if start.distance(goal) < 1e-6 {
-            return Ok(vec![start]);
-        }
-        let start_tri = self
-            .triangle_containing(start)
-            .or_else(|| self.nearest_triangle(start))
-            .ok_or(NavmeshError::NoWalkableArea)?;
+        let (start_tri, path_start) = match self.triangle_containing(start) {
+            Some(triangle) => (triangle, start),
+            None => {
+                let triangle = self
+                    .nearest_triangle(start)
+                    .ok_or(NavmeshError::NoWalkableArea)?;
+                (triangle, self.triangles[triangle].centroid)
+            }
+        };
         // The goal must be on walkable ground: a goal inside an
         // obstacle (or sealed off from it) is unreachable, not
         // silently snapped to somewhere else.
         let goal_tri = self
             .triangle_containing(goal)
             .ok_or(NavmeshError::GoalUnreachable { goal })?;
+        if path_start.distance(goal) < 1e-6 {
+            return Ok(vec![path_start]);
+        }
 
-        let tri_path = astar(self, start_tri, goal_tri).ok_or(NavmeshError::NoPath {
-            start,
-            goal,
-        })?;
+        let tri_path =
+            astar(self, start_tri, goal_tri).ok_or(NavmeshError::NoPath { start, goal })?;
 
-        // Raw waypoints: start, then each triangle centroid, then goal.
+        // Raw waypoints: walkable start (snapped when needed), then each
+        // triangle centroid, then goal.
         let mut raw: Vec<Vec2> = Vec::with_capacity(tri_path.len() + 2);
-        raw.push(start);
+        raw.push(path_start);
         for &t in &tri_path {
             raw.push(self.triangles[t].centroid);
         }
@@ -236,6 +420,10 @@ pub enum NavmeshError {
     NoPath { start: Vec2, goal: Vec2 },
     #[error("invalid navmesh config: {0}")]
     InvalidConfig(String),
+    #[error("invalid navmesh data: {0}")]
+    InvalidMesh(String),
+    #[error("invalid path input: {0}")]
+    InvalidInput(String),
 }
 
 fn point_in_triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
@@ -257,25 +445,30 @@ fn point_in_triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
 /// to the goal triangle's centroid (admissible: no step can cost less
 /// than the straight line, since multipliers are >= 1).
 fn astar(mesh: &NavMesh, start: usize, goal: usize) -> Option<Vec<usize>> {
-    #[derive(PartialEq)]
     struct Node {
         f: f32,
         idx: usize,
     }
+    impl PartialEq for Node {
+        fn eq(&self, other: &Self) -> bool {
+            self.f.total_cmp(&other.f) == Ordering::Equal && self.idx == other.idx
+        }
+    }
     impl Eq for Node {}
     impl PartialOrd for Node {
         fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-            // Reverse for a min-heap; break ties by lower index so the
-            // result is deterministic.
-            other
-                .f
-                .partial_cmp(&self.f)
-                .map(|o| o.then_with(|| self.idx.cmp(&other.idx)))
+            Some(self.cmp(other))
         }
     }
     impl Ord for Node {
         fn cmp(&self, other: &Self) -> Ordering {
-            self.partial_cmp(other).unwrap_or(Ordering::Equal)
+            // Reverse for a min-heap; for equal scores, lower indices
+            // have higher priority. `total_cmp` keeps heap ordering valid
+            // even if a future caller produces a non-finite score.
+            other
+                .f
+                .total_cmp(&self.f)
+                .then_with(|| other.idx.cmp(&self.idx))
         }
     }
 
@@ -390,7 +583,9 @@ mod tests {
     #[test]
     fn open_ground_straight_path_is_short() {
         let mesh = open_mesh();
-        let path = mesh.find_path(Vec2::new(1.0, 1.0), Vec2::new(9.0, 9.0)).unwrap();
+        let path = mesh
+            .find_path(Vec2::new(1.0, 1.0), Vec2::new(9.0, 9.0))
+            .unwrap();
         // Smoothed: just start + goal (direct line of sight).
         assert_eq!(path.len(), 2, "path: {path:?}");
         assert_eq!(path[0], Vec2::new(1.0, 1.0));
@@ -404,7 +599,9 @@ mod tests {
             .obstacle(Rect::new(3.0, 4.0, 10.0, 6.0))
             .build()
             .unwrap();
-        let path = mesh.find_path(Vec2::new(5.0, 1.0), Vec2::new(5.0, 9.0)).unwrap();
+        let path = mesh
+            .find_path(Vec2::new(5.0, 1.0), Vec2::new(5.0, 9.0))
+            .unwrap();
         // Every waypoint must clear the inflated wall (inflated by 0.5).
         let wall = Rect::new(3.0, 4.0, 10.0, 6.0).inflated(0.5);
         for w in &path {
@@ -418,8 +615,33 @@ mod tests {
             );
         }
         // The route must actually go around the left end (x < 3).
-        assert!(path.iter().any(|w| w.x < 3.0), "path never went around: {path:?}");
+        assert!(
+            path.iter().any(|w| w.x < 3.0),
+            "path never went around: {path:?}"
+        );
         assert!(path.len() >= 3, "path should detour: {path:?}");
+    }
+
+    #[test]
+    fn blocked_start_is_snapped_to_walkable_ground() {
+        let mesh = crate::NavmeshBuilder::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+            .obstacle(Rect::new(4.0, 4.0, 6.0, 6.0))
+            .build()
+            .unwrap();
+        let blocked_start = Vec2::new(5.0, 5.0);
+        let path = mesh.find_path(blocked_start, Vec2::new(1.0, 1.0)).unwrap();
+
+        assert_ne!(path[0], blocked_start);
+        assert!(
+            mesh.inflated_obstacles
+                .iter()
+                .all(|obstacle| !obstacle.contains(path[0])),
+            "first waypoint must be outside inflated obstacles: {:?}",
+            path[0]
+        );
+        for leg in path.windows(2) {
+            assert!(line_of_sight(leg[0], leg[1], &mesh.inflated_obstacles));
+        }
     }
 
     #[test]
@@ -437,6 +659,19 @@ mod tests {
             NavmeshError::GoalUnreachable {
                 goal: Vec2::new(5.0, 5.0)
             }
+        );
+    }
+
+    #[test]
+    fn identical_blocked_start_and_goal_are_unreachable() {
+        let mesh = crate::NavmeshBuilder::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+            .obstacle(Rect::new(4.0, 4.0, 6.0, 6.0))
+            .build()
+            .unwrap();
+        let point = Vec2::new(5.0, 5.0);
+        assert_eq!(
+            mesh.find_path(point, point),
+            Err(NavmeshError::GoalUnreachable { goal: point })
         );
     }
 
@@ -470,6 +705,71 @@ mod tests {
     }
 
     #[test]
+    fn malformed_mesh_indices_are_rejected_without_panicking() {
+        let mut mesh = open_mesh();
+        for triangle in &mut mesh.triangles {
+            triangle.verts[0] = u32::MAX;
+        }
+        assert!(matches!(
+            mesh.find_path(Vec2::new(1.0, 1.0), Vec2::new(9.0, 9.0)),
+            Err(NavmeshError::InvalidMesh(_))
+        ));
+        assert_eq!(mesh.triangle_containing(Vec2::new(1.0, 1.0)), None);
+
+        let mut mesh = open_mesh();
+        mesh.neighbours[0].push(usize::MAX);
+        assert!(matches!(
+            mesh.find_path(Vec2::new(1.0, 1.0), Vec2::new(9.0, 9.0)),
+            Err(NavmeshError::InvalidMesh(_))
+        ));
+
+        let mut value = serde_json::to_value(open_mesh()).unwrap();
+        value["triangles"][0]["verts"][0] = serde_json::json!(u32::MAX);
+        assert!(serde_json::from_value::<NavMesh>(value).is_err());
+    }
+
+    #[test]
+    fn fabricated_adjacency_between_disconnected_triangles_is_rejected() {
+        let mut mesh = open_mesh();
+        let mut disconnected_pair = None;
+        'search: for i in 0..mesh.triangles.len() {
+            for j in i + 1..mesh.triangles.len() {
+                let shared = mesh.triangles[i]
+                    .verts
+                    .iter()
+                    .filter(|&&vertex| mesh.triangles[j].verts.contains(&vertex))
+                    .count();
+                if shared != 2 {
+                    disconnected_pair = Some((i, j));
+                    break 'search;
+                }
+            }
+        }
+        let (a, b) = disconnected_pair.expect("open mesh must have non-adjacent triangles");
+        mesh.neighbours[a].push(b);
+        mesh.neighbours[b].push(a);
+
+        assert!(matches!(
+            mesh.find_path(Vec2::new(1.0, 1.0), Vec2::new(9.0, 9.0)),
+            Err(NavmeshError::InvalidMesh(_))
+        ));
+    }
+
+    #[test]
+    fn non_finite_path_endpoints_are_rejected() {
+        let mesh = open_mesh();
+        assert!(matches!(
+            mesh.find_path(Vec2::new(f32::NAN, 1.0), Vec2::new(9.0, 9.0)),
+            Err(NavmeshError::InvalidInput(_))
+        ));
+        assert_eq!(
+            mesh.triangle_containing(Vec2::new(f32::INFINITY, 1.0)),
+            None
+        );
+        assert_eq!(mesh.nearest_triangle(Vec2::new(f32::NAN, 1.0)), None);
+    }
+
+    #[test]
     fn rough_terrain_costs_more_than_walkable() {
         assert_eq!(AreaKind::Walkable.cost_multiplier(), 1.0);
         assert_eq!(AreaKind::Rough.cost_multiplier(), 2.0);
@@ -488,10 +788,7 @@ mod tests {
         assert_eq!(AgentRadiusPreset::Small.radius(), 0.3);
         assert_eq!(AgentRadiusPreset::Medium.radius(), 0.5);
         assert_eq!(AgentRadiusPreset::Large.radius(), 0.8);
-        assert_eq!(
-            AgentRadiusPreset::Custom { radius: 1.25 }.radius(),
-            1.25
-        );
+        assert_eq!(AgentRadiusPreset::Custom { radius: 1.25 }.radius(), 1.25);
         // A large agent cannot fit through a 2 m gap; a small one can.
         let gap_mesh = |preset| {
             crate::NavmeshBuilder::new(Rect::new(0.0, 0.0, 10.0, 10.0))
@@ -507,6 +804,27 @@ mod tests {
         assert!(gap_mesh(AgentRadiusPreset::Large)
             .find_path(Vec2::new(5.0, 1.0), Vec2::new(5.0, 9.0))
             .is_err());
+    }
+
+    #[test]
+    fn astar_prefers_lower_triangle_index_on_equal_scores() {
+        let triangle = Triangle {
+            verts: [0, 1, 2],
+            centroid: Vec2::new(0.0, 0.0),
+            area: AreaKind::Walkable,
+        };
+        let mesh = NavMesh {
+            vertices: Vec::new(),
+            triangles: vec![triangle; 4],
+            // Deliberately insert index 2 before index 1; the A* heap
+            // must still expand index 1 first when their f-scores tie.
+            neighbours: vec![vec![2, 1], vec![0, 3], vec![0, 3], vec![2, 1]],
+            inflated_obstacles: Vec::new(),
+            bounds: Rect::new(0.0, 0.0, 1.0, 1.0),
+            agent_radius: 0.5,
+        };
+
+        assert_eq!(astar(&mesh, 0, 3), Some(vec![0, 1, 3]));
     }
 
     #[test]

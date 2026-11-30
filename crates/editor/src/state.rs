@@ -15,8 +15,15 @@ use crate::mods_panel::ModsPanelState;
 use crate::script_panel::ScriptPanelState;
 use crate::share_panel::SharePanelState;
 use anyhow::{bail, Result};
-use engine_core::{EventRow, FrameGenMode, GameObject, ObjectKind, QualityMode, Scene, Shape};
+use engine_core::{
+    CameraProjection, EventRow, FrameGenMode, GameObject, ObjectKind, QualityMode, Scene, Shape,
+};
 use std::path::PathBuf;
+
+const CAMERA_FOV_MIN_DEGREES: f32 = 0.1;
+const CAMERA_FOV_MAX_DEGREES: f32 = 179.9;
+const CAMERA_ORTHOGRAPHIC_HEIGHT_MIN: f32 = 0.001;
+const CAMERA_ORTHOGRAPHIC_HEIGHT_MAX: f32 = 1_000_000.0;
 
 /// Which editor panel is focused. The shell renders all panels; this
 /// only records focus for keyboard shortcuts and status display.
@@ -65,6 +72,9 @@ pub struct EditorState {
     /// [`with_scripts_dir`](Self::with_scripts_dir) /
     /// [`set_scripts_dir`](Self::set_scripts_dir).
     pub scripts_panel: ScriptPanelState,
+    /// Transient renderer-independent draw output from the latest
+    /// successful editor script run. Not persisted in the project.
+    pub script_draw_commands: Vec<scripting::ScriptDrawCommand>,
     /// AI-assist gating (Stanley 2026-11-27, binding — ALL AI is
     /// optional): the shared `ai-playtest::AiAssist` config. Gate 1
     /// `ai_enabled` (master switch) AND gate 2 per feature
@@ -100,6 +110,7 @@ impl EditorState {
             focused_panel: FocusedPanel::default(),
             mods_panel: ModsPanelState::default(),
             scripts_panel: ScriptPanelState::default(),
+            script_draw_commands: Vec::new(),
             ai_assist: ai_playtest::AiAssist::default(),
             share_panel: SharePanelState::default(),
             collab_panel: crate::collab_panel::CollabPanelState::default(),
@@ -175,6 +186,7 @@ impl EditorState {
             name: name.to_string(),
             objects: vec![],
             events: vec![],
+            active_camera_id: None,
             background: [0.1, 0.12, 0.18],
             lighting_quality: QualityMode::Auto,
             frame_gen: FrameGenMode::Auto,
@@ -221,6 +233,9 @@ impl EditorState {
             .position(|o| o.id == id)
             .ok_or_else(|| anyhow::anyhow!("no object with id '{id}'"))?;
         self.tabs.clear_selection(id);
+        if self.scene.active_camera_id.as_deref() == Some(id) {
+            self.scene.active_camera_id = None;
+        }
         Ok(self.scene.objects.remove(idx))
     }
 
@@ -251,6 +266,137 @@ impl EditorState {
         self.tabs
             .active_selection()
             .and_then(|id| self.scene.objects.iter().find(|o| o.id == id))
+    }
+
+    /// Whether the selected Camera object is the scene's active render camera.
+    pub fn selected_camera_is_active(&self) -> bool {
+        self.selected_object().is_some_and(|object| {
+            object.kind == ObjectKind::Camera
+                && self.scene.active_camera_id.as_deref() == Some(object.id.as_str())
+        })
+    }
+
+    /// Select or clear the selected Camera as the active scene camera.
+    /// Non-camera selections are rejected; no camera is chosen implicitly.
+    pub fn set_selected_camera_active(&mut self, active: bool) -> Result<()> {
+        let object = self
+            .selected_object()
+            .ok_or_else(|| anyhow::anyhow!("no object is selected"))?;
+        if object.kind != ObjectKind::Camera {
+            bail!("the selected object is not a camera");
+        }
+        let id = object.id.clone();
+        if active {
+            self.scene.active_camera_id = Some(id);
+        } else if self.scene.active_camera_id.as_deref() == Some(id.as_str()) {
+            self.scene.active_camera_id = None;
+        }
+        Ok(())
+    }
+
+    /// Set the selected Camera's projection from a dropdown value.
+    /// The camera's FOV and orthographic height are left unchanged.
+    pub fn set_selected_camera_projection(&mut self, projection: &str) -> Result<()> {
+        let projection = match projection {
+            "perspective" => CameraProjection::Perspective,
+            "orthographic" => CameraProjection::Orthographic,
+            _ => bail!("unknown camera projection '{projection}'"),
+        };
+        let object = self.selected_object_mut()?;
+        if object.kind != ObjectKind::Camera {
+            bail!("the selected object is not a camera");
+        }
+        object
+            .camera_settings
+            .get_or_insert_with(Default::default)
+            .projection = projection;
+        Ok(())
+    }
+
+    /// Set the numeric value belonging to the selected Camera's current
+    /// projection. Perspective FOV is limited to 0.1–179.9 degrees and
+    /// orthographic height to 0.001–1,000,000 world units. The inactive
+    /// projection value is preserved when either mode is edited.
+    pub fn set_selected_camera_projection_value(&mut self, value: f32) -> Result<()> {
+        let projection = self
+            .selected_object()
+            .ok_or_else(|| anyhow::anyhow!("no object is selected"))?;
+        if projection.kind != ObjectKind::Camera {
+            bail!("the selected object is not a camera");
+        }
+        let projection = projection.camera_settings.unwrap_or_default().projection;
+        match projection {
+            CameraProjection::Perspective
+                if !value.is_finite()
+                    || !(CAMERA_FOV_MIN_DEGREES..=CAMERA_FOV_MAX_DEGREES).contains(&value) =>
+            {
+                bail!("camera vertical FOV must be finite and between 0.1 and 179.9 degrees")
+            }
+            CameraProjection::Orthographic
+                if !value.is_finite()
+                    || !(CAMERA_ORTHOGRAPHIC_HEIGHT_MIN..=CAMERA_ORTHOGRAPHIC_HEIGHT_MAX)
+                        .contains(&value) =>
+            {
+                bail!("camera orthographic height must be finite and between 0.001 and 1,000,000 world units")
+            }
+            _ => {}
+        }
+
+        let settings = self
+            .selected_object_mut()?
+            .camera_settings
+            .get_or_insert_with(Default::default);
+        match projection {
+            CameraProjection::Perspective => settings.vertical_fov_degrees = value,
+            CameraProjection::Orthographic => settings.orthographic_height = value,
+        }
+        Ok(())
+    }
+
+    /// Nudge the selected Camera's current projection value by one editor
+    /// step: 5 degrees for perspective FOV or 1 world unit for orthographic
+    /// height. Values remain inside the same safe ranges as the numeric setter.
+    pub fn step_selected_camera_projection_value(&mut self, increase: bool) -> Result<f32> {
+        let object = self
+            .selected_object()
+            .ok_or_else(|| anyhow::anyhow!("no object is selected"))?;
+        if object.kind != ObjectKind::Camera {
+            bail!("the selected object is not a camera");
+        }
+        let settings = object.camera_settings.unwrap_or_default();
+        let (projection, current, minimum, maximum, default, step) = match settings.projection {
+            CameraProjection::Perspective => (
+                settings.projection,
+                settings.vertical_fov_degrees,
+                CAMERA_FOV_MIN_DEGREES,
+                CAMERA_FOV_MAX_DEGREES,
+                55.0,
+                5.0,
+            ),
+            CameraProjection::Orthographic => (
+                settings.projection,
+                settings.orthographic_height,
+                CAMERA_ORTHOGRAPHIC_HEIGHT_MIN,
+                CAMERA_ORTHOGRAPHIC_HEIGHT_MAX,
+                10.0,
+                1.0,
+            ),
+        };
+        let base = if current.is_finite() {
+            current.clamp(minimum, maximum)
+        } else {
+            default
+        };
+        let value = (base + if increase { step } else { -step }).clamp(minimum, maximum);
+        self.set_selected_camera_projection_value(value)?;
+        debug_assert_eq!(
+            self.selected_object()
+                .and_then(|object| object.camera_settings)
+                .unwrap_or_default()
+                .projection,
+            projection
+        );
+        Ok(value)
     }
 
     fn selected_object_mut(&mut self) -> Result<&mut GameObject> {
@@ -292,12 +438,22 @@ impl EditorState {
             "text" => ObjectKind::Text,
             _ => unreachable!(),
         };
+        let selected_id = self
+            .selected_object_id()
+            .ok_or_else(|| anyhow::anyhow!("no object is selected"))?
+            .to_string();
         self.selected_object_mut()?.kind = k;
+        if k != ObjectKind::Camera && self.scene.active_camera_id.as_deref() == Some(&selected_id) {
+            self.scene.active_camera_id = None;
+        }
         Ok(())
     }
 
     /// Set the selected object's position.
     pub fn set_selected_position(&mut self, x: f32, y: f32, z: f32) -> Result<()> {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            bail!("position components must be finite");
+        }
         let obj = self.selected_object_mut()?;
         obj.position = engine_core::Vec3::new(x, y, z);
         Ok(())
@@ -305,6 +461,9 @@ impl EditorState {
 
     /// Set the selected object's scale. All components must be > 0.
     pub fn set_selected_scale(&mut self, x: f32, y: f32, z: f32) -> Result<()> {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            bail!("scale components must be finite");
+        }
         if x <= 0.0 || y <= 0.0 || z <= 0.0 {
             bail!("scale components must be > 0 (got {x}, {y}, {z})");
         }
@@ -358,6 +517,9 @@ impl EditorState {
     /// `name` is one of `mass_kg`, `friction`, `restitution`,
     /// `gravity_scale`. Mass must be > 0; friction/restitution >= 0.
     pub fn set_physics_value(&mut self, name: &str, value: f32) -> Result<()> {
+        if !value.is_finite() {
+            bail!("physics value must be finite");
+        }
         let obj = self.selected_object_mut()?;
         match name {
             "mass_kg" => {
@@ -539,6 +701,9 @@ impl EditorState {
 
     /// Set the selected light's intensity (must be >= 0).
     pub fn set_light_intensity(&mut self, intensity: f32) -> Result<()> {
+        if !intensity.is_finite() {
+            bail!("light intensity must be finite");
+        }
         if intensity < 0.0 {
             bail!("light intensity must be >= 0 (got {intensity})");
         }
@@ -568,6 +733,9 @@ impl EditorState {
     /// Set the selected light's range in world units (point/spot).
     /// Must be > 0.
     pub fn set_light_range(&mut self, range: f32) -> Result<()> {
+        if !range.is_finite() {
+            bail!("light range must be finite");
+        }
         if range <= 0.0 {
             bail!("light range must be > 0 (got {range})");
         }
@@ -633,6 +801,9 @@ impl EditorState {
 
     /// Set emissive strength (Emissive kind; must be >= 0).
     pub fn set_material_emissive_strength(&mut self, strength: f32) -> Result<()> {
+        if !strength.is_finite() {
+            bail!("emissive strength must be finite");
+        }
         if strength < 0.0 {
             bail!("emissive strength must be >= 0 (got {strength})");
         }
@@ -807,6 +978,104 @@ mod tests {
     }
 
     #[test]
+    fn active_camera_selection_is_explicit_and_clears_on_mutation() {
+        let mut ed = state();
+        ed.add_object(GameObject::camera_object("camera-1", "Camera 1"))
+            .unwrap();
+        ed.select_object(Some("camera-1")).unwrap();
+        assert!(!ed.selected_camera_is_active());
+        ed.set_selected_camera_active(true).unwrap();
+        assert!(ed.selected_camera_is_active());
+        assert_eq!(ed.scene.active_camera_id.as_deref(), Some("camera-1"));
+
+        ed.set_selected_camera_active(false).unwrap();
+        assert_eq!(ed.scene.active_camera_id, None);
+        ed.set_selected_camera_active(true).unwrap();
+        ed.set_selected_kind("box_3d").unwrap();
+        assert_eq!(ed.scene.active_camera_id, None);
+
+        ed.set_selected_kind("camera").unwrap();
+        ed.set_selected_camera_active(true).unwrap();
+        ed.remove_object("camera-1").unwrap();
+        assert_eq!(ed.scene.active_camera_id, None);
+        assert!(ed.set_selected_camera_active(true).is_err());
+    }
+
+    #[test]
+    fn camera_projection_edits_are_validated_and_preserve_projection_values() {
+        let mut ed = state();
+        let mut camera = GameObject::camera_object("camera-1", "Camera 1");
+        let settings = camera.camera_settings.as_mut().unwrap();
+        settings.vertical_fov_degrees = 72.0;
+        settings.orthographic_height = 16.0;
+        ed.add_object(camera).unwrap();
+        ed.select_object(Some("camera-1")).unwrap();
+
+        ed.set_selected_camera_projection_value(80.0).unwrap();
+        let settings = ed.selected_object().unwrap().camera_settings.unwrap();
+        assert_eq!(settings.vertical_fov_degrees, 80.0);
+        assert_eq!(settings.orthographic_height, 16.0);
+        for invalid in [0.0, 180.0, f32::NAN, f32::INFINITY] {
+            assert!(ed.set_selected_camera_projection_value(invalid).is_err());
+        }
+        assert_eq!(
+            ed.selected_object()
+                .unwrap()
+                .camera_settings
+                .unwrap()
+                .vertical_fov_degrees,
+            80.0
+        );
+
+        ed.set_selected_camera_projection("orthographic").unwrap();
+        ed.set_selected_camera_projection_value(24.5).unwrap();
+        let settings = ed.selected_object().unwrap().camera_settings.unwrap();
+        assert_eq!(settings.projection, CameraProjection::Orthographic);
+        assert_eq!(settings.vertical_fov_degrees, 80.0);
+        assert_eq!(settings.orthographic_height, 24.5);
+        for invalid in [0.0, 0.0005, 1_000_001.0, f32::NAN, f32::INFINITY] {
+            assert!(ed.set_selected_camera_projection_value(invalid).is_err());
+        }
+        assert_eq!(
+            ed.step_selected_camera_projection_value(true).unwrap(),
+            25.5
+        );
+        assert_eq!(
+            ed.step_selected_camera_projection_value(false).unwrap(),
+            24.5
+        );
+
+        ed.set_selected_camera_projection("perspective").unwrap();
+        assert_eq!(
+            ed.selected_object()
+                .unwrap()
+                .camera_settings
+                .unwrap()
+                .projection,
+            CameraProjection::Perspective
+        );
+        ed.set_selected_camera_projection_value(178.0).unwrap();
+        assert_eq!(
+            ed.step_selected_camera_projection_value(true).unwrap(),
+            179.9
+        );
+        assert_eq!(
+            ed.step_selected_camera_projection_value(true).unwrap(),
+            179.9
+        );
+        assert_eq!(
+            ed.step_selected_camera_projection_value(false).unwrap(),
+            174.9
+        );
+        assert!(ed.set_selected_camera_projection("fish_eye").is_err());
+
+        ed.select_object(Some("obj-coin")).unwrap();
+        assert!(ed.set_selected_camera_projection("orthographic").is_err());
+        assert!(ed.set_selected_camera_projection_value(10.0).is_err());
+        assert!(ed.step_selected_camera_projection_value(true).is_err());
+    }
+
+    #[test]
     fn inspector_property_edits() {
         let mut ed = state();
         ed.select_object(Some("obj-coin")).unwrap();
@@ -820,9 +1089,15 @@ mod tests {
 
         ed.set_selected_position(1.0, 2.0, 3.0).unwrap();
         assert_eq!(ed.selected_object().unwrap().position.x, 1.0);
+        let original_position = ed.selected_object().unwrap().position;
+        assert!(ed.set_selected_position(f32::NAN, 0.0, 0.0).is_err());
+        assert_eq!(ed.selected_object().unwrap().position, original_position);
         ed.set_selected_scale(2.0, 2.0, 2.0).unwrap();
         assert!(ed.set_selected_scale(0.0, 1.0, 1.0).is_err());
         assert!(ed.set_selected_scale(-1.0, 1.0, 1.0).is_err());
+        let original_scale = ed.selected_object().unwrap().scale;
+        assert!(ed.set_selected_scale(f32::INFINITY, 1.0, 1.0).is_err());
+        assert_eq!(ed.selected_object().unwrap().scale, original_scale);
 
         ed.set_selected_visible(false).unwrap();
         assert!(!ed.selected_object().unwrap().visible);
@@ -846,6 +1121,16 @@ mod tests {
         ed.set_physics_value("mass_kg", 2.5).unwrap();
         assert_eq!(ed.selected_object().unwrap().physics.mass_kg, 2.5);
         assert!(ed.set_physics_value("mass_kg", 0.0).is_err());
+        assert!(ed.set_physics_value("mass_kg", f32::INFINITY).is_err());
+        let gravity_scale = ed.selected_object().unwrap().physics.gravity_scale;
+        assert!(ed
+            .set_physics_value("gravity_scale", f32::NEG_INFINITY)
+            .is_err());
+        assert!(ed.set_physics_value("friction", f32::NAN).is_err());
+        assert_eq!(
+            ed.selected_object().unwrap().physics.gravity_scale,
+            gravity_scale
+        );
         assert!(ed.set_physics_value("restitution", 1.5).is_err());
         ed.set_physics_value("restitution", 0.8).unwrap();
 
@@ -1075,6 +1360,16 @@ mod tests {
                 < 1e-6
         );
         assert!(ed.set_light_intensity(-1.0).is_err());
+        assert!(ed.set_light_intensity(f32::INFINITY).is_err());
+        assert_eq!(
+            ed.selected_object()
+                .unwrap()
+                .light
+                .as_ref()
+                .unwrap()
+                .intensity,
+            2.5
+        );
 
         ed.set_light_colour(1.0, 0.5, 0.0).unwrap();
         assert_eq!(
@@ -1095,6 +1390,11 @@ mod tests {
 
         ed.set_light_range(8.0).unwrap();
         assert!(ed.set_light_range(0.0).is_err());
+        assert!(ed.set_light_range(f32::NAN).is_err());
+        assert_eq!(
+            ed.selected_object().unwrap().light.as_ref().unwrap().range,
+            8.0
+        );
 
         // Switching to spot fills in a default cone angle.
         ed.set_light_type("spot").unwrap();
@@ -1152,6 +1452,11 @@ mod tests {
         assert!((m.metallic - 0.9).abs() < 1e-6);
         assert!((m.roughness - 0.2).abs() < 1e-6);
         assert!((m.emissive_strength - 2.0).abs() < 1e-6);
+        assert!(ed.set_material_emissive_strength(f32::INFINITY).is_err());
+        assert_eq!(
+            ed.selected_object().unwrap().material.emissive_strength,
+            2.0
+        );
         assert!(ed.set_material_metallic(1.5).is_err());
         assert!(ed.set_material_roughness(-0.1).is_err());
         assert!(ed.set_material_emissive_strength(-1.0).is_err());

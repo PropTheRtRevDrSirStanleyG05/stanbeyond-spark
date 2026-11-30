@@ -10,12 +10,11 @@
 //! crashed on launch.
 //!
 //! What `android_main` does:
-//! * owns one [`EditorState`] (example scene) + one
-//!   [`AndroidUiState`] — the full-wgpu Android UI, no GPUI on
-//!   Android (GPUI does not target Android);
-//! * polls lifecycle/input events and dispatches touch-down taps
-//!   into `editor::android_ui::handle_tap` — the same hit-testing
-//!   the headless editor tests exercise;
+//! * owns one [`EditorState`] (example scene), one shared
+//!   [`editor::ChatSession`] and one [`AndroidUiState`] — the
+//!   full-wgpu Android UI, no GPUI on Android;
+//! * polls lifecycle, touch and key events; the chat uses the shared
+//!   session for BYOK sends, unchecked balance review and gated apply;
 //! * on window/redraw/resize/input renders one frame through the
 //!   real wgpu pipeline and presents it to the `ANativeWindow`
 //!   surface (`render_frame` below): the surface is created from
@@ -33,10 +32,10 @@
 //! launch-untested. Stanley's phone is the test.
 
 use android_activity::{
-    input::{InputEvent, MotionAction},
+    input::{InputEvent, KeyAction, KeyMapChar, Keycode, MotionAction},
     AndroidApp, InputStatus, MainEvent, PollEvent,
 };
-use editor::{android_ui::AndroidUiState, EditorState};
+use editor::{android_ui::AndroidUiState, ChatSession, EditorState};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::time::Duration;
 
@@ -73,6 +72,8 @@ fn render_frame(
     app: &AndroidApp,
     ui: &mut Option<AndroidUiState>,
     editor: &mut EditorState,
+    chat: Option<&ChatSession>,
+    chat_status: &str,
     renderer: &mut Option<renderer::Renderer>,
     presenter: &mut Option<renderer::Presenter>,
 ) {
@@ -93,13 +94,17 @@ fn render_frame(
     let density = density_factor(app.config().copy().density());
     let (w, h) = (w as f32, h as f32);
     let size_changed = match ui.as_ref() {
-        Some(u) => {
-            u.layout.screen_w != w || u.layout.screen_h != h || u.layout.density != density
-        }
+        Some(u) => u.layout.screen_w != w || u.layout.screen_h != h || u.layout.density != density,
         None => true,
     };
     if size_changed {
-        *ui = Some(AndroidUiState::new(w, h, density));
+        if let Some(existing) = ui.as_mut() {
+            existing.layout = editor::AndroidLayout::compute(w, h, density);
+        } else {
+            let mut fresh = AndroidUiState::new(w, h, density);
+            fresh.set_chat_status(chat_status);
+            *ui = Some(fresh);
+        }
         eprintln!("stanbeyond-engine: window {w}x{h} px, density {density}");
     }
     let Some(ui) = ui.as_mut() else {
@@ -108,10 +113,7 @@ fn render_frame(
     if renderer.is_none() {
         match renderer::Renderer::new() {
             Ok(r) => {
-                eprintln!(
-                    "stanbeyond-engine: wgpu adapter: {:?}",
-                    r.adapter_info()
-                );
+                eprintln!("stanbeyond-engine: wgpu adapter: {:?}", r.adapter_info());
                 *renderer = Some(r);
             }
             Err(e) => {
@@ -139,7 +141,11 @@ fn render_frame(
         // ndk's NativeWindow has no HasDisplayHandle impl; the
         // Android display handle is empty by construction.
         let raw_display = RawDisplayHandle::Android(raw_window_handle::AndroidDisplayHandle::new());
-        match renderer.create_presenter(raw_window, raw_display, w as u32, h as u32) {
+        // SAFETY: `raw_window` comes from the current Android NativeWindow.
+        // The event loop drops the presenter synchronously on TerminateWindow
+        // and before android_main returns, before the activity destroys that
+        // ANativeWindow. The Android display handle has no borrowed object.
+        match unsafe { renderer.create_presenter(raw_window, raw_display, w as u32, h as u32) } {
             Ok(p) => {
                 eprintln!(
                     "stanbeyond-engine: surface created ({:?}, {}x{})",
@@ -169,7 +175,8 @@ fn render_frame(
             }
         }
         if !drop_presenter {
-            match editor::android_ui::present_android_frame(renderer, p, ui, editor) {
+            match editor::android_ui::present_android_frame_with_chat(renderer, p, ui, editor, chat)
+            {
                 Ok(true) => eprintln!(
                     "stanbeyond-engine: frame presented ({} presents)",
                     p.presents()
@@ -198,6 +205,8 @@ fn render_frame(
     app: &AndroidApp,
     ui: &mut Option<AndroidUiState>,
     _editor: &mut EditorState,
+    _chat: Option<&ChatSession>,
+    chat_status: &str,
     _renderer: &mut Option<renderer::Renderer>,
     _presenter: &mut Option<renderer::Presenter>,
 ) {
@@ -205,14 +214,20 @@ fn render_frame(
         return;
     };
     let size_changed = match ui.as_ref() {
-        Some(u) => {
-            u.layout.screen_w != w || u.layout.screen_h != h || u.layout.density != density
-        }
+        Some(u) => u.layout.screen_w != w || u.layout.screen_h != h || u.layout.density != density,
         None => true,
     };
     if size_changed {
-        *ui = Some(AndroidUiState::new(w, h, density));
-        eprintln!("stanbeyond-engine: window {w}x{h} px, density {density} (frame render off: built without the android-ui feature)");
+        if let Some(existing) = ui.as_mut() {
+            existing.layout = editor::AndroidLayout::compute(w, h, density);
+        } else {
+            let mut fresh = AndroidUiState::new(w, h, density);
+            fresh.set_chat_status(chat_status);
+            *ui = Some(fresh);
+        }
+        eprintln!(
+            "stanbeyond-engine: window {w}x{h} px, density {density} (frame render off: built without the android-ui feature)"
+        );
     }
 }
 
@@ -223,22 +238,110 @@ fn drain_input(
     app: &AndroidApp,
     ui: &mut Option<AndroidUiState>,
     editor: &mut EditorState,
+    chat: &mut Option<ChatSession>,
 ) -> bool {
-    let mut tap: Option<(f32, f32)> = None;
+    let mut changed = false;
     match app.input_events_iter() {
         Ok(mut iter) => {
             while iter.next(|event| match event {
                 InputEvent::MotionEvent(ev) => {
-                    if matches!(
-                        ev.action(),
-                        MotionAction::Down | MotionAction::PointerDown
-                    ) {
+                    if matches!(ev.action(), MotionAction::Down | MotionAction::PointerDown) {
                         if let Some(p) = ev.pointers().next() {
-                            tap = Some((p.x(), p.y()));
+                            if let Some(screen) = ui.as_mut() {
+                                let was_focused = screen.chat_input_focused();
+                                let outcome = if let Some(session) = chat.as_mut() {
+                                    editor::android_ui::handle_tap_with_chat(
+                                        screen,
+                                        editor,
+                                        session,
+                                        p.x(),
+                                        p.y(),
+                                    )
+                                } else if screen.panel == editor::AndroidPanel::Chat
+                                    && screen.layout.chat_input_rect().contains(p.x(), p.y())
+                                {
+                                    screen.focus_chat_input();
+                                    editor::TapOutcome::ChatInputFocused
+                                } else if screen.panel == editor::AndroidPanel::Chat
+                                    && screen.layout.chat_send_rect().contains(p.x(), p.y())
+                                {
+                                    screen.blur_chat_input();
+                                    editor::TapOutcome::ChatSendRequested
+                                } else {
+                                    editor::android_ui::handle_tap(screen, editor, p.x(), p.y())
+                                };
+                                match outcome {
+                                    editor::TapOutcome::ChatInputFocused => {
+                                        app.show_soft_input(true);
+                                    }
+                                    editor::TapOutcome::ChatSendRequested => {
+                                        app.hide_soft_input(false);
+                                        dispatch_chat_send(screen, editor, chat);
+                                        if screen.chat_input_focused() {
+                                            app.show_soft_input(true);
+                                        }
+                                    }
+                                    editor::TapOutcome::PanelSwitched(_) if was_focused => {
+                                        app.hide_soft_input(false);
+                                    }
+                                    _ => {}
+                                }
+                                eprintln!(
+                                    "stanbeyond-engine: tap ({}, {}) -> {outcome:?}",
+                                    p.x(),
+                                    p.y()
+                                );
+                                changed = true;
+                            }
                         }
                         InputStatus::Handled
                     } else {
                         InputStatus::Unhandled
+                    }
+                }
+                InputEvent::KeyEvent(ev) => {
+                    let Some(screen) = ui.as_mut() else {
+                        return InputStatus::Unhandled;
+                    };
+                    if ev.action() != KeyAction::Down || !screen.chat_input_focused() {
+                        return InputStatus::Unhandled;
+                    }
+                    match ev.key_code() {
+                        Keycode::Del => {
+                            screen.backspace_chat_input();
+                            changed = true;
+                            InputStatus::Handled
+                        }
+                        Keycode::Enter => {
+                            dispatch_chat_send(screen, editor, chat);
+                            if screen.chat_input_focused() {
+                                app.show_soft_input(true);
+                            } else {
+                                app.hide_soft_input(false);
+                            }
+                            changed = true;
+                            InputStatus::Handled
+                        }
+                        Keycode::Back => {
+                            screen.blur_chat_input();
+                            app.hide_soft_input(false);
+                            changed = true;
+                            InputStatus::Handled
+                        }
+                        key => match app
+                            .device_key_character_map(ev.device_id())
+                            .and_then(|map| map.get(key, ev.meta_state()))
+                        {
+                            Ok(
+                                KeyMapChar::Unicode(character)
+                                | KeyMapChar::CombiningAccent(character),
+                            ) if !character.is_control() => {
+                                screen.push_chat_input(&character.to_string());
+                                changed = true;
+                                InputStatus::Handled
+                            }
+                            _ => InputStatus::Unhandled,
+                        },
                     }
                 }
                 _ => InputStatus::Unhandled,
@@ -246,14 +349,56 @@ fn drain_input(
         }
         Err(e) => eprintln!("stanbeyond-engine: input iterator failed: {e}"),
     }
-    match (tap, ui.as_mut()) {
-        (Some((x, y)), Some(ui)) => {
-            let outcome = editor::android_ui::handle_tap(ui, editor, x, y);
-            eprintln!("stanbeyond-engine: tap ({x}, {y}) -> {outcome:?}");
-            true
+    changed
+}
+
+/// Submit the current chat draft through the shared session. Errors
+/// stay visible in the panel and preserve the draft for correction.
+fn dispatch_chat_send(
+    ui: &mut AndroidUiState,
+    editor: &mut EditorState,
+    chat: &mut Option<ChatSession>,
+) {
+    if let Some(session) = chat.as_mut() {
+        let outcome = editor::android_ui::send_chat_with_session(ui, editor, session);
+        eprintln!("stanbeyond-engine: chat send -> {outcome:?}");
+    } else {
+        ui.set_chat_status("Chat session is unavailable.");
+        ui.focus_chat_input();
+    }
+}
+
+/// Mirror desktop startup: BYOK is optional, MCP starts in-process,
+/// both AI gates are synchronized from the editor, and playtests use
+/// the app's real physics stepper.
+fn initialize_chat(editor: &EditorState) -> (Option<ChatSession>, String) {
+    let byok_config = match std::env::var(byok::ENV_BASE_URL) {
+        Ok(value) if !value.trim().is_empty() => Some(byok::ByokConfig::from_env()),
+        _ => None,
+    };
+    match ChatSession::new(byok_config) {
+        Ok(mut session) => {
+            session.attach_physics_stepper(crate::real_physics_stepper());
+            session.set_ai_assist(&editor.ai_assist);
+            let byok_status = if session.has_byok() {
+                "BYOK configured"
+            } else {
+                "BYOK not configured (set STANBEYOND_BYOK_BASE_URL)"
+            };
+            let mcp_status = if session.mcp_connected() {
+                format!(
+                    "MCP connected ({} tools, live physics)",
+                    session.mcp_tools().len()
+                )
+            } else {
+                "MCP handshake failed (chat still works without tools)".to_string()
+            };
+            (Some(session), format!("{mcp_status} • {byok_status}"))
         }
-        (Some(_), None) => false,
-        (None, _) => false,
+        Err(error) => (
+            None,
+            format!("Chat session failed to start: {error} (MCP unavailable)"),
+        ),
     }
 }
 
@@ -269,6 +414,8 @@ fn drain_input(
 pub fn android_main(app: AndroidApp) {
     eprintln!("stanbeyond-engine: android_main started (STANBEYOND Spark v0.1)");
     let mut editor = EditorState::new(engine_core::example_scene());
+    let (mut chat, chat_status) = initialize_chat(&editor);
+    eprintln!("stanbeyond-engine: {chat_status}");
     let mut ui: Option<AndroidUiState> = None;
     let mut renderer: Option<renderer::Renderer> = None;
     // Declared after `renderer` so it drops first: the surface must
@@ -301,7 +448,7 @@ pub fn android_main(app: AndroidApp) {
                 needs_render = true;
             }
             PollEvent::Main(MainEvent::InputAvailable) => {
-                if drain_input(&app, &mut ui, &mut editor) {
+                if drain_input(&app, &mut ui, &mut editor, &mut chat) {
                     needs_render = true;
                 }
             }
@@ -316,7 +463,15 @@ pub fn android_main(app: AndroidApp) {
         }
         if needs_render {
             needs_render = false;
-            render_frame(&app, &mut ui, &mut editor, &mut renderer, &mut presenter);
+            render_frame(
+                &app,
+                &mut ui,
+                &mut editor,
+                chat.as_ref(),
+                &chat_status,
+                &mut renderer,
+                &mut presenter,
+            );
         }
     }
     eprintln!("stanbeyond-engine: android_main exiting");

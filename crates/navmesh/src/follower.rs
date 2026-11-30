@@ -102,11 +102,7 @@ mod tests {
 
     #[test]
     fn follower_never_overshoots_on_a_large_dt() {
-        let mut f = PathFollower::new(
-            Vec2::new(0.0, 0.0),
-            vec![Vec2::new(1.0, 0.0)],
-            5.0,
-        );
+        let mut f = PathFollower::new(Vec2::new(0.0, 0.0), vec![Vec2::new(1.0, 0.0)], 5.0);
         assert!(f.advance(100.0));
         assert_eq!(f.position, Vec2::new(1.0, 0.0));
     }

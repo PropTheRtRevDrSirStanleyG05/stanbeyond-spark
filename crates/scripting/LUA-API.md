@@ -43,6 +43,10 @@ in a live engine. Keep it in sync with `register_globals`.
 ```lua-api-list
 create_object
 move_object
+draw_rect
+draw_circle
+draw_line
+draw_cubic_bezier
 set_property
 get_property
 destroy_object
@@ -64,7 +68,7 @@ print
 log
 ```
 
-That is 21 globals. `print` and `log` are the same captured-output
+That is 24 globals. `print` and `log` are the same captured-output
 function (the engine replaces Lua's built-in `print`).
 
 ## 1. Lua syntax essentials (Lua 5.4, vendored via mlua)
@@ -433,6 +437,8 @@ add_event_row("on_collision", "is_visible", "destroy_object",
   "Player,Coin1", "Coin1", "Coin1", nil)
 -- When the game starts: always move the player home
 add_event_row("on_start", "always", "move_to", nil, nil, "Player", "0, 0, 0")
+-- Optional native-audio route: request a built-in startup preset
+add_event_row("on_start", "always", "play_sound", nil, nil, nil, "coin")
 ```
 
 Vocabulary — these are the values the runtime and the editor
@@ -453,7 +459,9 @@ outside this vocabulary have no runtime meaning in v0.1:
 - `target`: the object the action acts on (`nil` for `add_score` /
   `play_sound`).
 - `arg`: the action's argument — the score (`"10"`) for `add_score`,
-  the sound file (`"sounds/coin.wav"`) for `play_sound`, the
+  the preset name (`"jump"`, `"coin"`, `"explosion"`, or `"hit"`) for
+  the opt-in native startup-sound route (other values, including file
+  paths, are stored but not played by that route), the
   destination (`"0, 0, 0"`) for `move_to`, the property as
   `"key=value"` (e.g. `"visible=false"`) for `set_property`.
 
@@ -474,9 +482,73 @@ ENDON
 
 Rules (same in both languages): one condition per block, no `ELSE`,
 no nesting; without an `IF` the condition is `ALWAYS`. `PLAY SOUND`
-registers the sound as an event action — there is no audio system
-in v0.1, so a top-level `PLAY SOUND` outside an event block is an
-error in Basic, and there is no Lua global that plays a sound.
+registers a sound event — a top-level `PLAY SOUND` outside an event
+block is an error in Basic, and Lua has no direct play-sound global.
+The optional native `native-audio` PlaySession route handles only
+enabled `on_start` / `always` / `play_sound` rows with one of the four
+built-in preset names above. It does not decode file paths or dispatch
+other triggers; default `PlaySession::new` remains headless. Basic and
+Lua reach this same route through their shared event-row API.
+
+## Draw output — bounded screen-space overlays
+
+Scripts can emit temporary screen-space drawing commands into a
+renderer-independent buffer. The script API validates each command and
+caps the buffer at 128 commands; coordinates are limited to ±65,536
+pixels, circle radius to `(0, 65,536]` with its full bounds inside the
+coordinate limit, line widths to 0.1–4,096 pixels, and linear RGBA
+components to `[0, 1]`. Commands are not scene objects and do not persist
+in a project.
+
+### `draw_rect(x, y, width, height, r, g, b, a)` -> boolean
+
+Adds one filled rectangle. Width and height must be positive, and its
+right/bottom edges must remain within the coordinate bound.
+
+### `draw_circle(x, y, radius, r, g, b, a)` -> boolean
+
+Adds one filled circle centered at `(x, y)`. The radius must be positive,
+and the circle's full bounds must remain within ±65,536 pixels.
+
+### `draw_line(x1, y1, x2, y2, width, r, g, b, a)` -> boolean
+
+Adds one straight line of the requested width. Endpoints must differ.
+The Android frame host tessellates it through the renderer's Lyon-backed
+vector overlay path.
+
+### `draw_cubic_bezier(x0, y0, c1x, c1y, c2x, c2y, x3, y3, width, r, g, b, a)` -> boolean
+
+Adds one stroked cubic Bézier curve from `(x0, y0)` to `(x3, y3)` using
+control points `(c1x, c1y)` and `(c2x, c2y)`. Every coordinate must be
+finite and within ±65,536 pixels; width must be in `[0.1, 4,096]`.
+The command shares the 128-command buffer and RGBA validation with the
+rectangle, circle, and line commands.
+
+```lua-frag
+draw_rect(12, 18, 80, 32, 0.1, 0.3, 0.8, 1.0)
+draw_circle(150, 48, 22, 0.95, 0.35, 0.2, 1.0)
+draw_line(12, 60, 92, 60, 2.0, 1.0, 0.8, 0.1, 1.0)
+draw_cubic_bezier(12, 80, 32, 60, 52, 100, 72, 80, 2.0, 0.9, 0.3, 0.2, 1.0)
+```
+
+Basic equivalents: `DRAW RECT 12, 18, 80, 32, 0.1, 0.3, 0.8, 1.0`,
+`DRAW CIRCLE 150, 48, 22, 0.95, 0.35, 0.2, 1.0`, and
+`DRAW LINE 12, 60, 92, 60, 2.0, 1.0, 0.8, 0.1, 1.0`; the curve is
+`DRAW BEZIER 12, 80, 32, 60, 52, 100, 72, 80, 2.0, 0.9, 0.3, 0.2, 1.0`.
+From Rust, `ScriptEngine::draw_commands()` clones the current buffer and
+`take_draw_commands()` drains it. The script panel transfers successful
+runs to transient `EditorState` output; the Android renderer consumes
+those values in its next viewport frame, below opaque UI rectangles and
+in command-emission order, including when rectangles, circles, lines, and
+curves are mixed. The desktop GPUI viewport tabs also show a clipped 320×160
+shapes-only preview; it is not a scene renderer. The Android renderer
+approximates circles with cubic curves and the cubic stroke with a bounded
+filled outline to keep mixed command order intact.
+Lua's draw buffer accumulates until drained or the engine is discarded.
+This is not a general in-game frame callback, automatic redraw loop, or
+automatically refreshed gameplay surface.
+
+## 8. GLB import
 
 ## 8. GLB import
 
@@ -580,6 +652,15 @@ engine.run_lua("local h = create_object(\"hero\", \"sprite\", 0, 0, 0)")?;
 // Basic: transpile to Lua, then run. One call, no manual transpile step.
 engine.run_basic("LET hero = CREATE SPRITE \"hero\"\nMOVE hero, 10, 20")?;
 ```
+
+Each execution entry point gets a fresh 5,000,000 Lua VM-instruction
+budget, and the Lua state is capped at 64 MiB. The limits apply to
+Lua, transpiled Basic, debugger runs, and watch expressions. The
+script-visible `debug`, `package`/`require`, and `coroutine` libraries
+and the `dofile`/`loadfile` globals are unavailable; `io` and `os` are
+not loaded. The host debugger keeps its own private reference to the
+debug library. The instruction budget is not a wall-clock deadline for
+an individual built-in C call.
 
 Files go through the loader (`src/loader.rs`, already working — not
 rebuilt for this change): `scripts/` auto-detection by extension
@@ -732,8 +813,9 @@ them — do not call these names from a script:
 - `run_play_test(...)`, `read_scene(...)`, `get_score(...)`,
   `set_score(...)`, `add_score(...)` — no such Lua globals. Score is
   an event-row action only (§§7, 9); play-testing is an MCP tool.
-- `play_sound(...)` at the top level — sound exists only as an
-  event-row action, and there is no audio system in v0.1 (§7).
+- `play_sound(...)` at the top level — there is no direct Lua global;
+  use the shared event-row API. The optional native startup route and
+  its limits are documented in §7.
 - Breakpoints / stepping / watches — v0.1 debug is §12 only.
 
 If a future version adds any of these as real globals, this document
@@ -743,7 +825,7 @@ the new list.
 ## 16. How this document is tested
 
 - **Parity test** (`engine::tests::lua_api_parity_with_reference`):
-  extracts the ```lua-api-list block above (21 names) and asserts
+  extracts the ```lua-api-list block above (24 names) and asserts
   every name is a non-nil Lua global in a live `ScriptEngine`.
   A documented-but-missing function fails the suite; so does a
   global the document forgot.

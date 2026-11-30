@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 engine-core = { path = "../engine-core" }
+softbody = { path = "../softbody" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

@@ -18,7 +18,7 @@ documented Lua global exists at runtime.
 ## Lua API (globals available to every script)
 
 The complete reference is `LUA-API.md` — the single source of truth
-for Lua (syntax essentials, all 21 globals, the full property-key
+for Lua (syntax essentials, all 24 globals, the full property-key
 table, physics/light/material via `set_property`, quality, controls,
 event rows, GLB import, the MCP-tool mapping, the 2D + 3D examples,
 and the v0.1 debugging story). Summary of the globals:
@@ -82,6 +82,7 @@ engine.run_basic("LET hero = CREATE SPRITE \"hero\"\nMOVE hero, 10, 20")?;
 let scene = engine.scene();          // clone of the live scene
 let logs = engine.logs();            // captured print/log output
 let controls = engine.controls();    // active BindingProfile (clone)
+let drawings = engine.draw_commands(); // transient renderer-neutral output
 
 engine.load_source("function add(a, b) return a + b end")?;
 let sum: i64 = engine.call_function("add", (40, 2))?;
@@ -92,6 +93,29 @@ engine); `run_basic` is `transpile` + `load_source` in one call.
 `ScriptEngine::with_scene(scene)` operates on an existing scene.
 Unknown object ids return `false` (and log a warning) instead of
 crashing the script; an unknown object kind is a Lua error.
+
+### Drawing output during native editor Play
+
+The opt-in native `PlaySession::new_with_script` lifecycle runs Lua or
+STANBEYOND Basic `on_start()` once and then `on_update(dt)` after each
+physics tick. Its validated drawing commands are capped at 128 per callback
+and preserve Lua/Basic emission order. The desktop editor drains startup
+output and replaces the bounded GPUI shapes-only preview with each callback's
+latest output while scripted Play is active; manual script-run output remains
+separate and returns when Play stops. A failed update rolls back and clears
+that callback's drawing output. This preview is not a full scene renderer,
+and the scripted editor Play route is not wired to Android or Web/WASM.
+Ordinary `PlaySession::new` remains physics-only.
+
+Every engine execution entry point gives Lua code a fresh 5,000,000
+VM-instruction budget and the Lua state is capped at 64 MiB. These
+limits apply equally to Lua and transpiled Basic, including debugger
+runs and watch expressions. Lua's `debug` library is retained only in
+the host registry for debugger inspection; scripts cannot access it,
+`package`/`require`, `coroutine`, `dofile`, or `loadfile`. Lua `io` and
+`os` are not loaded.
+The instruction budget is not a wall-clock deadline while a built-in C
+function is running.
 
 ### Running and debugging
 
@@ -105,10 +129,10 @@ crashing the script; an unknown object kind is a Lua error.
 - **Debug (v0.1 finish phase): readable errors + `print` tracing +
   an opt-in line trace + a step-through debugger (Stanley 2026-11-27,
   binding — overrides the earlier no-breakpoints plan).**
-  `engine.enable_trace()` installs an mlua every-line hook that logs
-  `trace: line N` per executed line; `engine.disable_trace()` removes
-  it. The trace is verbose (a loop body logs once per iteration), so
-  use it on small scripts. The debugger adds breakpoints, step
+  `engine.enable_trace()` enables an every-line trace for each bounded
+  execution; `engine.disable_trace()` turns it off without replacing
+  the instruction budget. The trace is verbose (a loop body logs once
+  per iteration), so use it on small scripts. The debugger adds breakpoints, step
   over/into/out, continue/stop, watches, locals, call stack, for Lua
   AND Basic (Basic breakpoints map to Basic lines). Status: being
   built in the finish phase; a breakpoint counts as working only when
@@ -170,7 +194,7 @@ Lua global it transpiles to. Summary:
 | `DESTROY "Coin"` / `DESTROY hero` | `destroy_object(...)` |
 | `IMPORT GLB "path"[, "name"]` | `import_glb(...)` — registers the GLB as a model (name defaults to the file stem); does not parse the GLB |
 | `ON START` / `ON COLLISION "a", "b"` / `ON KEY "Space"` / `ON CLICK "obj"` / `EVERY FRAME` ... `ENDON` | Event block — emits `add_event_row(...)` per action (see below) |
-| `ADD SCORE 10` / `PLAY SOUND "file"` / `MOVE` / `DESTROY` / `SET` (inside `ON` only) | Event actions; the block's `IF` sets the condition (`VISIBLE "obj"`, `SCORE > n`, `ALWAYS`; default `ALWAYS`) |
+| `ADD SCORE 10` / `PLAY SOUND "name"` / `MOVE` / `DESTROY` / `SET` (inside `ON` only) | Event actions; the block's `IF` sets the condition (`VISIBLE "obj"`, `SCORE > n`, `ALWAYS`; default `ALWAYS`) |
 | `BIND "jump", "Space"` | `bind_control(...)` — remap: replaces ALL bindings for the action |
 | `BIND ADD "jump", "Pad A"` | `bind_control_add(...)` — adds one binding, keeps the rest |
 | `UNBIND "jump"` | `unbind_control(...)` — removes all bindings for the action |
@@ -185,7 +209,12 @@ left untouched (`IF name = "a=b" THEN` works). On non-`PRINT` lines a
 Event blocks have one rule worth remembering: inside `ON ... ENDON`,
 `IF` is an event condition, not a Lua `if` — one condition per block,
 no `ELSE`, no nesting, and only the five actions above are allowed.
-`PLAY SOUND` outside a block is an error (no audio system in v0.1).
+`PLAY SOUND` outside a block is an error. The opt-in native-audio
+route currently dispatches only enabled `ON START` rows with the
+`ALWAYS` condition and a built-in preset argument (`jump`, `coin`,
+`explosion`, or `hit`); it does not decode file paths or dispatch
+other triggers. See `STANBEYOND-BASIC.md` and `LUA-API.md` for both
+language forms.
 
 ### Flooding contract (binding)
 
@@ -433,8 +462,7 @@ runs.
 
 ## Tests
 
-`cargo test -p scripting` — **74 tests, 0 failed** (69 pre-existing
-+ 5 new for Lua-first-class). Transpiler unit tests (every statement
+`cargo test -p scripting` — **108 tests pass**. Transpiler unit tests (every statement
 in the reference table above, plus error cases), engine unit tests
 (name-or-id resolution, physics/light/material properties,
 event-row registration, destroy/import, quality, controls,
@@ -451,7 +479,7 @@ imports, missing memory export / out-of-bounds sentinels, unknown
 kind). New in this change, all in `engine::tests`:
 
 - `lua_api_parity_with_reference` — extracts the ```lua-api-list
-  block from `LUA-API.md` (21 names) and asserts every name is a
+  block from `LUA-API.md` (24 names) and asserts every name is a
   non-nil Lua global in a live engine.
 - `doc_lua_examples_run_end_to_end` — runs the two ```lua examples
   in `LUA-API.md` (§13 2D platformer, §14 3D scene) in fresh engines
@@ -464,6 +492,8 @@ kind). New in this change, all in `engine::tests`:
   failing line (`:3:`), Basic errors the Basic line (`line 3`).
 - `line_trace_logs_each_executed_line` — `enable_trace` logs
   `trace: line N` per executed line; `disable_trace` stops it.
+- `lua_and_basic_emit_identical_draw_commands_and_respect_the_limit` —
+  both languages share the bounded rectangle/line command buffer.
 
 Test counts are reported separately per area in the delivery report:
 transpiler, engine, loader (incl. hot-reload), Wasm, Basic-reference

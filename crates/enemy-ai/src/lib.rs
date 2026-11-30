@@ -85,7 +85,11 @@ pub struct AiRow {
 
 impl AiRow {
     pub fn new(state: EnemyState, condition: Condition, next_state: EnemyState) -> Self {
-        Self { state, condition, next_state }
+        Self {
+            state,
+            condition,
+            next_state,
+        }
     }
 }
 
@@ -115,7 +119,11 @@ pub struct AiContext {
 
 impl AiContext {
     pub fn new(player_id: impl Into<String>, player_pos: (f32, f32)) -> Self {
-        Self { player_pos, player_id: player_id.into(), flags: HashMap::new() }
+        Self {
+            player_pos,
+            player_id: player_id.into(),
+            flags: HashMap::new(),
+        }
     }
 }
 
@@ -169,7 +177,7 @@ impl Enemy {
     pub fn distance_to(&self, pos: (f32, f32)) -> f32 {
         let dx = pos.0 - self.position.0;
         let dy = pos.1 - self.position.1;
-        (dx * dx + dy * dy).sqrt()
+        dx.hypot(dy)
     }
 
     fn transition(&mut self, next: EnemyState) {
@@ -197,17 +205,32 @@ impl Enemy {
         }
         match self.state {
             EnemyState::Patrol => vec![self.patrol_intent(dt)],
-            EnemyState::Chase => vec![AiIntent::MoveTo { x: ctx.player_pos.0, y: ctx.player_pos.1, speed: self.speed }],
+            EnemyState::Chase => vec![AiIntent::MoveTo {
+                x: ctx.player_pos.0,
+                y: ctx.player_pos.1,
+                speed: self.speed,
+            }],
             EnemyState::Attack => {
                 if self.distance_to(ctx.player_pos) <= self.attack_range {
-                    vec![AiIntent::Attack { target_id: ctx.player_id.clone(), damage: self.damage }]
+                    vec![AiIntent::Attack {
+                        target_id: ctx.player_id.clone(),
+                        damage: self.damage,
+                    }]
                 } else {
                     // Out of reach: close the distance instead of swinging
                     // at thin air.
-                    vec![AiIntent::MoveTo { x: ctx.player_pos.0, y: ctx.player_pos.1, speed: self.speed }]
+                    vec![AiIntent::MoveTo {
+                        x: ctx.player_pos.0,
+                        y: ctx.player_pos.1,
+                        speed: self.speed,
+                    }]
                 }
             }
-            EnemyState::Flee => vec![AiIntent::FleeFrom { x: ctx.player_pos.0, y: ctx.player_pos.1, speed: self.speed }],
+            EnemyState::Flee => vec![AiIntent::FleeFrom {
+                x: ctx.player_pos.0,
+                y: ctx.player_pos.1,
+                speed: self.speed,
+            }],
             EnemyState::Idle => vec![AiIntent::Wait],
         }
     }
@@ -223,11 +246,20 @@ impl Enemy {
         let dist = self.distance_to(target);
         if dist <= self.speed * dt.max(0.0) + 0.001 {
             // Reached this waypoint: advance and aim at the next one.
-            self.patrol_index = (self.patrol_index + 1) % self.patrol_points.len();
+            self.patrol_index =
+                (self.patrol_index % self.patrol_points.len() + 1) % self.patrol_points.len();
             let next = self.patrol_points[self.patrol_index];
-            return AiIntent::MoveTo { x: next.0, y: next.1, speed: self.speed };
+            return AiIntent::MoveTo {
+                x: next.0,
+                y: next.1,
+                speed: self.speed,
+            };
         }
-        AiIntent::MoveTo { x: target.0, y: target.1, speed: self.speed }
+        AiIntent::MoveTo {
+            x: target.0,
+            y: target.1,
+            speed: self.speed,
+        }
     }
 
     pub fn to_json(&self) -> Result<String, EnemyAiError> {
@@ -282,11 +314,31 @@ mod tests {
         let mut e = Enemy::new("guard-1", (0.0, 0.0));
         e.patrol_points = vec![(0.0, 0.0), (10.0, 0.0)];
         e.rows = vec![
-            AiRow::new(EnemyState::Patrol, Condition::PlayerInRange { range: 5.0 }, EnemyState::Chase),
-            AiRow::new(EnemyState::Chase, Condition::PlayerInRange { range: 1.5 }, EnemyState::Attack),
-            AiRow::new(EnemyState::Attack, Condition::PlayerOutOfRange { range: 1.5 }, EnemyState::Chase),
-            AiRow::new(EnemyState::Chase, Condition::HealthBelow { fraction: 0.25 }, EnemyState::Flee),
-            AiRow::new(EnemyState::Attack, Condition::HealthBelow { fraction: 0.25 }, EnemyState::Flee),
+            AiRow::new(
+                EnemyState::Patrol,
+                Condition::PlayerInRange { range: 5.0 },
+                EnemyState::Chase,
+            ),
+            AiRow::new(
+                EnemyState::Chase,
+                Condition::PlayerInRange { range: 1.5 },
+                EnemyState::Attack,
+            ),
+            AiRow::new(
+                EnemyState::Attack,
+                Condition::PlayerOutOfRange { range: 1.5 },
+                EnemyState::Chase,
+            ),
+            AiRow::new(
+                EnemyState::Chase,
+                Condition::HealthBelow { fraction: 0.25 },
+                EnemyState::Flee,
+            ),
+            AiRow::new(
+                EnemyState::Attack,
+                Condition::HealthBelow { fraction: 0.25 },
+                EnemyState::Flee,
+            ),
         ];
         e
     }
@@ -303,7 +355,30 @@ mod tests {
         let near = AiContext::new("player", (3.0, 0.0));
         let intents = e.step(0.1, &near);
         assert_eq!(e.state, EnemyState::Chase);
-        assert_eq!(intents, vec![AiIntent::MoveTo { x: 3.0, y: 0.0, speed: 3.0 }]);
+        assert_eq!(
+            intents,
+            vec![AiIntent::MoveTo {
+                x: 3.0,
+                y: 0.0,
+                speed: 3.0
+            }]
+        );
+    }
+
+    #[test]
+    fn large_finite_distance_satisfies_range_condition() {
+        let mut e = Enemy::new("large-coordinates", (0.0, 0.0));
+        e.state = EnemyState::Patrol;
+        e.rows = vec![AiRow::new(
+            EnemyState::Patrol,
+            Condition::PlayerInRange { range: 3.0e20 },
+            EnemyState::Chase,
+        )];
+        let ctx = AiContext::new("player", (2.0e20, 0.0));
+
+        assert_eq!(e.distance_to(ctx.player_pos), 2.0e20);
+        e.step(0.1, &ctx);
+        assert_eq!(e.state, EnemyState::Chase);
     }
 
     #[test]
@@ -314,7 +389,13 @@ mod tests {
         let ctx = AiContext::new("player", (1.0, 0.0));
         let intents = e.step(0.1, &ctx);
         assert_eq!(e.state, EnemyState::Attack);
-        assert_eq!(intents, vec![AiIntent::Attack { target_id: "player".into(), damage: 10.0 }]);
+        assert_eq!(
+            intents,
+            vec![AiIntent::Attack {
+                target_id: "player".into(),
+                damage: 10.0
+            }]
+        );
         // Player flees to 10 units: back to Chase, moving toward them.
         let ctx = AiContext::new("player", (10.0, 0.0));
         let intents = e.step(0.1, &ctx);
@@ -330,7 +411,14 @@ mod tests {
         let ctx = AiContext::new("player", (3.0, 0.0));
         let intents = e.step(0.1, &ctx);
         assert_eq!(e.state, EnemyState::Flee);
-        assert_eq!(intents, vec![AiIntent::FleeFrom { x: 3.0, y: 0.0, speed: 3.0 }]);
+        assert_eq!(
+            intents,
+            vec![AiIntent::FleeFrom {
+                x: 3.0,
+                y: 0.0,
+                speed: 3.0
+            }]
+        );
         // Health exactly at the threshold does NOT flee (strictly below).
         let mut e2 = guard();
         e2.state = EnemyState::Chase;
@@ -345,20 +433,36 @@ mod tests {
         let mut e = guard();
         e.state = EnemyState::Attack;
         e.rows = vec![]; // no transitions: stay in Attack whatever happens
-        // Player 1.0 away (inside 1.5): attack fires.
+                         // Player 1.0 away (inside 1.5): attack fires.
         let close = AiContext::new("player", (1.0, 0.0));
         assert_eq!(
             e.step(0.1, &close),
-            vec![AiIntent::Attack { target_id: "player".into(), damage: 10.0 }]
+            vec![AiIntent::Attack {
+                target_id: "player".into(),
+                damage: 10.0
+            }]
         );
         // Player 5.0 away (outside 1.5): no attack, move toward them.
         let far = AiContext::new("player", (5.0, 0.0));
         let intents = e.step(0.1, &far);
-        assert!(!intents.iter().any(|i| matches!(i, AiIntent::Attack { .. })), "no attack out of range: {intents:?}");
-        assert_eq!(intents, vec![AiIntent::MoveTo { x: 5.0, y: 0.0, speed: 3.0 }]);
+        assert!(
+            !intents.iter().any(|i| matches!(i, AiIntent::Attack { .. })),
+            "no attack out of range: {intents:?}"
+        );
+        assert_eq!(
+            intents,
+            vec![AiIntent::MoveTo {
+                x: 5.0,
+                y: 0.0,
+                speed: 3.0
+            }]
+        );
         // Exactly at the boundary counts as in range.
         let edge = AiContext::new("player", (1.5, 0.0));
-        assert!(e.step(0.1, &edge).iter().any(|i| matches!(i, AiIntent::Attack { .. })));
+        assert!(e
+            .step(0.1, &edge)
+            .iter()
+            .any(|i| matches!(i, AiIntent::Attack { .. })));
     }
 
     #[test]
@@ -369,8 +473,16 @@ mod tests {
         e.state = EnemyState::Chase;
         e.health = 10.0;
         e.rows = vec![
-            AiRow::new(EnemyState::Chase, Condition::HealthBelow { fraction: 0.25 }, EnemyState::Flee),
-            AiRow::new(EnemyState::Chase, Condition::PlayerInRange { range: 5.0 }, EnemyState::Attack),
+            AiRow::new(
+                EnemyState::Chase,
+                Condition::HealthBelow { fraction: 0.25 },
+                EnemyState::Flee,
+            ),
+            AiRow::new(
+                EnemyState::Chase,
+                Condition::PlayerInRange { range: 5.0 },
+                EnemyState::Attack,
+            ),
         ];
         let ctx = AiContext::new("player", (1.0, 0.0));
         e.step(0.1, &ctx);
@@ -381,11 +493,23 @@ mod tests {
         e2.state = EnemyState::Chase;
         e2.health = 10.0;
         e2.rows = vec![
-            AiRow::new(EnemyState::Chase, Condition::PlayerInRange { range: 5.0 }, EnemyState::Attack),
-            AiRow::new(EnemyState::Chase, Condition::HealthBelow { fraction: 0.25 }, EnemyState::Flee),
+            AiRow::new(
+                EnemyState::Chase,
+                Condition::PlayerInRange { range: 5.0 },
+                EnemyState::Attack,
+            ),
+            AiRow::new(
+                EnemyState::Chase,
+                Condition::HealthBelow { fraction: 0.25 },
+                EnemyState::Flee,
+            ),
         ];
         e2.step(0.1, &ctx);
-        assert_eq!(e2.state, EnemyState::Attack, "reversed row order must reverse priority");
+        assert_eq!(
+            e2.state,
+            EnemyState::Attack,
+            "reversed row order must reverse priority"
+        );
     }
 
     #[test]
@@ -411,7 +535,10 @@ mod tests {
         e.state = EnemyState::Idle;
         e.rows = vec![AiRow::new(
             EnemyState::Idle,
-            Condition::FlagSet { flag: "gate_open".into(), value: None },
+            Condition::FlagSet {
+                flag: "gate_open".into(),
+                value: None,
+            },
             EnemyState::Patrol,
         )];
         let mut ctx = AiContext::new("player", (100.0, 0.0));
@@ -431,10 +558,31 @@ mod tests {
         // Starts ON waypoint 0: immediately advances to waypoint 1.
         let intents = e.step(0.1, &ctx);
         assert_eq!(e.patrol_index, 1);
-        assert_eq!(intents, vec![AiIntent::MoveTo { x: 6.0, y: 0.0, speed: 3.0 }]);
+        assert_eq!(
+            intents,
+            vec![AiIntent::MoveTo {
+                x: 6.0,
+                y: 0.0,
+                speed: 3.0
+            }]
+        );
         // No waypoints at all: Wait.
         let mut e2 = Enemy::new("stuck", (0.0, 0.0));
         assert_eq!(e2.step(0.1, &ctx), vec![AiIntent::Wait]);
+    }
+
+    #[test]
+    fn maximum_patrol_index_advances_without_overflow() {
+        let json = format!(
+            r#"{{"id":"walker","state":"Patrol","health":100.0,"max_health":100.0,"position":[4.0,0.0],"patrol_points":[[2.0,0.0],[4.0,0.0]],"patrol_index":{},"state_time":0.0,"speed":3.0,"attack_range":1.5,"damage":10.0,"rows":[]}}"#,
+            usize::MAX
+        );
+        let mut e = Enemy::from_json(&json).unwrap();
+        let ctx = AiContext::new("player", (100.0, 0.0));
+
+        e.step(0.1, &ctx);
+
+        assert_eq!(e.patrol_index, 0);
     }
 
     #[test]
@@ -446,7 +594,10 @@ mod tests {
         b.patrol_points = vec![(5.0, 5.0), (9.0, 9.0)];
         reg.add(a).unwrap();
         reg.add(b).unwrap();
-        assert!(matches!(reg.add(Enemy::new("a", (0.0, 0.0))), Err(EnemyAiError::DuplicateEnemy(_))));
+        assert!(matches!(
+            reg.add(Enemy::new("a", (0.0, 0.0))),
+            Err(EnemyAiError::DuplicateEnemy(_))
+        ));
         let ctx = AiContext::new("player", (100.0, 0.0));
         let out = reg.step_all(0.1, &ctx);
         assert_eq!(out.len(), 2);

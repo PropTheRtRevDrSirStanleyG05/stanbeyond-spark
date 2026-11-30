@@ -18,7 +18,7 @@ sha2 = "0.10"
 # instead of pulling in a second HTTP stack.
 # NOTE: target tables must come last in this file — anything after
 # one belongs to that target table, not to [dependencies].
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 

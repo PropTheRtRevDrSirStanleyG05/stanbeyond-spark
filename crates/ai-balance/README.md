@@ -77,42 +77,35 @@ they are reported, not applied.
 Two more seams:
 
 - **Enemy stats source**: `EnemyStats` (current health/speed/spawn)
-  is supplied by the caller (editor/project data) — the scene has no
-  such fields to read. The host must pass the values it shows in the
-  inspector.
+  comes from the `run_ai_balance` arguments (defaults to 100 / 5 / 1
+  when omitted), not from the scene or inspector. The desktop chat does
+  not yet source or validate those values against inspector settings.
 - **Seeded variation**: `PlaytestRunDriver` runs one deterministic
   playtest session per run, so without game-side randomness the N runs
   measure the same playthrough N times. Varied play needs a game-side
   randomizer / seeded enemy behaviour; until then the driver proves
   repeated measurement, not varied play.
 
-## Seam for the shell / editor worker (NOT built here)
+## Editor integration
 
-1. **Two checkboxes**, both default OFF, persisted with the project
-   (suggested home: the AI settings panel / chat panel, next to the
-   playtester pair):
-   - `AI enabled` → `AiAssist.ai_enabled` (shared with item 11)
-   - `AI difficulty balancing` → `AiAssist.balance_enabled`
-   The balancing checkbox must be visibly subordinate to (or disabled
-   while) the master switch is off — gate 2 alone enables nothing.
-2. **A "Balance difficulty" button / chat command** — the explicit user
-   ask — calling `BalanceTools::call("run_ai_balance", args)` with the
-   target enemy's id/name/current stats. Show the refusal string
-   verbatim when the gates are off; never auto-enable.
-3. **A suggestions list with one checkbox per suggestion**
-   (`accepted`), plus an "Apply accepted" button calling
-   `apply_balance_suggestion` per accepted suggestion (or
-   `BalanceSession::apply_accepted` on the report). Show
-   `not_addressable` outcomes honestly, with the reason.
-4. **Register the MCP tools**: `run_ai_balance` is wired (2026-11-27,
-   same host-routing as `run_ai_playtest`): the editor chat lists its
-   definition from `balance_tool_definition()` in the system prompt
-   and routes `tools/call` for it to `BalanceTools::call` — it is
-   NOT in `mcp-server`'s own `tools/list`, which cannot host it
-   (this crate depends on `mcp-server`, same as `ai-playtest`).
-   `apply_balance_suggestion` is NOT wired yet: still needs a host
-   route (editor button / chat tool) calling `BalanceTools::call`
-   per accepted suggestion.
+The desktop GPUI chat panel now retains the latest `run_ai_balance`
+report and shows one unchecked-by-default checkbox per suggestion. The
+user checks the tweaks they want, then presses **Apply checked tweaks**.
+The editor sends only those checked suggestions through the existing
+`apply_balance_suggestion` dispatcher, refreshes the live scene, and
+shows each outcome. Both AI gates are re-read at apply time, so turning
+either gate off blocks a stale review list from changing the scene.
+
+The chat prompt explicitly says that a balance run only proposes
+suggestions: the model cannot mark them accepted, claim they were
+applied, or call the apply tool. Only the user's checkbox selections
+and Apply action can do that. `run_ai_balance` remains host-routed from
+the editor chat, not registered in `mcp-server`'s own `tools/list`.
+
+The interface reports health as applied through the documented
+`mass_kg` durability proxy. Selected speed and spawn-rate suggestions
+are not mutated and show their `not_addressable` reasons. The Android
+chat layout does not yet render this review list or Apply control.
 
 ## Layout
 

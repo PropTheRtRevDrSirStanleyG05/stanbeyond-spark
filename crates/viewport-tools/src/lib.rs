@@ -36,6 +36,8 @@ pub enum ViewportToolsError {
     LayerLocked(String),
     #[error("grid cell must be positive, got {0}")]
     BadGridCell(f32),
+    #[error("rectangle components and edges must be finite")]
+    BadRect,
     #[error("serde error: {0}")]
     Serde(#[from] serde_json::Error),
 }
@@ -96,7 +98,13 @@ impl Command {
         keywords: Vec<String>,
         action: CommandAction,
     ) -> Self {
-        Self { id: id.into(), title: title.into(), keywords, action, category: String::new() }
+        Self {
+            id: id.into(),
+            title: title.into(),
+            keywords,
+            action,
+            category: String::new(),
+        }
     }
 
     pub fn with_category(mut self, category: impl Into<String>) -> Self {
@@ -106,9 +114,38 @@ impl Command {
 }
 
 /// The searchable registry behind the Ctrl+K palette.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CommandRegistry {
     pub commands: Vec<Command>,
+}
+
+impl<'de> Deserialize<'de> for CommandRegistry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawCommandRegistry {
+            commands: Vec<Command>,
+        }
+
+        let raw = RawCommandRegistry::deserialize(deserializer)?;
+        let mut registry = Self::new();
+        for command in raw.commands {
+            if registry
+                .commands
+                .iter()
+                .any(|existing| existing.id == command.id)
+            {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate command id '{}'",
+                    command.id
+                )));
+            }
+            registry.commands.push(command);
+        }
+        Ok(registry)
+    }
 }
 
 impl CommandRegistry {
@@ -120,41 +157,115 @@ impl CommandRegistry {
     pub fn with_defaults() -> Self {
         let mut r = Self::new();
         let defs = vec![
-            Command::new("new-object", "New Object", vec!["create".into(), "add".into()], CommandAction::NewObject)
-                .with_category("Edit"),
-            Command::new("delete-object", "Delete Object", vec!["remove".into()], CommandAction::DeleteObject)
-                .with_category("Edit"),
-            Command::new("duplicate-object", "Duplicate Object", vec!["copy".into(), "clone".into()], CommandAction::DuplicateObject)
-                .with_category("Edit"),
-            Command::new("save-project", "Save Project", vec!["save".into()], CommandAction::SaveProject)
-                .with_category("File"),
-            Command::new("open-project", "Open Project", vec!["load".into()], CommandAction::OpenProject)
-                .with_category("File"),
-            Command::new("play", "Play", vec!["run".into(), "start".into()], CommandAction::Play)
+            Command::new(
+                "new-object",
+                "New Object",
+                vec!["create".into(), "add".into()],
+                CommandAction::NewObject,
+            )
+            .with_category("Edit"),
+            Command::new(
+                "delete-object",
+                "Delete Object",
+                vec!["remove".into()],
+                CommandAction::DeleteObject,
+            )
+            .with_category("Edit"),
+            Command::new(
+                "duplicate-object",
+                "Duplicate Object",
+                vec!["copy".into(), "clone".into()],
+                CommandAction::DuplicateObject,
+            )
+            .with_category("Edit"),
+            Command::new(
+                "save-project",
+                "Save Project",
+                vec!["save".into()],
+                CommandAction::SaveProject,
+            )
+            .with_category("File"),
+            Command::new(
+                "open-project",
+                "Open Project",
+                vec!["load".into()],
+                CommandAction::OpenProject,
+            )
+            .with_category("File"),
+            Command::new(
+                "play",
+                "Play",
+                vec!["run".into(), "start".into()],
+                CommandAction::Play,
+            )
+            .with_category("Run"),
+            Command::new("stop", "Stop", vec!["halt".into()], CommandAction::Stop)
                 .with_category("Run"),
-            Command::new("stop", "Stop", vec!["halt".into()], CommandAction::Stop).with_category("Run"),
-            Command::new("toggle-grid-snap", "Toggle Grid Snap", vec!["grid".into(), "snap".into()], CommandAction::ToggleGridSnap)
-                .with_category("View"),
-            Command::new("snap-all", "Snap All to Grid", vec!["grid".into(), "snap".into()], CommandAction::SnapAllToGrid)
-                .with_category("View"),
-            Command::new("align-left", "Align Left", vec!["left".into(), "edge".into()], CommandAction::AlignLeft)
-                .with_category("Arrange"),
-            Command::new("align-center", "Align Center", vec!["center".into(), "middle".into()], CommandAction::AlignCenter)
-                .with_category("Arrange"),
-            Command::new("align-right", "Align Right", vec!["right".into(), "edge".into()], CommandAction::AlignRight)
-                .with_category("Arrange"),
-            Command::new("distribute-h", "Distribute Horizontally", vec!["space".into(), "even".into()], CommandAction::DistributeHorizontally)
-                .with_category("Arrange"),
-            Command::new("distribute-v", "Distribute Vertically", vec!["space".into(), "even".into()], CommandAction::DistributeVertically)
-                .with_category("Arrange"),
-            Command::new("new-layer", "New Layer", vec!["layer".into()], CommandAction::NewLayer)
-                .with_category("Layers"),
-            Command::new("undo", "Undo", vec!["revert".into()], CommandAction::Undo).with_category("Edit"),
-            Command::new("redo", "Redo", vec!["repeat".into()], CommandAction::Redo).with_category("Edit"),
+            Command::new(
+                "toggle-grid-snap",
+                "Toggle Grid Snap",
+                vec!["grid".into(), "snap".into()],
+                CommandAction::ToggleGridSnap,
+            )
+            .with_category("View"),
+            Command::new(
+                "snap-all",
+                "Snap All to Grid",
+                vec!["grid".into(), "snap".into()],
+                CommandAction::SnapAllToGrid,
+            )
+            .with_category("View"),
+            Command::new(
+                "align-left",
+                "Align Left",
+                vec!["left".into(), "edge".into()],
+                CommandAction::AlignLeft,
+            )
+            .with_category("Arrange"),
+            Command::new(
+                "align-center",
+                "Align Center",
+                vec!["center".into(), "middle".into()],
+                CommandAction::AlignCenter,
+            )
+            .with_category("Arrange"),
+            Command::new(
+                "align-right",
+                "Align Right",
+                vec!["right".into(), "edge".into()],
+                CommandAction::AlignRight,
+            )
+            .with_category("Arrange"),
+            Command::new(
+                "distribute-h",
+                "Distribute Horizontally",
+                vec!["space".into(), "even".into()],
+                CommandAction::DistributeHorizontally,
+            )
+            .with_category("Arrange"),
+            Command::new(
+                "distribute-v",
+                "Distribute Vertically",
+                vec!["space".into(), "even".into()],
+                CommandAction::DistributeVertically,
+            )
+            .with_category("Arrange"),
+            Command::new(
+                "new-layer",
+                "New Layer",
+                vec!["layer".into()],
+                CommandAction::NewLayer,
+            )
+            .with_category("Layers"),
+            Command::new("undo", "Undo", vec!["revert".into()], CommandAction::Undo)
+                .with_category("Edit"),
+            Command::new("redo", "Redo", vec!["repeat".into()], CommandAction::Redo)
+                .with_category("Edit"),
         ];
         for c in defs {
             // Defaults are unique by construction; unwrap is safe here.
-            r.register(c).expect("default commands must have unique ids");
+            r.register(c)
+                .expect("default commands must have unique ids");
         }
         r
     }
@@ -221,14 +332,38 @@ impl CommandRegistry {
 /// The editor binds `enabled` to a checkbox and `cell` to a dropdown
 /// (e.g. 8 / 16 / 32 / 64).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "GridSnapRaw")]
 pub struct GridSnap {
     pub cell: f32,
     pub enabled: bool,
 }
 
+#[derive(Deserialize)]
+struct GridSnapRaw {
+    cell: f32,
+    enabled: bool,
+}
+
+impl TryFrom<GridSnapRaw> for GridSnap {
+    type Error = ViewportToolsError;
+
+    fn try_from(raw: GridSnapRaw) -> Result<Self, Self::Error> {
+        if raw.cell <= 0.0 || !raw.cell.is_finite() {
+            return Err(ViewportToolsError::BadGridCell(raw.cell));
+        }
+        Ok(Self {
+            cell: raw.cell,
+            enabled: raw.enabled,
+        })
+    }
+}
+
 impl Default for GridSnap {
     fn default() -> Self {
-        Self { cell: 16.0, enabled: true }
+        Self {
+            cell: 16.0,
+            enabled: true,
+        }
     }
 }
 
@@ -237,15 +372,23 @@ impl GridSnap {
         if cell <= 0.0 || !cell.is_finite() {
             return Err(ViewportToolsError::BadGridCell(cell));
         }
-        Ok(Self { cell, enabled: true })
+        Ok(Self {
+            cell,
+            enabled: true,
+        })
     }
 
     /// Snap one coordinate. Disabled (or non-finite input) passes through.
     pub fn snap(&self, value: f32) -> f32 {
-        if !self.enabled || !value.is_finite() {
+        if !self.enabled || !value.is_finite() || self.cell <= 0.0 || !self.cell.is_finite() {
             return value;
         }
-        (value / self.cell).round() * self.cell
+        let snapped = (value / self.cell).round() * self.cell;
+        if snapped.is_finite() {
+            snapped
+        } else {
+            value
+        }
     }
 
     /// Snap a 2D position.
@@ -256,7 +399,7 @@ impl GridSnap {
     /// Snap a rect's top-left corner (size untouched).
     pub fn snap_rect(&self, r: Rect) -> Rect {
         let (x, y) = self.snap_point(r.x, r.y);
-        Rect { x, y, w: r.w, h: r.h }
+        Rect::try_new(x, y, r.w, r.h).unwrap_or(r)
     }
 }
 
@@ -266,16 +409,67 @@ impl GridSnap {
 
 /// A rectangle in the viewport / world: position + size.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RectRaw")]
 pub struct Rect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+#[derive(Deserialize)]
+struct RectRaw {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl TryFrom<RectRaw> for Rect {
+    type Error = ViewportToolsError;
+
+    fn try_from(raw: RectRaw) -> Result<Self, Self::Error> {
+        Self::try_new(raw.x, raw.y, raw.w, raw.h)
+    }
 }
 
 impl Rect {
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { x, y, w, h }
+        Self::try_new(x, y, w, h).expect("rectangle values and edges must be finite")
+    }
+
+    pub fn try_new(x: f32, y: f32, w: f32, h: f32) -> Result<Self, ViewportToolsError> {
+        if ![x, y, w, h].into_iter().all(f32::is_finite)
+            || !(x + w).is_finite()
+            || !(y + h).is_finite()
+        {
+            return Err(ViewportToolsError::BadRect);
+        }
+        Ok(Self { x, y, w, h })
+    }
+
+    pub fn is_finite(&self) -> bool {
+        [self.x, self.y, self.w, self.h]
+            .into_iter()
+            .all(f32::is_finite)
+            && (self.x + self.w).is_finite()
+            && (self.y + self.h).is_finite()
+    }
+
+    pub fn x(&self) -> f32 {
+        self.x
+    }
+
+    pub fn y(&self) -> f32 {
+        self.y
+    }
+
+    pub fn width(&self) -> f32 {
+        self.w
+    }
+
+    pub fn height(&self) -> f32 {
+        self.h
     }
 
     pub fn center_x(&self) -> f32 {
@@ -285,6 +479,14 @@ impl Rect {
     pub fn center_y(&self) -> f32 {
         self.y + self.h / 2.0
     }
+}
+
+fn with_position(rect: Rect, x: f32, y: f32) -> Rect {
+    Rect::try_new(x, y, rect.w, rect.h).unwrap_or(rect)
+}
+
+fn midpoint(a: f32, b: f32) -> f32 {
+    a / 2.0 + b / 2.0
 }
 
 /// Set every rect's left edge to the leftmost left edge. Empty input
@@ -299,11 +501,14 @@ pub fn align_center_x(rects: &[Rect]) -> Vec<Rect> {
         return Vec::new();
     }
     let min_x = rects.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
-    let max_x = rects.iter().map(|r| r.x + r.w).fold(f32::NEG_INFINITY, f32::max);
-    let target = (min_x + max_x) / 2.0;
+    let max_x = rects
+        .iter()
+        .map(|r| r.x + r.w)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let target = midpoint(min_x, max_x);
     rects
         .iter()
-        .map(|r| Rect { x: target - r.w / 2.0, ..*r })
+        .map(|r| with_position(*r, target - r.w / 2.0, r.y))
         .collect()
 }
 
@@ -312,8 +517,14 @@ pub fn align_right(rects: &[Rect]) -> Vec<Rect> {
     if rects.is_empty() {
         return Vec::new();
     }
-    let max_right = rects.iter().map(|r| r.x + r.w).fold(f32::NEG_INFINITY, f32::max);
-    rects.iter().map(|r| Rect { x: max_right - r.w, ..*r }).collect()
+    let max_right = rects
+        .iter()
+        .map(|r| r.x + r.w)
+        .fold(f32::NEG_INFINITY, f32::max);
+    rects
+        .iter()
+        .map(|r| with_position(*r, max_right - r.w, r.y))
+        .collect()
 }
 
 /// Set every rect's top edge to the topmost top edge.
@@ -327,11 +538,14 @@ pub fn align_center_y(rects: &[Rect]) -> Vec<Rect> {
         return Vec::new();
     }
     let min_y = rects.iter().map(|r| r.y).fold(f32::INFINITY, f32::min);
-    let max_y = rects.iter().map(|r| r.y + r.h).fold(f32::NEG_INFINITY, f32::max);
-    let target = (min_y + max_y) / 2.0;
+    let max_y = rects
+        .iter()
+        .map(|r| r.y + r.h)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let target = midpoint(min_y, max_y);
     rects
         .iter()
-        .map(|r| Rect { y: target - r.h / 2.0, ..*r })
+        .map(|r| with_position(*r, r.x, target - r.h / 2.0))
         .collect()
 }
 
@@ -340,8 +554,14 @@ pub fn align_bottom(rects: &[Rect]) -> Vec<Rect> {
     if rects.is_empty() {
         return Vec::new();
     }
-    let max_bottom = rects.iter().map(|r| r.y + r.h).fold(f32::NEG_INFINITY, f32::max);
-    rects.iter().map(|r| Rect { y: max_bottom - r.h, ..*r }).collect()
+    let max_bottom = rects
+        .iter()
+        .map(|r| r.y + r.h)
+        .fold(f32::NEG_INFINITY, f32::max);
+    rects
+        .iter()
+        .map(|r| with_position(*r, r.x, max_bottom - r.h))
+        .collect()
 }
 
 fn align_to(rects: &[Rect], get: fn(&Rect) -> f32, set: fn(&mut Rect, f32)) -> Vec<Rect> {
@@ -354,7 +574,7 @@ fn align_to(rects: &[Rect], get: fn(&Rect) -> f32, set: fn(&mut Rect, f32)) -> V
         .map(|r| {
             let mut out = *r;
             set(&mut out, target);
-            out
+            Rect::try_new(out.x, out.y, out.w, out.h).unwrap_or(*r)
         })
         .collect()
 }
@@ -381,23 +601,31 @@ fn distribute(rects: &[Rect], horizontal: bool) -> Vec<Rect> {
         sorted.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
         let first = sorted.first().unwrap().x;
         let last = sorted.last().unwrap().x;
-        let step = (last - first) / (sorted.len() - 1) as f32;
         sorted
             .iter()
             .enumerate()
-            .map(|(i, r)| Rect { x: first + step * i as f32, ..*r })
+            .map(|(i, r)| {
+                let t = i as f32 / (sorted.len() - 1) as f32;
+                with_position(*r, interpolate(first, last, t), r.y)
+            })
             .collect()
     } else {
         sorted.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal));
         let first = sorted.first().unwrap().y;
         let last = sorted.last().unwrap().y;
-        let step = (last - first) / (sorted.len() - 1) as f32;
         sorted
             .iter()
             .enumerate()
-            .map(|(i, r)| Rect { y: first + step * i as f32, ..*r })
+            .map(|(i, r)| {
+                let t = i as f32 / (sorted.len() - 1) as f32;
+                with_position(*r, r.x, interpolate(first, last, t))
+            })
             .collect()
     }
+}
+
+fn interpolate(first: f32, last: f32, t: f32) -> f32 {
+    first * (1.0 - t) + last * t
 }
 
 // ---------------------------------------------------------------------------
@@ -419,17 +647,51 @@ pub struct Layer {
 
 impl Layer {
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
-        Self { id: id.into(), name: name.into(), locked: false, hidden: false }
+        Self {
+            id: id.into(),
+            name: name.into(),
+            locked: false,
+            hidden: false,
+        }
     }
 }
 
 /// Layers + object→layer assignment for one scene.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct LayerSet {
     pub layers: Vec<Layer>,
     /// object id → layer id.
     #[serde(default)]
     pub object_layer: HashMap<String, String>,
+}
+
+impl<'de> Deserialize<'de> for LayerSet {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawLayerSet {
+            layers: Vec<Layer>,
+            #[serde(default)]
+            object_layer: HashMap<String, String>,
+        }
+
+        let raw = RawLayerSet::deserialize(deserializer)?;
+        let mut ids = std::collections::HashSet::with_capacity(raw.layers.len());
+        for layer in &raw.layers {
+            if !ids.insert(layer.id.as_str()) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate layer id '{}'",
+                    layer.id
+                )));
+            }
+        }
+        Ok(Self {
+            layers: raw.layers,
+            object_layer: raw.object_layer,
+        })
+    }
 }
 
 impl LayerSet {
@@ -450,17 +712,24 @@ impl LayerSet {
     }
 
     /// Assign an object to a layer. Fails on an unknown layer id.
-    pub fn assign(&mut self, object_id: impl Into<String>, layer_id: &str) -> Result<(), ViewportToolsError> {
+    pub fn assign(
+        &mut self,
+        object_id: impl Into<String>,
+        layer_id: &str,
+    ) -> Result<(), ViewportToolsError> {
         if self.get_layer(layer_id).is_none() {
             return Err(ViewportToolsError::UnknownLayer(layer_id.to_string()));
         }
-        self.object_layer.insert(object_id.into(), layer_id.to_string());
+        self.object_layer
+            .insert(object_id.into(), layer_id.to_string());
         Ok(())
     }
 
     /// The layer an object sits on, if assigned.
     pub fn layer_of(&self, object_id: &str) -> Option<&Layer> {
-        self.object_layer.get(object_id).and_then(|id| self.get_layer(id))
+        self.object_layer
+            .get(object_id)
+            .and_then(|id| self.get_layer(id))
     }
 
     /// Refuse an edit when the object's layer is locked (or the object
@@ -468,7 +737,9 @@ impl LayerSet {
     /// layer-guarded path). The editor calls this before applying any
     /// move / rename / delete on a selection.
     pub fn check_editable(&self, object_id: &str) -> Result<(), ViewportToolsError> {
-        let layer = self.layer_of(object_id).ok_or_else(|| ViewportToolsError::UnknownObject(object_id.to_string()))?;
+        let layer = self
+            .layer_of(object_id)
+            .ok_or_else(|| ViewportToolsError::UnknownObject(object_id.to_string()))?;
         if layer.locked {
             return Err(ViewportToolsError::LayerLocked(layer.id.clone()));
         }
@@ -479,9 +750,9 @@ impl LayerSet {
     /// Unassigned objects are listed (they belong to no hidden layer).
     pub fn visible_objects<'a>(&self, all: &'a [String]) -> Vec<&'a String> {
         all.iter()
-            .filter(|id| match self.layer_of(id) {
+            .filter(|id| match self.object_layer.get(*id) {
                 None => true,
-                Some(layer) => !layer.hidden,
+                Some(layer_id) => self.get_layer(layer_id).is_some_and(|layer| !layer.hidden),
             })
             .collect()
     }
@@ -511,12 +782,21 @@ mod tests {
         let reg = CommandRegistry::with_defaults();
         // Exact title match beats prefix/contains matches.
         let hits = reg.search("play");
-        assert_eq!(hits[0].id, "play", "exact title 'Play' must rank first: {:?}", hits.iter().map(|c| &c.id).collect::<Vec<_>>());
+        assert_eq!(
+            hits[0].id,
+            "play",
+            "exact title 'Play' must rank first: {:?}",
+            hits.iter().map(|c| &c.id).collect::<Vec<_>>()
+        );
         // Prefix match: "align" finds the three align commands first,
         // before anything that merely contains the word.
         let hits = reg.search("align");
         let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, vec!["align-center", "align-left", "align-right"], "prefix ties break by title: {ids:?}");
+        assert_eq!(
+            ids,
+            vec!["align-center", "align-left", "align-right"],
+            "prefix ties break by title: {ids:?}"
+        );
         // Substring in a keyword: "clone" is a keyword of Duplicate.
         let hits = reg.search("clone");
         assert_eq!(hits[0].id, "duplicate-object");
@@ -544,7 +824,32 @@ mod tests {
     fn palette_duplicate_id_rejected() {
         let mut reg = CommandRegistry::with_defaults();
         let dup = Command::new("play", "Play Again", vec![], CommandAction::Play);
-        assert!(matches!(reg.register(dup), Err(ViewportToolsError::DuplicateCommand(_))));
+        assert!(matches!(
+            reg.register(dup),
+            Err(ViewportToolsError::DuplicateCommand(_))
+        ));
+    }
+
+    #[test]
+    fn palette_deserialize_rejects_duplicate_command_ids() {
+        let json = r#"{"commands":[{"id":"same","title":"First","keywords":[],"action":"play","category":""},{"id":"same","title":"Second","keywords":[],"action":"stop","category":""}]}"#;
+        assert!(serde_json::from_str::<CommandRegistry>(json).is_err());
+    }
+
+    #[test]
+    fn palette_registry_valid_json_round_trip() {
+        let mut registry = CommandRegistry::new();
+        registry
+            .register(Command::new(
+                "play",
+                "Play",
+                vec!["run".into()],
+                CommandAction::Play,
+            ))
+            .unwrap();
+        let json = serde_json::to_string(&registry).unwrap();
+        let decoded: CommandRegistry = serde_json::from_str(&json).unwrap();
+        assert_eq!(registry.commands, decoded.commands);
     }
 
     #[test]
@@ -552,21 +857,93 @@ mod tests {
         let grid = GridSnap::new(16.0).unwrap();
         assert_eq!(grid.snap(0.0), 0.0);
         assert_eq!(grid.snap(7.9), 0.0);
-        assert_eq!(grid.snap(8.0), 16.0, "half a cell rounds up (round-half-away)");
+        assert_eq!(
+            grid.snap(8.0),
+            16.0,
+            "half a cell rounds up (round-half-away)"
+        );
         assert_eq!(grid.snap(8.1), 16.0);
         assert_eq!(grid.snap(24.0), 32.0);
         assert_eq!(grid.snap(-7.9), 0.0);
         assert_eq!(grid.snap(-8.1), -16.0);
         assert_eq!(grid.snap_point(20.0, 37.0), (16.0, 32.0));
         // Disabled grid passes values through untouched.
-        let off = GridSnap { cell: 16.0, enabled: false };
+        let off = GridSnap {
+            cell: 16.0,
+            enabled: false,
+        };
         assert_eq!(off.snap(20.0), 20.0);
         assert_eq!(off.snap_point(20.0, 37.0), (20.0, 37.0));
         // snap_rect moves the corner, keeps the size.
-        assert_eq!(grid.snap_rect(Rect::new(20.0, 37.0, 10.0, 10.0)), Rect::new(16.0, 32.0, 10.0, 10.0));
+        assert_eq!(
+            grid.snap_rect(Rect::new(20.0, 37.0, 10.0, 10.0)),
+            Rect::new(16.0, 32.0, 10.0, 10.0)
+        );
         // Bad cells rejected.
-        assert!(matches!(GridSnap::new(0.0), Err(ViewportToolsError::BadGridCell(_))));
-        assert!(matches!(GridSnap::new(-4.0), Err(ViewportToolsError::BadGridCell(_))));
+        assert!(matches!(
+            GridSnap::new(0.0),
+            Err(ViewportToolsError::BadGridCell(_))
+        ));
+        assert!(matches!(
+            GridSnap::new(-4.0),
+            Err(ViewportToolsError::BadGridCell(_))
+        ));
+        assert!(matches!(
+            GridSnap::new(f32::NAN),
+            Err(ViewportToolsError::BadGridCell(_))
+        ));
+        assert!(matches!(
+            GridSnap::new(f32::INFINITY),
+            Err(ViewportToolsError::BadGridCell(_))
+        ));
+        assert_eq!(
+            GridSnap {
+                cell: f32::NAN,
+                enabled: true
+            }
+            .snap(12.0),
+            12.0
+        );
+        assert_eq!(
+            GridSnap {
+                cell: f32::INFINITY,
+                enabled: true
+            }
+            .snap(12.0),
+            12.0
+        );
+        for cell in [0.0, -1.0] {
+            let json = serde_json::json!({ "cell": cell, "enabled": true });
+            assert!(serde_json::from_value::<GridSnap>(json).is_err());
+        }
+    }
+
+    #[test]
+    fn public_rectangles_reject_non_finite_values_and_keep_transform_results_finite() {
+        assert!(matches!(
+            Rect::try_new(f32::NAN, 0.0, 1.0, 1.0),
+            Err(ViewportToolsError::BadRect)
+        ));
+        assert!(matches!(
+            Rect::try_new(0.0, 0.0, f32::INFINITY, 1.0),
+            Err(ViewportToolsError::BadRect)
+        ));
+        assert!(matches!(
+            Rect::try_new(f32::MAX, 0.0, f32::MAX, 1.0),
+            Err(ViewportToolsError::BadRect)
+        ));
+        assert!(serde_json::from_str::<Rect>(r#"{"x":0.0,"y":0.0,"w":1e39,"h":1.0}"#).is_err());
+
+        let grid = GridSnap::new(f32::MIN_POSITIVE).unwrap();
+        let rect = Rect::new(f32::MAX / 2.0, 0.0, f32::MAX / 2.0, 1.0);
+        assert!(grid.snap_rect(rect).is_finite());
+        let extremes = [
+            Rect::new(-f32::MAX, 0.0, 0.0, 1.0),
+            Rect::new(0.0, 0.0, 0.0, 1.0),
+            Rect::new(f32::MAX, 0.0, 0.0, 1.0),
+        ];
+        assert!(align_center_x(&extremes).iter().all(Rect::is_finite));
+        assert!(distribute_horizontal(&extremes).iter().all(Rect::is_finite));
     }
 
     #[test]
@@ -650,7 +1027,10 @@ mod tests {
         );
         // Input order does not matter: unsorted input is sorted first.
         let shuffled = vec![rects[2], rects[1], rects[0]];
-        assert_eq!(distribute_horizontal(&shuffled), distribute_horizontal(&rects));
+        assert_eq!(
+            distribute_horizontal(&shuffled),
+            distribute_horizontal(&rects)
+        );
         // Vertical: y edges 0, 20, 90 -> step 45: 0, 45, 90.
         let vrects = vec![
             Rect::new(0.0, 0.0, 10.0, 10.0),
@@ -680,9 +1060,17 @@ mod tests {
         layers.assign("tree", "bg").unwrap();
         layers.assign("hero", "fg").unwrap();
         assert!(layers.check_editable("tree").is_ok());
-        assert!(matches!(layers.check_editable("hero"), Err(ViewportToolsError::LayerLocked(id)) if id == "fg"));
-        assert!(matches!(layers.check_editable("ghost"), Err(ViewportToolsError::UnknownObject(_))));
-        assert!(matches!(layers.assign("x", "nope"), Err(ViewportToolsError::UnknownLayer(_))));
+        assert!(
+            matches!(layers.check_editable("hero"), Err(ViewportToolsError::LayerLocked(id)) if id == "fg")
+        );
+        assert!(matches!(
+            layers.check_editable("ghost"),
+            Err(ViewportToolsError::UnknownObject(_))
+        ));
+        assert!(matches!(
+            layers.assign("x", "nope"),
+            Err(ViewportToolsError::UnknownLayer(_))
+        ));
         assert!(matches!(
             layers.add_layer(Layer::new("bg", "Again")),
             Err(ViewportToolsError::DuplicateLayer(_))
@@ -701,8 +1089,26 @@ mod tests {
         let all = vec!["tree".to_string(), "chest".to_string(), "loose".to_string()];
         let visible = layers.visible_objects(&all);
         assert_eq!(visible, vec![&"tree".to_string(), &"loose".to_string()]);
-        assert_eq!(layers.objects_in_layer("secret", &all), vec![&"chest".to_string()]);
-        assert_eq!(layers.objects_in_layer("bg", &all), vec![&"tree".to_string()]);
+        assert_eq!(
+            layers.objects_in_layer("secret", &all),
+            vec![&"chest".to_string()]
+        );
+        assert_eq!(
+            layers.objects_in_layer("bg", &all),
+            vec![&"tree".to_string()]
+        );
+    }
+
+    #[test]
+    fn objects_assigned_to_missing_layers_are_not_treated_as_unassigned() {
+        let layers: LayerSet =
+            serde_json::from_str(r#"{"layers":[],"object_layer":{"orphan":"missing-layer"}}"#)
+                .unwrap();
+        let all = vec!["orphan".to_string(), "unassigned".to_string()];
+        assert_eq!(
+            layers.visible_objects(&all),
+            vec![&"unassigned".to_string()]
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! advances — the session runs the provider's entities through its
 //! per-remote-player [`InterestFilter`](crate::interest::InterestFilter)
 //! and sends the resulting Snapshot / Delta / Despawn packets as
-//! `Entity` messages (protocol v2). Inputs and checksums never pass
+//! `Entity` messages (protocol v4). Inputs and checksums never pass
 //! through the filter: they travel on their own message types, so
 //! filtering can only ever suppress auxiliary entity updates.
 //! Incoming `Entity` messages are applied to the session's
@@ -31,11 +31,11 @@
 //! late-packet rollbacks on loopback, where real latency is ~0. It
 //! defaults to 0 and is a test/dev feature, not gameplay.
 
+use crate::input::PlayerInput;
 use crate::interest::{
     BandwidthStats, InterestConfig, InterestFilter, RemoteEntityView, ReplicationChannel,
     TrackedEntity,
 };
-use crate::input::PlayerInput;
 use crate::rollback::RollbackSession;
 use crate::sim::{RollbackSim, MAX_PLAYERS};
 use crate::transport::{is_version_mismatch_error, Message, UdpTransport, INPUT_REDUNDANCY};
@@ -96,6 +96,10 @@ pub struct SessionStats {
     /// remote view (e.g. a delta for an entity with no snapshot):
     /// counted, never a panic, never a session error.
     pub entity_packets_rejected: u64,
+    /// Outgoing entity packets rejected by the wire-size/encoding limits.
+    /// The entity is removed from the local interest set so a later tick
+    /// can retry with a fresh snapshot.
+    pub entity_packets_encode_rejected: u64,
     /// Datagrams rejected specifically for a protocol-version
     /// mismatch (an old peer). Distinct from other garbage so a v1
     /// peer is visible, not silent.
@@ -110,18 +114,18 @@ pub struct NetSession<S: RollbackSim> {
     peer: Option<SocketAddr>,
     connected: bool,
     outgoing_delay_ticks: u32,
-    delayed_outgoing: VecDeque<(u32, Vec<u8>)>,
+    delayed_outgoing: VecDeque<(u64, Vec<u8>)>,
     stats: SessionStats,
     /// Local inputs already sampled, keyed by the tick they apply to.
     /// (The rollback session holds them too once queued; this map is
     /// the send window: what this side has told the peer about.)
-    sent_through_tick: Option<u32>,
+    sent_through_tick: Option<u64>,
     /// Next tick whose checksum has not been sent yet. Checksums are
     /// sent in tick order, and only once the confirmed prefix covers
     /// them (see [`RollbackSession::confirmed_prefix`]): a checksum
     /// sent from a predicted state goes stale when its sender rolls
     /// back, so sending it early would report a false desync.
-    next_checksum_tick: u32,
+    next_checksum_tick: u64,
     /// Interest filter for the remote player (item 56). Evaluated
     /// once per tick, after the sim advances, when an entity
     /// provider is set. One filter per session: the session has one
@@ -136,7 +140,7 @@ pub struct NetSession<S: RollbackSim> {
     /// post-step sim state. Called with the tick that just
     /// simulated (0 for the first tick) and `&sim`. `None` means no
     /// entity replication: the session sends no `Entity` messages.
-    entity_provider: Option<Box<dyn Fn(u32, &S) -> EntityReplicationFrame + Send>>,
+    entity_provider: Option<Box<dyn Fn(u64, &S) -> EntityReplicationFrame + Send>>,
     /// This side's view of the entities the peer replicates to it.
     remote_view: RemoteEntityView,
 }
@@ -211,7 +215,7 @@ impl<S: RollbackSim> NetSession<S> {
     }
 
     /// Current sim tick (next tick to simulate).
-    pub fn current_tick(&self) -> u32 {
+    pub fn current_tick(&self) -> u64 {
         self.rollback.current_tick()
     }
 
@@ -248,7 +252,7 @@ impl<S: RollbackSim> NetSession<S> {
     /// rollback + resimulation re-runs it on the corrected state.
     pub fn set_entity_provider<F>(&mut self, provider: F)
     where
-        F: Fn(u32, &S) -> EntityReplicationFrame + Send + 'static,
+        F: Fn(u64, &S) -> EntityReplicationFrame + Send + 'static,
     {
         self.entity_provider = Some(Box::new(provider));
     }
@@ -286,7 +290,8 @@ impl<S: RollbackSim> NetSession<S> {
     /// player (bytes / snapshots / deltas / despawns / suppressions
     /// sent this session). Zeroed when no provider is set.
     pub fn interest_bandwidth(&self) -> BandwidthStats {
-        self.interest_filter.bandwidth(self.rollback.remote_player())
+        self.interest_filter
+            .bandwidth(self.rollback.remote_player())
     }
 
     /// Send raw datagram bytes to the connected peer immediately,
@@ -305,8 +310,11 @@ impl<S: RollbackSim> NetSession<S> {
         if self.outgoing_delay_ticks == 0 {
             self.send_now(bytes);
         } else {
-            let deliver_at = self.current_tick() + self.outgoing_delay_ticks;
-            self.delayed_outgoing.push_back((deliver_at, bytes.to_vec()));
+            let deliver_at = self
+                .current_tick()
+                .saturating_add(u64::from(self.outgoing_delay_ticks));
+            self.delayed_outgoing
+                .push_back((deliver_at, bytes.to_vec()));
         }
     }
 
@@ -417,7 +425,10 @@ impl<S: RollbackSim> NetSession<S> {
                     }
                 }
             }
-            Message::JoinAck { slot, start_tick: _ } => {
+            Message::JoinAck {
+                slot,
+                start_tick: _,
+            } => {
                 if self.role == Role::Joiner && slot == 1 {
                     self.connected = true;
                 }
@@ -434,8 +445,16 @@ impl<S: RollbackSim> NetSession<S> {
                 if slot as usize != remote {
                     return;
                 }
+                if !inputs.is_empty() && base_tick.checked_add((inputs.len() - 1) as u64).is_none()
+                {
+                    self.stats.messages_rejected += 1;
+                    return;
+                }
                 for (i, input) in inputs.into_iter().enumerate() {
-                    let tick = base_tick + i as u32;
+                    let Some(tick) = base_tick.checked_add(i as u64) else {
+                        self.stats.messages_rejected += 1;
+                        return;
+                    };
                     self.stats.inputs_received += 1;
                     self.rollback.queue_remote_input(tick, input);
                 }
@@ -457,7 +476,30 @@ impl<S: RollbackSim> NetSession<S> {
                 // and dropped — never a panic, never a session error.
                 if self.remote_view.apply(&packet).is_err() {
                     self.stats.entity_packets_rejected += 1;
+                } else if let crate::interest::OutgoingPacket::Snapshot { entity_id, .. } = packet {
+                    // ACK the newest snapshot we have applied, not blindly
+                    // the arriving token: a delayed snapshot can be stale.
+                    if let Some(sequence) = self.remote_view.snapshot_sequence(entity_id) {
+                        self.send_now(
+                            &Message::SnapshotAck {
+                                entity_id,
+                                sequence,
+                            }
+                            .encode(),
+                        );
+                    }
                 }
+            }
+            Message::SnapshotAck {
+                entity_id,
+                sequence,
+            } => {
+                if Some(from) != self.peer {
+                    return;
+                }
+                let remote = self.rollback.remote_player();
+                self.interest_filter
+                    .acknowledge_snapshot(remote, entity_id, sequence);
             }
         }
     }
@@ -474,7 +516,7 @@ impl<S: RollbackSim> NetSession<S> {
     ///
     /// Before the handshake completes, this only polls and (for the
     /// joiner) re-sends `Hello`; the sim does not advance.
-    pub fn tick<F: Fn(u32) -> PlayerInput>(&mut self, sample_local: F) {
+    pub fn tick<F: Fn(u64) -> PlayerInput>(&mut self, sample_local: F) {
         self.poll();
         if !self.connected {
             if self.role == Role::Joiner {
@@ -486,7 +528,7 @@ impl<S: RollbackSim> NetSession<S> {
         }
         let now = self.current_tick();
         let delay = self.rollback.input_delay();
-        let apply_tick = now + delay;
+        let apply_tick = now + u64::from(delay);
         let input = sample_local(apply_tick);
         self.rollback.queue_local_input(apply_tick, input);
         self.flush_delayed();
@@ -496,7 +538,7 @@ impl<S: RollbackSim> NetSession<S> {
         // INPUT_REDUNDANCY ticks up to apply_tick, so a dropped packet
         // does not stall the peer.
         if self.peer.is_some() {
-            let window_start = apply_tick.saturating_sub(INPUT_REDUNDANCY as u32 - 1);
+            let window_start = apply_tick.saturating_sub(INPUT_REDUNDANCY as u64 - 1);
             let mut inputs = Vec::new();
             for t in window_start..=apply_tick {
                 // Reconstruct what was queued for tick t: the rollback
@@ -565,19 +607,30 @@ impl<S: RollbackSim> NetSession<S> {
             provider(tick, self.rollback.sim())
         };
         let remote = self.rollback.remote_player();
-        let filtered = self
-            .interest_filter
-            .filter_tick(remote, frame.player_positions[remote], &frame.entities);
+        let filtered = self.interest_filter.filter_tick(
+            remote,
+            frame.player_positions[remote],
+            &frame.entities,
+        );
         for packet in filtered.packets {
-            self.stats.entity_packets_sent += 1;
-            self.send(&Message::Entity { packet }.encode());
+            let entity_id = packet.entity_id();
+            match (Message::Entity { packet }).try_encode() {
+                Ok(bytes) => {
+                    self.stats.entity_packets_sent += 1;
+                    self.send(&bytes);
+                }
+                Err(_) => {
+                    self.stats.entity_packets_encode_rejected += 1;
+                    self.interest_filter.set_for(remote).remove(entity_id);
+                }
+            }
         }
     }
 
     /// The local input the rollback session used (or has queued) for
     /// `tick`, if this side is the one that produced it. Used to build
     /// the redundancy window.
-    fn rollback_inputs_used(&self, tick: u32) -> Option<PlayerInput> {
+    fn rollback_inputs_used(&self, tick: u64) -> Option<PlayerInput> {
         // The session does not expose per-tick inputs directly; recover
         // them from the checksum-era record via a narrow accessor on
         // the session below. (Kept as a method so the window logic
@@ -682,11 +735,11 @@ mod tests {
     use crate::test_sim::DeterministicSim;
     use std::net::SocketAddr;
 
-    fn scripted(tick: u32, player: usize) -> PlayerInput {
+    fn scripted(tick: u64, player: usize) -> PlayerInput {
         // Same formula as the rollback tests: player 1 is non-trivial
         // from tick 0 (phase 2, full-left), so predictions of NONE are
         // wrong from the start and late packets must roll back.
-        let phase = (tick / 15 + player as u32 * 2) % 4;
+        let phase = (tick / 15 + player as u64 * 2) % 4;
         let move_x = match phase {
             0 => 127,
             1 => 0,
@@ -694,7 +747,7 @@ mod tests {
             _ => 64,
         };
         let mut buttons = 0;
-        if tick % 37 == (player as u32 * 11) % 37 {
+        if tick % 37 == (player as u64 * 11) % 37 {
             buttons |= BUTTON_JUMP;
         }
         PlayerInput {
@@ -830,5 +883,31 @@ mod tests {
         assert!(join.stats().checksums_received > 0);
         assert_eq!(host.missed_rollbacks(), 0);
         assert_eq!(join.missed_rollbacks(), 0);
+    }
+
+    #[test]
+    fn oversized_entity_snapshot_is_counted_and_retried_on_a_later_tick() {
+        let (mut host, _join) = run_pair(1, 0, 0);
+        host.set_entity_provider(|tick, _| {
+            let snapshot_len = if tick == 1 { 1100 } else { 16 };
+            EntityReplicationFrame::new(
+                vec![TrackedEntity::new(
+                    7,
+                    1.0,
+                    0.0,
+                    vec![1, 2, 3, 4],
+                    vec![7; snapshot_len],
+                )],
+                [(0.0, 0.0); MAX_PLAYERS],
+            )
+        });
+
+        host.tick(|tick| scripted(tick, 0));
+        assert_eq!(host.stats().entity_packets_encode_rejected, 1);
+        assert_eq!(host.stats().entity_packets_sent, 0);
+
+        host.tick(|tick| scripted(tick, 0));
+        assert_eq!(host.stats().entity_packets_encode_rejected, 1);
+        assert_eq!(host.stats().entity_packets_sent, 1);
     }
 }

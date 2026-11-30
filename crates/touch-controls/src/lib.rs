@@ -259,11 +259,21 @@ impl TouchState {
     }
 
     pub fn set_layout(&mut self, layout: TouchLayout) {
+        let mut releases = self
+            .pressed_buttons
+            .iter()
+            .filter_map(|(action, pressed)| (*pressed).then(|| action.clone()))
+            .collect::<Vec<_>>();
+        releases.sort();
+        self.pending_events
+            .extend(releases.into_iter().map(|action| TouchActionEvent {
+                action,
+                pressed: false,
+            }));
         self.layout = Some(layout);
         self.slots.clear();
         self.joystick_deflection = (0.0, 0.0);
         self.pressed_buttons.clear();
-        self.pending_events.clear();
     }
 
     /// Current joystick deflection (x right, y down), -1..=1.0.
@@ -283,15 +293,26 @@ impl TouchState {
     pub fn action_values(&self) -> HashMap<String, f32> {
         let mut out: HashMap<String, f32> = HashMap::new();
         let (dx, dy) = self.joystick_deflection;
-        if dx > 0.0 {
-            out.insert("move_right".to_string(), dx);
-        } else if dx < 0.0 {
-            out.insert("move_left".to_string(), -dx);
-        }
-        if dy > 0.0 {
-            out.insert("move_down".to_string(), dy);
-        } else if dy < 0.0 {
-            out.insert("move_up".to_string(), -dy);
+        if let Some(joystick) = self
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.joystick.as_ref())
+        {
+            let magnitude = (dx * dx + dy * dy).sqrt();
+            for action in &joystick.actions {
+                let value = match action.as_str() {
+                    "move_right" => dx.max(0.0),
+                    "move_left" => (-dx).max(0.0),
+                    "move_down" => dy.max(0.0),
+                    "move_up" => (-dy).max(0.0),
+                    // Custom movement actions share the joystick's
+                    // analog magnitude instead of disappearing.
+                    _ => magnitude,
+                };
+                if value > 0.0 {
+                    out.insert(action.clone(), value);
+                }
+            }
         }
         for (action, pressed) in &self.pressed_buttons {
             // Only held buttons appear (as 1.0); a released button
@@ -311,6 +332,9 @@ impl TouchState {
 
     /// A finger went down in slot `slot` at (x, y) dp.
     pub fn touch_down(&mut self, slot: u32, x_dp: f32, y_dp: f32) {
+        // Some input backends may reuse a slot without delivering an
+        // intervening up. Release its previous target before replacing it.
+        self.touch_up(slot);
         let Some(layout) = self.layout.clone() else {
             return;
         };
@@ -346,11 +370,16 @@ impl TouchState {
                         y_dp,
                     },
                 );
-                self.pressed_buttons.insert(b.action.clone(), true);
-                self.pending_events.push(TouchActionEvent {
-                    action: b.action.clone(),
-                    pressed: true,
-                });
+                let was_pressed = self
+                    .pressed_buttons
+                    .insert(b.action.clone(), true)
+                    .unwrap_or(false);
+                if !was_pressed {
+                    self.pending_events.push(TouchActionEvent {
+                        action: b.action.clone(),
+                        pressed: true,
+                    });
+                }
                 return;
             }
         }
@@ -392,6 +421,12 @@ impl TouchState {
                     .any(|o| o.target == SlotTarget::Joystick)
                 {
                     self.joystick_deflection = (0.0, 0.0);
+                } else if let Some(remaining) = self
+                    .slots
+                    .values()
+                    .find(|o| o.target == SlotTarget::Joystick)
+                {
+                    self.update_joystick(remaining.x_dp, remaining.y_dp);
                 }
             }
             SlotTarget::Button(action) => {
@@ -465,7 +500,10 @@ mod tests {
         assert_eq!(layout.buttons.len(), 2);
         assert!(layout.button_for_action("jump").is_some());
         assert!(layout.button_for_action("attack").is_some());
-        assert!(layout.button_for_action("move_up").is_none(), "movement must not also get buttons");
+        assert!(
+            layout.button_for_action("move_up").is_none(),
+            "movement must not also get buttons"
+        );
     }
 
     #[test]
@@ -547,6 +585,35 @@ mod tests {
     }
 
     #[test]
+    fn custom_movement_actions_receive_joystick_values() {
+        let mut profile = profile_move_jump_attack();
+        profile.add_binding("move_dash", InputCode::Key("Shift".into()));
+        let layout = generate_layout(&profile, 800.0, 400.0);
+        let joystick = layout.joystick.clone().unwrap();
+        assert!(joystick.actions.iter().any(|action| action == "move_dash"));
+        let mut state = TouchState::new(layout);
+        state.touch_down(
+            0,
+            joystick.center_x_dp + joystick.radius_dp / 2.0,
+            joystick.center_y_dp,
+        );
+        assert!((state.action_values()["move_dash"] - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn releasing_one_joystick_finger_recomputes_remaining_finger() {
+        let layout = generate_layout(&profile_move_jump_attack(), 800.0, 400.0);
+        let joy = layout.joystick.clone().unwrap();
+        let mut state = TouchState::new(layout);
+        state.touch_down(1, joy.center_x_dp + joy.radius_dp * 0.5, joy.center_y_dp);
+        state.touch_down(2, joy.center_x_dp, joy.center_y_dp - joy.radius_dp * 0.75);
+        state.touch_up(2);
+        let (dx, dy) = state.joystick_deflection();
+        assert!((dx - 0.5).abs() < 0.01);
+        assert!(dy.abs() < 0.01);
+    }
+
+    #[test]
     fn joystick_deflection_clamps_and_dead_zones() {
         let layout = generate_layout(&profile_move_jump_attack(), 800.0, 400.0);
         let joy = layout.joystick.clone().unwrap();
@@ -575,10 +642,7 @@ mod tests {
         let cy = btn.y_dp + btn.height_dp / 2.0;
         state.touch_down(1, cx, cy);
         assert!(state.is_pressed("jump"));
-        assert_eq!(
-            state.action_values().get("jump").copied(),
-            Some(1.0)
-        );
+        assert_eq!(state.action_values().get("jump").copied(), Some(1.0));
         let events = state.drain_events();
         assert_eq!(
             events,
@@ -599,6 +663,55 @@ mod tests {
         );
         // Draining twice yields nothing new.
         assert!(state.drain_events().is_empty());
+    }
+
+    #[test]
+    fn reusing_slot_releases_previous_button_before_retargeting() {
+        let layout = generate_layout(&profile_move_jump_attack(), 800.0, 400.0);
+        let button = layout.button_for_action("jump").unwrap().clone();
+        let x = button.x_dp + button.width_dp / 2.0;
+        let y = button.y_dp + button.height_dp / 2.0;
+        let mut state = TouchState::new(layout);
+
+        state.touch_down(7, x, y);
+        assert!(state.is_pressed("jump"));
+        state.drain_events();
+
+        // Same slot is reported down outside the controls without an up.
+        state.touch_down(7, 400.0, 100.0);
+        assert!(!state.is_pressed("jump"));
+        assert_eq!(
+            state.drain_events(),
+            vec![TouchActionEvent {
+                action: "jump".to_string(),
+                pressed: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn multiple_fingers_emit_button_events_only_on_pressed_edges() {
+        let layout = generate_layout(&profile_move_jump_attack(), 800.0, 400.0);
+        let button = layout.button_for_action("jump").unwrap().clone();
+        let x = button.x_dp + button.width_dp / 2.0;
+        let y = button.y_dp + button.height_dp / 2.0;
+        let mut state = TouchState::new(layout);
+
+        state.touch_down(1, x, y);
+        assert_eq!(state.drain_events().len(), 1);
+        state.touch_down(2, x, y);
+        assert!(state.drain_events().is_empty());
+        state.touch_up(1);
+        assert!(state.is_pressed("jump"));
+        assert!(state.drain_events().is_empty());
+        state.touch_up(2);
+        assert_eq!(
+            state.drain_events(),
+            vec![TouchActionEvent {
+                action: "jump".to_string(),
+                pressed: false,
+            }]
+        );
     }
 
     #[test]
@@ -632,5 +745,31 @@ mod tests {
         assert!(state.action_values().is_empty());
         state.touch_up(0);
         assert!(state.drain_events().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+
+    #[test]
+    fn replacing_layout_releases_held_button_actions() {
+        let profile = BindingProfile::defaults();
+        let layout = generate_layout(&profile, 800.0, 400.0);
+        let button = layout.button_for_action("jump").unwrap().clone();
+        let mut state = TouchState::new(layout.clone());
+        state.touch_down(
+            1,
+            button.x_dp + button.width_dp / 2.0,
+            button.y_dp + button.height_dp / 2.0,
+        );
+        assert!(state.is_pressed("jump"));
+        assert_eq!(state.drain_events().len(), 1);
+
+        state.set_layout(layout);
+        let events = state.drain_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, "jump");
+        assert!(!events[0].pressed);
     }
 }

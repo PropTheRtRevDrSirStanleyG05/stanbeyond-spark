@@ -12,12 +12,11 @@
 //! Lighting is tiered (see [`engine_core::LightingTier`]):
 //! (1) raster PBR with shadow maps, (2) ray-traced shadows +
 //! reflections, (3) ray-traced global illumination, (4) full path
-//! tracing. The quality mode (`Scene.lighting_quality`) resolves to
-//! a tier via [`engine_core::tier_for_quality`] against what the
-//! hardware supports ([`ray_tracing_supported`], from the wgpu
-//! adapter features). Forced modes fall back to raster when the
-//! hardware cannot do ray tracing — same scene, same project, never
-//! an error.
+//! tracing. The quality mode (`Scene.lighting_quality`) has separate
+//! hardware and active-render resolutions: [`hardware_tier`] reports
+//! the adapter ceiling, while [`effective_tier`] only reports paths the
+//! renderer actually draws. Forced modes fall back to raster when the
+//! hardware or implementation cannot do ray tracing.
 //!
 //! ## What is real in v0.1
 //! * Dispatch: every (light, material) pair resolves to a shading
@@ -44,12 +43,11 @@
 //!
 //! ## What is placeholder in v0.1
 //! * Tiers (2)–(4): scaffolded only. [`ray_tracing_supported`]
-//!   reports what the wgpu adapter exposes (false on this VM —
-//!   Mesa llvmpipe / GLES has no ray tracing), the tier dispatch
-//!   registers all triples, and the renderer resolves the tier per
-//!   frame — but no ray-tracing pipeline exists yet, so every
-//!   resolved tier above (1) falls back to the tier-1 raster path.
-//!   No tier claims to ray-trace in v0.1.
+//!   reports what the wgpu adapter exposes (some software adapters
+//!   expose the experimental feature too), while [`effective_tier`]
+//!   stays at tier 1 because no ray-tracing pipeline exists yet. The
+//!   dispatch registry covers all triples, but no tier claims to
+//!   ray-trace in v0.1.
 //! * Point/spot shadows: flag accepted, no shadow map computed.
 //! * No light gizmos: Light objects are not drawn (they are not
 //!   visible geometry).
@@ -71,6 +69,10 @@ pub const MAX_LIGHTS: usize = 8;
 /// pass. 1024×1024 Depth32Float.
 pub const SHADOW_MAP_SIZE: u32 = 1024;
 
+/// Whether this renderer has real ray-tracing lighting pipelines.
+/// Keep false until a path is created and exercised by the frame renderer.
+pub const RAY_TRACING_LIGHTING_IMPLEMENTED: bool = false;
+
 /// All lighting tiers, for table-driven tests and registration.
 pub const ALL_TIERS: &[LightingTier] = &[
     LightingTier::RasterPbr,
@@ -79,21 +81,25 @@ pub const ALL_TIERS: &[LightingTier] = &[
     LightingTier::FullPathTracing,
 ];
 
-/// True when the wgpu adapter exposes ray tracing. In wgpu 30 ray
-/// tracing is experimental: full RT pipelines need
-/// `EXPERIMENTAL_RAY_TRACING_PIPELINES`. Software adapters (Mesa
-/// llvmpipe / GLES, as in this VM) and mobile GPUs report false, and
-/// the engine falls back to tier 1 raster.
+/// True when the wgpu adapter exposes the experimental RT-pipelines
+/// feature. This is a hardware/backend report, not proof that an RT
+/// rendering path is implemented or active.
 pub fn ray_tracing_supported(features: wgpu::Features) -> bool {
     features.contains(wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES)
 }
 
-/// Resolve the lighting tier for a scene on this hardware: the
-/// scene's quality mode against the adapter's ray-tracing support.
-/// Thin wrapper over [`engine_core::tier_for_quality`], kept here so
-/// the renderer has one call site for the resolution.
-pub fn effective_tier(mode: QualityMode, features: wgpu::Features) -> LightingTier {
+/// Resolve the highest lighting tier this adapter could support from
+/// its exposed features, without claiming the renderer implements it.
+pub fn hardware_tier(mode: QualityMode, features: wgpu::Features) -> LightingTier {
     tier_for_quality(mode, ray_tracing_supported(features))
+}
+
+/// Resolve the lighting tier that this renderer will actually render.
+/// Hardware feature detection is not enough: tiers 2–4 remain on raster
+/// until real ray-tracing pipelines are implemented and used by a frame.
+pub fn effective_tier(mode: QualityMode, features: wgpu::Features) -> LightingTier {
+    let ray_tracing_available = RAY_TRACING_LIGHTING_IMPLEMENTED && ray_tracing_supported(features);
+    tier_for_quality(mode, ray_tracing_available)
 }
 
 /// The shading path a (light, material, tier) triple resolves to.
@@ -633,13 +639,17 @@ mod tests {
     }
 
     #[test]
-    fn tier_resolution_falls_back_to_raster_without_ray_tracing() {
-        // No RT features at all (this VM's adapter): everything
-        // resolves to tier 1.
+    fn effective_tier_stays_raster_until_ray_tracing_paths_exist() {
+        // Without adapter RT features, both hardware and effective tiers
+        // resolve to raster.
         let no_rt = wgpu::Features::empty();
         assert!(!ray_tracing_supported(no_rt));
         assert_eq!(
             effective_tier(QualityMode::Auto, no_rt),
+            LightingTier::RasterPbr
+        );
+        assert_eq!(
+            hardware_tier(QualityMode::Auto, no_rt),
             LightingTier::RasterPbr
         );
         assert_eq!(
@@ -650,19 +660,30 @@ mod tests {
             effective_tier(QualityMode::Raster, no_rt),
             LightingTier::RasterPbr
         );
-        // With the RT-pipelines feature, Auto and FullPathTracing
-        // resolve up.
+        // The RT-pipelines feature changes the hardware ceiling, but
+        // does not claim that the frame renderer implements RT yet.
         let rt = wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES;
         assert!(ray_tracing_supported(rt));
         assert_eq!(
-            effective_tier(QualityMode::Auto, rt),
+            hardware_tier(QualityMode::Auto, rt),
             LightingTier::RayTracedShadowsReflections
         );
         assert_eq!(
-            effective_tier(QualityMode::FullPathTracing, rt),
+            hardware_tier(QualityMode::FullPathTracing, rt),
             LightingTier::FullPathTracing
         );
-        // Forced Raster stays raster even with RT hardware.
+        for mode in [
+            QualityMode::Auto,
+            QualityMode::RayTraced,
+            QualityMode::FullPathTracing,
+        ] {
+            assert_eq!(effective_tier(mode, rt), LightingTier::RasterPbr);
+        }
+        // Forced Raster stays raster regardless of the hardware ceiling.
+        assert_eq!(
+            hardware_tier(QualityMode::Raster, rt),
+            LightingTier::RasterPbr
+        );
         assert_eq!(
             effective_tier(QualityMode::Raster, rt),
             LightingTier::RasterPbr

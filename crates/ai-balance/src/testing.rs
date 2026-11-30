@@ -104,7 +104,7 @@ impl<A: SuggestionApplier> SuggestionApplier for CountingApplier<A> {
 mod tests {
     use super::*;
     use crate::applier::InMemoryApplier;
-    use crate::session::{BalanceError, BalanceSession, PlaytestRunDriver};
+    use crate::session::{BalanceError, BalanceReport, BalanceSession, PlaytestRunDriver};
     use crate::suggest::{BalanceConfig, EnemyStats, TweakKind};
     use ai_playtest::AiAssist;
 
@@ -137,12 +137,7 @@ mod tests {
         ] {
             let runs = ScriptedRunDriver::hard();
             let applier = CountingApplier::new(InMemoryApplier::new());
-            let session = BalanceSession::new(
-                &cfg,
-                BalanceConfig::default(),
-                &runs,
-                &applier,
-            );
+            let session = BalanceSession::new(&cfg, BalanceConfig::default(), &runs, &applier);
             let err = session
                 .run_balance("obj-goblin", "Goblin", EnemyStats::default())
                 .unwrap_err();
@@ -174,6 +169,33 @@ mod tests {
     }
 
     #[test]
+    fn session_rejects_zero_and_excessive_run_counts() {
+        let cfg = both_on();
+        for count in [0, usize::MAX] {
+            let runs = ScriptedRunDriver::hard();
+            let applier = InMemoryApplier::new();
+            let session = BalanceSession::new(
+                &cfg,
+                BalanceConfig {
+                    runs: count,
+                    ..BalanceConfig::default()
+                },
+                &runs,
+                &applier,
+            );
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                session.run_balance("obj-goblin", "Goblin", EnemyStats::default())
+            }));
+            assert!(outcome.is_ok(), "run count {count} must not panic");
+            assert!(
+                outcome.unwrap().is_err(),
+                "run count {count} must be rejected"
+            );
+            assert_eq!(runs.runs(), 0, "invalid count must start no runs");
+        }
+    }
+
+    #[test]
     fn apply_accepted_changes_the_right_value() {
         let cfg = both_on();
         let runs = ScriptedRunDriver::hard();
@@ -186,9 +208,16 @@ mod tests {
         report.suggestions[0].accepted = true; // health only
         let outcomes = session.apply_accepted(&report);
         assert_eq!(outcomes.len(), 3);
-        assert!(matches!(outcomes[0].1, Ok(ApplyOutcome::Applied { after: 80.0, .. })));
+        assert!(matches!(
+            outcomes[0].1,
+            Ok(ApplyOutcome::Applied { after: 80.0, .. })
+        ));
         assert_eq!(applier.get("obj-goblin", TweakKind::Health), Some(80.0));
-        assert_eq!(applier.calls(), 1, "only the accepted suggestion is applied");
+        assert_eq!(
+            applier.calls(),
+            1,
+            "only the accepted suggestion is applied"
+        );
     }
 
     #[test]
@@ -205,7 +234,56 @@ mod tests {
         assert!(outcomes
             .iter()
             .all(|(_, o)| matches!(o, Ok(ApplyOutcome::SkippedRejected))));
-        assert_eq!(applier.calls(), 0, "rejected suggestions never reach the applier");
+        assert_eq!(
+            applier.calls(),
+            0,
+            "rejected suggestions never reach the applier"
+        );
+    }
+
+    #[test]
+    fn apply_accepted_rechecks_both_gates_before_mutation() {
+        for cfg in [
+            AiAssist {
+                ai_enabled: false,
+                balance_enabled: true,
+                ..AiAssist::default()
+            },
+            AiAssist {
+                ai_enabled: true,
+                balance_enabled: false,
+                ..AiAssist::default()
+            },
+        ] {
+            let runs = ScriptedRunDriver::hard();
+            let applier = CountingApplier::new(InMemoryApplier::new());
+            let session = BalanceSession::new(&cfg, BalanceConfig::default(), &runs, &applier);
+            let report = BalanceReport {
+                target_id: "obj-goblin".to_string(),
+                target_name: "Goblin".to_string(),
+                runs: Vec::new(),
+                suggestions: vec![BalancingSuggestion {
+                    target_id: "obj-goblin".to_string(),
+                    target_name: "Goblin".to_string(),
+                    kind: TweakKind::Health,
+                    before: 100.0,
+                    after: 80.0,
+                    expected_mass_kg: None,
+                    rationale: "too hard".to_string(),
+                    accepted: true,
+                    mcp_mapping: Some("set_physics mass_kg".to_string()),
+                }],
+                summary: String::new(),
+            };
+
+            let outcomes = session.apply_accepted(&report);
+            assert_eq!(outcomes.len(), 1);
+            assert!(matches!(
+                &outcomes[0].1,
+                Err(message) if message.contains("disabled")
+            ));
+            assert_eq!(applier.calls(), 0, "disabled gates must block mutation");
+        }
     }
 
     #[test]
@@ -248,12 +326,17 @@ mod tests {
         let applier = InMemoryApplier::new();
         let session = BalanceSession::new(
             &cfg,
-            BalanceConfig { runs: 0, ..BalanceConfig::default() },
+            BalanceConfig {
+                runs: 0,
+                ..BalanceConfig::default()
+            },
             &runs,
             &applier,
         );
         assert!(matches!(
-            session.run_balance("obj-goblin", "Goblin", EnemyStats::default()).unwrap_err(),
+            session
+                .run_balance("obj-goblin", "Goblin", EnemyStats::default())
+                .unwrap_err(),
             BalanceError::Disabled
         ));
         assert_eq!(runs.runs(), 0);

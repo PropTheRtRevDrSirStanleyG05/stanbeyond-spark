@@ -54,16 +54,24 @@ impl Easing {
             Easing::EaseInQuad => t * t,
             Easing::EaseOutQuad => 1.0 - (1.0 - t) * (1.0 - t),
             Easing::EaseInOutQuad => {
-                if t < 0.5 { 2.0 * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(2) / 2.0 }
+                if t < 0.5 {
+                    2.0 * t * t
+                } else {
+                    1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
+                }
             }
             Easing::EaseInCubic => t * t * t,
             Easing::EaseOutCubic => 1.0 - (1.0 - t).powi(3),
             Easing::EaseInOutCubic => {
-                if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
+                if t < 0.5 {
+                    4.0 * t * t * t
+                } else {
+                    1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+                }
             }
             Easing::EaseInSine => 1.0 - (t * std::f32::consts::FRAC_PI_2).cos(),
             Easing::EaseOutSine => (t * std::f32::consts::FRAC_PI_2).sin(),
-            Easing::EaseInOutSine => -( (std::f32::consts::PI * t).cos() - 1.0) / 2.0,
+            Easing::EaseInOutSine => -((std::f32::consts::PI * t).cos() - 1.0) / 2.0,
             Easing::EaseOutBounce => {
                 // Standard bounce-out (Robert Penner / easings.net).
                 let n1 = 7.5625;
@@ -127,8 +135,25 @@ pub struct Tween {
 }
 
 impl Tween {
-    pub fn new(property: TweenProperty, from: f32, to: f32, duration_secs: f32, easing: Easing, loop_mode: LoopMode) -> Self {
-        Self { property, from, to, duration_secs, easing, loop_mode, elapsed: 0.0, reversing: false, finished: false }
+    pub fn new(
+        property: TweenProperty,
+        from: f32,
+        to: f32,
+        duration_secs: f32,
+        easing: Easing,
+        loop_mode: LoopMode,
+    ) -> Self {
+        Self {
+            property,
+            from,
+            to,
+            duration_secs,
+            easing,
+            loop_mode,
+            elapsed: 0.0,
+            reversing: false,
+            finished: false,
+        }
     }
 
     /// Pure value at normalised time `t` in [0, 1] (no state touched).
@@ -150,25 +175,34 @@ impl Tween {
     /// Advance by `dt` seconds; returns the current value.
     /// `dt <= 0` is a no-op. A finished `Once` tween stays at `to`.
     pub fn step(&mut self, dt: f32) -> f32 {
-        if dt <= 0.0 || self.finished {
+        if !dt.is_finite() || dt <= 0.0 || self.finished {
             return self.value();
         }
         let dur = self.duration_secs.max(1e-6);
-        self.elapsed += dt;
-        while self.elapsed >= dur {
-            match self.loop_mode {
-                LoopMode::Once => {
-                    self.elapsed = dur;
-                    self.finished = true;
-                    return self.value();
-                }
-                LoopMode::Loop => {
-                    self.elapsed -= dur;
-                }
-                LoopMode::PingPong => {
-                    self.elapsed -= dur;
-                    self.reversing = !self.reversing;
-                }
+        let total = self.elapsed as f64 + dt as f64;
+        match self.loop_mode {
+            LoopMode::Once if total >= dur as f64 => {
+                self.elapsed = dur;
+                self.finished = true;
+                return self.value();
+            }
+            LoopMode::Once => self.elapsed = total as f32,
+            LoopMode::Loop => self.elapsed = (total % dur as f64) as f32,
+            LoopMode::PingPong => {
+                let period = 2.0 * dur as f64;
+                let old_phase = if self.reversing {
+                    dur as f64 + self.elapsed as f64
+                } else {
+                    self.elapsed as f64
+                };
+                let new_phase = (old_phase + dt as f64) % period;
+                let new_reversing = new_phase >= dur as f64;
+                self.reversing = new_reversing;
+                self.elapsed = if new_reversing {
+                    (new_phase - dur as f64) as f32
+                } else {
+                    new_phase as f32
+                };
             }
         }
         self.value()
@@ -196,7 +230,10 @@ mod tests {
         assert!((t.step(0.5) - 50.0).abs() < 1e-6);
         assert!((t.step(0.5) - 100.0).abs() < 1e-6);
         assert!(t.finished);
-        assert!((t.step(1.0) - 100.0).abs() < 1e-6, "finished tween stays at end");
+        assert!(
+            (t.step(1.0) - 100.0).abs() < 1e-6,
+            "finished tween stays at end"
+        );
     }
 
     #[test]
@@ -209,25 +246,50 @@ mod tests {
         assert!((lin - 50.0).abs() < 1e-6);
         assert!((in_quad - 25.0).abs() < 1e-6, "ease-in lags: {in_quad}");
         assert!((out_quad - 75.0).abs() < 1e-6, "ease-out leads: {out_quad}");
-        assert!((in_out - 50.0).abs() < 1e-6, "ease-in-out is symmetric at midpoint");
+        assert!(
+            (in_out - 50.0).abs() < 1e-6,
+            "ease-in-out is symmetric at midpoint"
+        );
         // Cubic ease-in at t=0.25 is 1/64 of the way.
         let cubic = tween(Easing::EaseInCubic, LoopMode::Once).value_at(0.25);
-        assert!((cubic - 100.0 / 64.0).abs() < 1e-4, "cubic in at 0.25: {cubic}");
+        assert!(
+            (cubic - 100.0 / 64.0).abs() < 1e-4,
+            "cubic in at 0.25: {cubic}"
+        );
         // All easings start at `from` and end at `to`.
-        for e in [Easing::Linear, Easing::EaseInQuad, Easing::EaseOutQuad, Easing::EaseInOutQuad,
-                  Easing::EaseInCubic, Easing::EaseOutCubic, Easing::EaseInOutCubic,
-                  Easing::EaseInSine, Easing::EaseOutSine, Easing::EaseInOutSine,
-                  Easing::EaseOutBounce, Easing::EaseOutElastic] {
+        for e in [
+            Easing::Linear,
+            Easing::EaseInQuad,
+            Easing::EaseOutQuad,
+            Easing::EaseInOutQuad,
+            Easing::EaseInCubic,
+            Easing::EaseOutCubic,
+            Easing::EaseInOutCubic,
+            Easing::EaseInSine,
+            Easing::EaseOutSine,
+            Easing::EaseInOutSine,
+            Easing::EaseOutBounce,
+            Easing::EaseOutElastic,
+        ] {
             let tw = tween(e, LoopMode::Once);
-            assert!((tw.value_at(0.0) - 0.0).abs() < 1e-5, "{e:?} must start at from");
-            assert!((tw.value_at(1.0) - 100.0).abs() < 1e-4, "{e:?} must end at to");
+            assert!(
+                (tw.value_at(0.0) - 0.0).abs() < 1e-5,
+                "{e:?} must start at from"
+            );
+            assert!(
+                (tw.value_at(1.0) - 100.0).abs() < 1e-4,
+                "{e:?} must end at to"
+            );
         }
     }
 
     #[test]
     fn tween_loop_wraps_to_start() {
         let mut t = tween(Easing::Linear, LoopMode::Loop);
-        assert!((t.step(1.0) - 0.0).abs() < 1e-6, "exact wrap lands back at from");
+        assert!(
+            (t.step(1.0) - 0.0).abs() < 1e-6,
+            "exact wrap lands back at from"
+        );
         assert!(!t.finished);
         assert!((t.step(0.25) - 25.0).abs() < 1e-6);
     }
@@ -236,9 +298,30 @@ mod tests {
     fn tween_pingpong_reverses() {
         let mut t = tween(Easing::Linear, LoopMode::PingPong);
         assert!((t.step(1.0) - 100.0).abs() < 1e-6, "first pass ends at to");
-        assert!((t.step(0.5) - 50.0).abs() < 1e-6, "return pass is halfway back");
+        assert!(
+            (t.step(0.5) - 50.0).abs() < 1e-6,
+            "return pass is halfway back"
+        );
         assert!((t.step(0.5) - 0.0).abs() < 1e-6, "return pass ends at from");
         assert!((t.step(0.25) - 25.0).abs() < 1e-6, "forward again");
+    }
+
+    #[test]
+    fn tween_pingpong_fractional_steps_keep_phase_and_toggle_at_boundaries() {
+        let mut t = Tween::new(
+            TweenProperty::PositionX,
+            0.0,
+            100.0,
+            1.0,
+            Easing::Linear,
+            LoopMode::PingPong,
+        );
+        assert!((t.step(1.5) - 50.0).abs() < 1e-6);
+        assert!(t.reversing);
+        assert!((t.step(0.3) - 20.0).abs() < 1e-5);
+        assert!(t.reversing);
+        assert!((t.step(0.2) - 0.0).abs() < 1e-5);
+        assert!(!t.reversing);
     }
 
     #[test]
@@ -246,6 +329,40 @@ mod tests {
         // A 1.5s step on a 1s looping tween keeps the extra 0.5s.
         let mut t = tween(Easing::Linear, LoopMode::Loop);
         assert!((t.step(1.5) - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tween_large_delta_loop_and_pingpong_advance_in_bounded_time() {
+        let mut looping = tween(Easing::Linear, LoopMode::Loop);
+        assert!((looping.step(1.0e9) - 0.0).abs() < 1e-6);
+        assert_eq!(looping.elapsed, 0.0);
+
+        let mut pingpong = tween(Easing::Linear, LoopMode::PingPong);
+        assert!((pingpong.step(1.0e9) - 0.0).abs() < 1e-6);
+        assert_eq!(pingpong.elapsed, 0.0);
+        assert!(
+            !pingpong.reversing,
+            "even number of passes returns direction"
+        );
+    }
+
+    #[test]
+    fn tween_large_odd_pingpong_pass_count_reverses_direction() {
+        let mut pingpong = tween(Easing::Linear, LoopMode::PingPong);
+        assert!((pingpong.step(16_000_001.0) - 100.0).abs() < 1e-6);
+        assert_eq!(pingpong.elapsed, 0.0);
+        assert!(pingpong.reversing);
+    }
+
+    #[test]
+    fn tween_non_finite_dt_does_not_hang_looping_modes() {
+        for mode in [LoopMode::Loop, LoopMode::PingPong] {
+            let mut t = tween(Easing::Linear, mode);
+            assert!((t.step(f32::INFINITY) - 0.0).abs() < 1e-6);
+            assert!((t.step(f32::NAN) - 0.0).abs() < 1e-6);
+            assert_eq!(t.elapsed, 0.0);
+            assert!(!t.reversing);
+        }
     }
 
     #[test]

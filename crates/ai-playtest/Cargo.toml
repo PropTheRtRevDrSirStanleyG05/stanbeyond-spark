@@ -13,9 +13,9 @@ engine-core = { path = "../engine-core" }
 mcp-server = { path = "../mcp-server" }
 byok = { path = "../byok" }
 # Target-specific tokio (see root Cargo.toml): native gets the
-# multi-thread runtime, wasm32 gets current-thread only — tokio
-# refuses rt-multi-thread (and mio/net) on wasm32.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# multi-thread runtime; the wasm family gets current-thread only —
+# tokio refuses rt-multi-thread and native mio/net there.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(target_family = "wasm")'.dependencies]
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }

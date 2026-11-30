@@ -52,11 +52,22 @@
 //! * A `verified` field in catalog JSON is IGNORED — community
 //!   listings are never shown as verified (see `browser::TrustInfo`).
 
-use engine_core::mods::{
-    engine_version_compatible, ModKind, ModSource, ENGINE_VERSION,
-};
+use engine_core::mods::{engine_version_compatible, ModKind, ModSource, ENGINE_VERSION};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+pub(crate) fn has_http_scheme(url: &str) -> bool {
+    url.split_once("://")
+        .map(|(scheme, remainder)| {
+            let host = remainder
+                .split(|character| matches!(character, '/' | '?' | '#'))
+                .next()
+                .unwrap_or_default();
+            !host.is_empty()
+                && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        })
+        .unwrap_or(false)
+}
 
 /// Current catalog schema version. Catalogs declaring a newer
 /// `catalog_version` are rejected outright (we do not guess at a
@@ -181,7 +192,7 @@ impl CatalogEntry {
             }
         }
         if let Some(url) = &self.download_url {
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+            if !has_http_scheme(url) {
                 return Err(format!(
                     "catalog entry '{}': download_url must be http:// or https://",
                     self.id
@@ -246,11 +257,8 @@ impl CatalogEntry {
     /// True when the entry carries every requested tag
     /// (case-insensitive). No requested tags matches everything.
     pub fn matches_tags(&self, tags: &[&str]) -> bool {
-        tags.iter().all(|want| {
-            self.tags
-                .iter()
-                .any(|have| have.eq_ignore_ascii_case(want))
-        })
+        tags.iter()
+            .all(|want| self.tags.iter().any(|have| have.eq_ignore_ascii_case(want)))
     }
 }
 
@@ -291,8 +299,8 @@ impl CommunityCatalog {
     /// `catalog_version`) is a hard error; individual bad entries
     /// are skipped into `entry_errors`.
     pub fn from_json(text: &str, source: CatalogSource) -> Result<Self, String> {
-        let raw: RawCatalog = serde_json::from_str(text)
-            .map_err(|e| format!("invalid catalog JSON: {e}"))?;
+        let raw: RawCatalog =
+            serde_json::from_str(text).map_err(|e| format!("invalid catalog JSON: {e}"))?;
         if let Some(v) = raw.catalog_version {
             if v > CATALOG_VERSION {
                 return Err(format!(
@@ -301,10 +309,7 @@ impl CommunityCatalog {
             }
         }
         let base_dir = match &source {
-            CatalogSource::Local(p) => p
-                .parent()
-                .map(|d| d.to_path_buf())
-                .unwrap_or_default(),
+            CatalogSource::Local(p) => p.parent().map(|d| d.to_path_buf()).unwrap_or_default(),
             CatalogSource::Remote(_) => PathBuf::new(),
         };
         let title = raw.catalog.clone().unwrap_or_else(|| match &source {
@@ -363,17 +368,17 @@ impl CommunityCatalog {
     /// Called ONLY when the user explicitly asks for a remote fetch —
     /// never on startup, never in the background.
     pub fn fetch(url: &str) -> Result<Self, String> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let bytes = crate::browser::download_bytes(url, MAX_REMOTE_CATALOG_BYTES)?;
             let text = String::from_utf8(bytes)
                 .map_err(|e| format!("remote catalog {url} is not valid UTF-8: {e}"))?;
             Self::from_json(&text, CatalogSource::Remote(url.to_string()))
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             let _ = url;
-            Err("remote catalog fetch is not available on this target (wasm32) in v0.1; use a local catalog file in mods/community/".to_string())
+            Err("remote catalog fetch is not available on this WebAssembly target in v0.1; use a local catalog file in mods/community/".to_string())
         }
     }
 
@@ -388,9 +393,7 @@ impl CommunityCatalog {
     ) -> Vec<&'a CatalogEntry> {
         self.entries
             .iter()
-            .filter(|e| {
-                e.matches_query(query) && e.matches_domain(domain) && e.matches_tags(tags)
-            })
+            .filter(|e| e.matches_query(query) && e.matches_domain(domain) && e.matches_tags(tags))
             .collect()
     }
 
@@ -462,7 +465,10 @@ mod tests {
         assert_eq!(cat.entries[0].tags, vec!["coins", "pickup"]);
         assert_eq!(cat.entries[0].domain.as_deref(), Some("gameplay"));
         assert!(cat.entries[0].is_installable());
-        assert!(!cat.entries[2].is_installable(), "no file/URL = browse-only");
+        assert!(
+            !cat.entries[2].is_installable(),
+            "no file/URL = browse-only"
+        );
         assert_eq!(
             cat.base_dir,
             PathBuf::from("mods/community"),
@@ -524,14 +530,20 @@ mod tests {
 
     #[test]
     fn entry_validation_rejects_bad_fields() {
-        let mut entry: CatalogEntry =
-            serde_json::from_str(r#"{"id": "x", "name": "X", "version": "1.0.0",
-                "engine_version": "0.1.0", "kind": "mod", "source": "json"}"#).unwrap();
+        let mut entry: CatalogEntry = serde_json::from_str(
+            r#"{"id": "x", "name": "X", "version": "1.0.0",
+                "engine_version": "0.1.0", "kind": "mod", "source": "json"}"#,
+        )
+        .unwrap();
         assert!(entry.validate().is_ok());
         entry.download_url = Some("ftp://example.com/x.sbmod".to_string());
         assert!(entry.validate().is_err());
         entry.download_url = Some("https://example.com/x.sbmod".to_string());
         assert!(entry.validate().is_ok());
+        entry.download_url = Some("HTTPS://example.com/x.sbmod".to_string());
+        assert!(entry.validate().is_ok(), "HTTP scheme is case-insensitive");
+        entry.download_url = Some("HTTP://example.com/x.sbmod".to_string());
+        assert!(entry.validate().is_ok(), "HTTP scheme is case-insensitive");
         entry.file = Some("../escape.sbmod".to_string());
         assert!(entry.validate().is_err());
         entry.file = Some("/abs/path.sbmod".to_string());
@@ -553,19 +565,31 @@ mod tests {
         assert_eq!(cat.search("neon", None, &[]).len(), 1);
         assert_eq!(cat.search("skybox", None, &[]).len(), 1);
         assert_eq!(cat.search("pickup", None, &[]).len(), 1, "tag text matches");
-        assert_eq!(cat.search("author", None, &[]).len(), 1, "author text matches");
+        assert_eq!(
+            cat.search("author", None, &[]).len(),
+            1,
+            "author text matches"
+        );
         assert_eq!(cat.search("zzz-no-match", None, &[]).len(), 0);
         assert_eq!(cat.search("", None, &[]).len(), 3, "empty query = all");
         // Domain filter.
         assert_eq!(cat.search("", Some("gameplay"), &[]).len(), 1);
-        assert_eq!(cat.search("", Some("VISUALS"), &[]).len(), 1, "domain is case-insensitive");
+        assert_eq!(
+            cat.search("", Some("VISUALS"), &[]).len(),
+            1,
+            "domain is case-insensitive"
+        );
         assert_eq!(cat.search("", Some("audio"), &[]).len(), 0);
         assert_eq!(cat.search("", Some("gameplay"), &["coins"]).len(), 1);
         // Tag filter: every requested tag must be present.
         assert_eq!(cat.search("", None, &["coins"]).len(), 1);
         assert_eq!(cat.search("", None, &["coins", "pickup"]).len(), 1);
         assert_eq!(cat.search("", None, &["coins", "sky"]).len(), 0);
-        assert_eq!(cat.search("", None, &["VISUALS"]).len(), 1, "tags case-insensitive");
+        assert_eq!(
+            cat.search("", None, &["VISUALS"]).len(),
+            1,
+            "tags case-insensitive"
+        );
         // Combined.
         assert_eq!(cat.search("pack", Some("gameplay"), &[]).len(), 1);
         assert_eq!(cat.search("pack", Some("visuals"), &[]).len(), 0);
@@ -574,7 +598,10 @@ mod tests {
     #[test]
     fn get_finds_by_id_or_name() {
         let cat = parse();
-        assert_eq!(cat.get("golden-coin-pack").unwrap().name, "Golden Coin Pack");
+        assert_eq!(
+            cat.get("golden-coin-pack").unwrap().name,
+            "Golden Coin Pack"
+        );
         assert_eq!(cat.get("Neon Sky").unwrap().id, "neon-sky");
         assert!(cat.get("nope").is_none());
     }
@@ -626,7 +653,10 @@ mod tests {
         )
         .unwrap();
         let coin = cat.get("golden-coin-pack").unwrap();
-        assert!(coin.file.is_none(), "remote catalogs cannot use local file refs");
+        assert!(
+            coin.file.is_none(),
+            "remote catalogs cannot use local file refs"
+        );
         assert!(coin.download_url.is_some(), "download URL survives");
         assert!(cat.base_dir.as_os_str().is_empty());
     }

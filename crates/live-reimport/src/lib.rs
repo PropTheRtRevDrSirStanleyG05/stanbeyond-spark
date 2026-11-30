@@ -11,9 +11,10 @@
 //! works identically on Windows / Linux / Android / HTML. A
 //! `notify`-based push watcher is a later phase, same as ModWatcher.
 //!
-//! Reimport re-runs the [`importers`] crate's public API
-//! (`import_file`) on the changed file — read-only use, this crate
-//! never edits `importers`. PNGs are validated by a small hand
+//! Reimport parses the captured bytes through the [`importers`] crate's
+//! public API — read-only use, this crate never edits `importers`. For
+//! external-reference glTF, path-based import is accepted only if the
+//! source file still matches the captured bytes. PNGs are validated by a small hand
 //! parser (signature + IHDR width/height; CRC is NOT verified —
 //! documented, not hidden). A corrupt replacement is a clean
 //! [`ReimportError`] and the old asset is kept.
@@ -103,6 +104,8 @@ pub enum ReimportError {
     ImportFailed(String, String),
     #[error("asset not tracked: {0}")]
     NotTracked(String),
+    #[error("asset changed while being imported: {0}")]
+    ChangedDuringImport(String),
 }
 
 /// PNG header info from the hand parser.
@@ -131,7 +134,7 @@ pub struct ReimportedAsset {
 /// width/height. CRCs are NOT verified (documented limitation).
 pub fn parse_png_info(bytes: &[u8], source_name: &str) -> Result<PngInfo, ReimportError> {
     const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    if bytes.len() < 24 {
+    if bytes.len() < 33 {
         return Err(ReimportError::InvalidPng(
             source_name.to_string(),
             "file too short for a PNG header".to_string(),
@@ -143,7 +146,14 @@ pub fn parse_png_info(bytes: &[u8], source_name: &str) -> Result<PngInfo, Reimpo
             "bad PNG signature".to_string(),
         ));
     }
-    // Chunk: length (4 BE) at 8, type (4) at 12, data at 16.
+    // IHDR must have its specified 13-byte payload and complete framing
+    // (length, type, data, CRC). CRC contents are intentionally not checked.
+    if u32::from_be_bytes(bytes[8..12].try_into().unwrap()) != 13 {
+        return Err(ReimportError::InvalidPng(
+            source_name.to_string(),
+            "IHDR chunk length must be 13".to_string(),
+        ));
+    }
     if &bytes[12..16] != b"IHDR" {
         return Err(ReimportError::InvalidPng(
             source_name.to_string(),
@@ -158,7 +168,49 @@ pub fn parse_png_info(bytes: &[u8], source_name: &str) -> Result<PngInfo, Reimpo
             "IHDR has a zero dimension".to_string(),
         ));
     }
+    const MAX_PNG_DIMENSION: u32 = 0x7fff_ffff;
+    if width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION {
+        return Err(ReimportError::InvalidPng(
+            source_name.to_string(),
+            "IHDR dimension exceeds the PNG maximum of 2^31 - 1".to_string(),
+        ));
+    }
     Ok(PngInfo { width, height })
+}
+
+fn import_model_snapshot(
+    path: &Path,
+    kind: AssetKind,
+    snapshot: &[u8],
+) -> Result<ImportedModel, ReimportError> {
+    let source = path.display().to_string();
+    let extension = match kind {
+        AssetKind::Glb => "glb",
+        AssetKind::Gltf => "gltf",
+        AssetKind::Obj => "obj",
+        AssetKind::Png => {
+            return Err(ReimportError::Unsupported("png model import".to_string()));
+        }
+    };
+    match importers::import_bytes(snapshot, extension, &source) {
+        Ok(model) => Ok(model),
+        Err(raw_error) if kind == AssetKind::Gltf => {
+            // JSON glTF may refer to external buffers/images. The raw-byte
+            // importer cannot resolve those without a base path, so retain
+            // path import as a compatibility fallback but reject a source
+            // that changed between our snapshot and the import.
+            let model = importers::import_file(path)
+                .map_err(|error| ReimportError::ImportFailed(source.clone(), error.to_string()))?;
+            let current =
+                std::fs::read(path).map_err(|error| ReimportError::Io(source.clone(), error))?;
+            if current != snapshot {
+                return Err(ReimportError::ChangedDuringImport(source));
+            }
+            let _ = raw_error;
+            Ok(model)
+        }
+        Err(error) => Err(ReimportError::ImportFailed(source, error.to_string())),
+    }
 }
 
 /// Re-run the importers on one changed file (or validate a PNG).
@@ -173,9 +225,8 @@ pub fn reimport_file(path: &Path) -> Result<ReimportedAsset, ReimportError> {
                 .to_string(),
         )
     })?;
-    let bytes = std::fs::read(path).map_err(|e| {
-        ReimportError::Io(path.display().to_string(), e)
-    })?;
+    let bytes =
+        std::fs::read(path).map_err(|e| ReimportError::Io(path.display().to_string(), e))?;
     match kind {
         AssetKind::Png => {
             let png = parse_png_info(&bytes, &path.display().to_string())?;
@@ -188,9 +239,7 @@ pub fn reimport_file(path: &Path) -> Result<ReimportedAsset, ReimportError> {
             })
         }
         AssetKind::Glb | AssetKind::Gltf | AssetKind::Obj => {
-            let model = importers::import_file(path).map_err(|e| {
-                ReimportError::ImportFailed(path.display().to_string(), e.to_string())
-            })?;
+            let model = import_model_snapshot(path, kind, &bytes)?;
             Ok(ReimportedAsset {
                 path: path.to_path_buf(),
                 kind,
@@ -237,9 +286,28 @@ impl AssetWatcher {
     /// file as `Created` (the initial baseline); later polls report
     /// only real changes. Results are sorted by path for determinism.
     pub fn poll(&mut self) -> Vec<AssetChange> {
-        let current = scan_tree(&self.root);
+        self.poll_with_scan(scan_tree(&self.root))
+    }
+
+    fn poll_with_scan(&mut self, scan: ScanResult) -> Vec<AssetChange> {
+        let mut current = scan.snapshots;
+        // Do not infer deletion from absence in a portion we could not read.
+        // The root marker protects every previous snapshot.
+        for (path, snapshot) in &self.snapshots {
+            if scan
+                .unreadable
+                .iter()
+                .any(|prefix| prefix == Path::new(".") || path.starts_with(prefix))
+            {
+                current.entry(path.clone()).or_insert(*snapshot);
+            }
+        }
         let mut changes: Vec<AssetChange> = Vec::new();
+        let mut changed_paths = Vec::new();
         for (path, snap) in &current {
+            if self.snapshots.get(path).map_or(true, |old| old != snap) {
+                changed_paths.push(path.clone());
+            }
             let kind = match AssetKind::from_path(path) {
                 Some(k) => k,
                 None => continue,
@@ -260,11 +328,31 @@ impl AssetWatcher {
         }
         for path in self.snapshots.keys() {
             if !current.contains_key(path) {
+                changed_paths.push(path.clone());
                 if let Some(kind) = AssetKind::from_path(path) {
                     changes.push(AssetChange {
                         path: path.clone(),
                         kind,
                         event: ChangeEvent::Deleted,
+                    });
+                }
+            }
+        }
+        // External glTF sidecars are dependencies, not models: a changed
+        // sidecar refreshes its dependent .gltf (and .bin stays unreported).
+        let dependencies = gltf_sidecar_dependencies(&current, &self.root);
+        for changed_sidecar in changed_paths {
+            for gltf in dependencies
+                .iter()
+                .filter_map(|(gltf, sidecars)| sidecars.contains(&changed_sidecar).then_some(gltf))
+            {
+                if self.snapshots.contains_key(gltf)
+                    && !changes.iter().any(|change| change.path == *gltf)
+                {
+                    changes.push(AssetChange {
+                        path: gltf.clone(),
+                        kind: AssetKind::Gltf,
+                        event: ChangeEvent::Modified,
                     });
                 }
             }
@@ -275,34 +363,100 @@ impl AssetWatcher {
     }
 }
 
+#[derive(Debug, Default)]
+struct ScanResult {
+    snapshots: HashMap<PathBuf, FileSnapshot>,
+    unreadable: Vec<PathBuf>,
+}
+
 /// Recursive scan of asset files under `root` (std-only, no
-/// `walkdir` dependency). Unreadable directories are skipped, not
-/// fatal — the watcher must never crash the editor.
-fn scan_tree(root: &Path) -> HashMap<PathBuf, FileSnapshot> {
-    let mut out = HashMap::new();
+/// `walkdir` dependency). Unreadable portions are recorded so poll
+/// can retain their previous snapshots instead of reporting deletions.
+fn scan_tree(root: &Path) -> ScanResult {
+    let mut out = ScanResult::default();
     scan_dir(root, &mut out);
+    // External glTF dependencies can use any URI filename extension.
+    // Include those paths in the snapshot so their edits and deletions
+    // can trigger a reimport of the referencing document.
+    let dependencies = gltf_sidecar_dependencies(&out.snapshots, root);
+    for sidecar in dependencies.values().flatten() {
+        if out.snapshots.contains_key(sidecar) {
+            continue;
+        }
+        match std::fs::metadata(sidecar) {
+            Ok(metadata) => match FileSnapshot::from_metadata(&metadata) {
+                Some(snapshot) => {
+                    out.snapshots.insert(sidecar.clone(), snapshot);
+                }
+                None => out.unreadable.push(sidecar.clone()),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => out.unreadable.push(sidecar.clone()),
+        }
+    }
     out
 }
 
-fn scan_dir(dir: &Path, out: &mut HashMap<PathBuf, FileSnapshot>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+/// Map each tracked glTF file to its local external buffer and image paths.
+/// Keep missing sidecars in the map so their deletion also refreshes the model.
+fn gltf_sidecar_dependencies(
+    snapshots: &HashMap<PathBuf, FileSnapshot>,
+    root: &Path,
+) -> HashMap<PathBuf, Vec<PathBuf>> {
+    let mut dependencies = HashMap::new();
+    for path in snapshots
+        .keys()
+        .filter(|path| AssetKind::from_path(path) == Some(AssetKind::Gltf))
+    {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let mut referenced =
+            importers::external_gltf_buffer_paths(path, &bytes).unwrap_or_default();
+        referenced.extend(importers::external_gltf_image_paths(path, &bytes).unwrap_or_default());
+        referenced.retain(|sidecar| sidecar.starts_with(root));
+        if !referenced.is_empty() {
+            dependencies.insert(path.clone(), referenced);
+        }
+    }
+    dependencies
+}
+
+fn scan_dir(dir: &Path, out: &mut ScanResult) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            out.unreadable.push(dir.to_path_buf());
+            return;
+        }
     };
-    for entry in entries.flatten() {
+    for result in entries {
+        let Ok(entry) = result else {
+            // The failed item has no recoverable path; protect this directory.
+            out.unreadable.push(dir.to_path_buf());
+            continue;
+        };
         let path = entry.path();
         let Ok(ft) = entry.file_type() else {
+            out.unreadable.push(path);
             continue;
         };
         if ft.is_dir() {
             scan_dir(&path, out);
         } else if ft.is_file() {
-            if AssetKind::from_path(&path).is_none() {
+            let is_external_buffer = path.extension().and_then(|ext| ext.to_str()) == Some("bin");
+            if AssetKind::from_path(&path).is_none() && !is_external_buffer {
                 continue;
             }
-            if let Ok(m) = std::fs::metadata(&path) {
-                if let Some(snap) = FileSnapshot::from_metadata(&m) {
-                    out.insert(path, snap);
+            match std::fs::metadata(&path)
+                .ok()
+                .and_then(|m| FileSnapshot::from_metadata(&m))
+            {
+                Some(snap) => {
+                    out.snapshots.insert(path, snap);
                 }
+                None => out.unreadable.push(path),
             }
         }
     }
@@ -364,7 +518,10 @@ mod tests {
     use std::io::Write;
 
     fn tmp_root(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("stanbeyond-live-reimport-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "stanbeyond-live-reimport-{name}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -383,6 +540,17 @@ mod tests {
         b.extend_from_slice(&[0, 0, 0, 0]); // CRC (ignored)
         b
     }
+
+    const PNG_GRAY_OPAQUE: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 104, 104, 104, 248,
+        15, 0, 5, 132, 2, 128, 140, 205, 102, 38, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    const PNG_WHITE_HALF_ALPHA: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 255, 255, 127,
+        3, 0, 9, 124, 3, 126, 78, 187, 27, 93, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
 
     /// Minimal valid GLB (JSON chunk only), copied in shape from the
     /// importers crate's own fixture: one triangle mesh.
@@ -478,7 +646,11 @@ mod tests {
         write(&root.join("b.glb"), &minimal_glb_bytes());
         write(&root.join("notes.txt"), b"not an asset");
         let mut watcher = AssetWatcher::new(&root);
-        assert_eq!(watcher.poll().len(), 2, "only png+glb are tracked, not .txt");
+        assert_eq!(
+            watcher.poll().len(),
+            2,
+            "only png+glb are tracked, not .txt"
+        );
         assert!(watcher.poll().is_empty());
         assert!(watcher.poll().is_empty());
         std::fs::remove_dir_all(&root).unwrap();
@@ -500,6 +672,77 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_subdirectory_preserves_its_prior_snapshot() {
+        let root = PathBuf::from("/virtual/assets");
+        let kept = root.join("private/kept.png");
+        let gone = root.join("gone.png");
+        let snapshot = FileSnapshot {
+            modified_secs: 1,
+            modified_nanos: 2,
+            len: 3,
+        };
+        let mut watcher = AssetWatcher::new(&root);
+        let initial = ScanResult {
+            snapshots: [(kept.clone(), snapshot), (gone.clone(), snapshot)]
+                .into_iter()
+                .collect(),
+            unreadable: Vec::new(),
+        };
+        assert_eq!(watcher.poll_with_scan(initial).len(), 2);
+
+        let next = watcher.poll_with_scan(ScanResult {
+            snapshots: HashMap::new(),
+            unreadable: vec![root.join("private")],
+        });
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].path, gone);
+        assert_eq!(next[0].event, ChangeEvent::Deleted);
+        assert_eq!(watcher.tracked_count(), 1);
+        assert!(watcher.snapshots.contains_key(&kept));
+    }
+
+    #[test]
+    fn unreadable_root_preserves_all_prior_snapshots_without_deletions() {
+        let root = PathBuf::from("/virtual/assets");
+        let path = root.join("kept.png");
+        let snapshot = FileSnapshot {
+            modified_secs: 1,
+            modified_nanos: 2,
+            len: 3,
+        };
+        let mut watcher = AssetWatcher::new(&root);
+        watcher.poll_with_scan(ScanResult {
+            snapshots: [(path.clone(), snapshot)].into_iter().collect(),
+            unreadable: Vec::new(),
+        });
+
+        let changes = watcher.poll_with_scan(ScanResult {
+            snapshots: HashMap::new(),
+            unreadable: vec![root],
+        });
+        assert!(changes.is_empty());
+        assert_eq!(watcher.tracked_count(), 1);
+        assert!(watcher.snapshots.contains_key(&path));
+    }
+
+    #[test]
+    fn removed_root_reports_deleted_assets() {
+        let root = tmp_root("removed_root");
+        let path = root.join("gone.png");
+        write(&path, &png_bytes(1, 1));
+        let mut watcher = AssetWatcher::new(&root);
+        assert_eq!(watcher.poll().len(), 1);
+
+        std::fs::remove_dir_all(&root).unwrap();
+        let changes = watcher.poll();
+
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, path);
+        assert_eq!(changes[0].event, ChangeEvent::Deleted);
+        assert_eq!(watcher.tracked_count(), 0);
+    }
+
+    #[test]
     fn changed_file_triggers_reimport_with_new_bytes() {
         // Headless end-to-end: watcher -> store.apply -> new bytes.
         let root = tmp_root("e2e");
@@ -511,18 +754,40 @@ mod tests {
             store.apply(&c).unwrap();
         }
         let first = store.get(&p).unwrap();
-        assert_eq!(first.png, Some(PngInfo { width: 2, height: 3 }));
+        assert_eq!(
+            first.png,
+            Some(PngInfo {
+                width: 2,
+                height: 3
+            })
+        );
         let first_bytes = png_bytes(2, 3);
         rewrite(&p, &png_bytes(10, 20));
         let changes = watcher.poll();
         assert_eq!(changes.len(), 1);
         let fresh = store.apply(&changes[0]).unwrap().expect("reimported asset");
-        assert_eq!(fresh.png, Some(PngInfo { width: 10, height: 20 }));
+        assert_eq!(
+            fresh.png,
+            Some(PngInfo {
+                width: 10,
+                height: 20
+            })
+        );
         // The new file's bytes differ from the old file's bytes
         // (same length here — PNG headers are fixed-size — so
         // compare content, not length).
-        assert_ne!(std::fs::read(&p).unwrap(), first_bytes, "new bytes differ from old");
-        assert_eq!(store.get(&p).unwrap().png, Some(PngInfo { width: 10, height: 20 }));
+        assert_ne!(
+            std::fs::read(&p).unwrap(),
+            first_bytes,
+            "new bytes differ from old"
+        );
+        assert_eq!(
+            store.get(&p).unwrap().png,
+            Some(PngInfo {
+                width: 10,
+                height: 20
+            })
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -538,6 +803,199 @@ mod tests {
         assert_eq!(model.vertex_count, 3);
         assert_eq!(model.triangle_count, 1);
         assert!(model.mesh_info.is_some());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn external_bin_change_reimports_dependent_gltf_only() {
+        let root = tmp_root("external-bin");
+        let gltf_path = root.join("mesh.gltf");
+        let bin_path = root.join("mesh.bin");
+        let document = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "max": [1,1,1], "min": [0,0,0]},
+                {"bufferView": 1, "componentType": 5123, "count": 12, "type": "SCALAR"}
+            ],
+            "bufferViews": [
+                {"buffer": 0, "byteLength": 48},
+                {"buffer": 0, "byteOffset": 48, "byteLength": 24}
+            ],
+            "buffers": [{"uri": "mesh.bin", "byteLength": 72}]
+        });
+        write(&gltf_path, &serde_json::to_vec(&document).unwrap());
+        let make_buffer = |reverse_base_winding: bool| {
+            let mut bytes = Vec::new();
+            for value in [
+                0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+            ] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            let indices: [u16; 12] = if reverse_base_winding {
+                [0, 1, 2, 0, 1, 3, 0, 3, 2, 1, 2, 3]
+            } else {
+                [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
+            };
+            for index in indices {
+                bytes.extend_from_slice(&index.to_le_bytes());
+            }
+            bytes
+        };
+        write(&bin_path, &make_buffer(false));
+        let mut watcher = AssetWatcher::new(&root);
+        let mut store = AssetStore::new();
+        let created = watcher.poll();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].path, gltf_path);
+        store.apply(&created[0]).unwrap();
+        let old_model = store.get(&gltf_path).unwrap().model.clone().unwrap();
+        assert!(old_model.mesh_info.as_ref().unwrap().is_convex);
+
+        rewrite(&bin_path, &make_buffer(true));
+        let changes = watcher.poll();
+        assert_eq!(changes.len(), 1, "only the dependent glTF is reported");
+        assert_eq!(changes[0].path, gltf_path);
+        assert_eq!(changes[0].kind, AssetKind::Gltf);
+        assert_eq!(changes[0].event, ChangeEvent::Modified);
+        assert!(!changes.iter().any(|change| change.path == bin_path));
+        store.apply(&changes[0]).unwrap();
+        let refreshed = store.get(&gltf_path).unwrap().model.as_ref().unwrap();
+        assert!(
+            !refreshed.mesh_info.as_ref().unwrap().is_convex,
+            "the reimported model reflects the changed external index data"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn external_png_change_reimports_dependent_gltf_image() {
+        let root = tmp_root("external-image");
+        let gltf_path = root.join("scene.gltf");
+        let image_path = root.join("texture.png");
+        let document = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "images": [{"uri": "texture.png"}],
+            "textures": [{"source": 0}],
+            "materials": [{
+                "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}
+            }]
+        });
+        write(&gltf_path, &serde_json::to_vec(&document).unwrap());
+        write(&image_path, PNG_GRAY_OPAQUE);
+
+        let mut watcher = AssetWatcher::new(&root);
+        let mut store = AssetStore::new();
+        for change in watcher.poll() {
+            store.apply(&change).unwrap();
+        }
+        assert_eq!(
+            store
+                .get(&gltf_path)
+                .unwrap()
+                .model
+                .as_ref()
+                .unwrap()
+                .images[0]
+                .rgba8,
+            [128, 128, 128, 255]
+        );
+
+        rewrite(&image_path, PNG_WHITE_HALF_ALPHA);
+        let changes = watcher.poll();
+        assert!(changes.iter().any(|change| {
+            change.path == image_path
+                && change.kind == AssetKind::Png
+                && change.event == ChangeEvent::Modified
+        }));
+        assert!(changes.iter().any(|change| {
+            change.path == gltf_path
+                && change.kind == AssetKind::Gltf
+                && change.event == ChangeEvent::Modified
+        }));
+        for change in &changes {
+            store.apply(change).unwrap();
+        }
+        assert_eq!(
+            store
+                .get(&gltf_path)
+                .unwrap()
+                .model
+                .as_ref()
+                .unwrap()
+                .images[0]
+                .rgba8,
+            [255, 255, 255, 128]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn non_bin_external_buffer_change_reimports_dependent_gltf() {
+        let root = tmp_root("external-buffer-custom-extension");
+        let gltf_path = root.join("scene.gltf");
+        let buffer_path = root.join("mesh.buffer");
+        let document = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"uri": "mesh.buffer", "byteLength": 4}]
+        });
+        write(&gltf_path, &serde_json::to_vec(&document).unwrap());
+        write(&buffer_path, b"data");
+
+        let mut watcher = AssetWatcher::new(&root);
+        assert_eq!(watcher.poll().len(), 1, "only the glTF is an asset event");
+        rewrite(&buffer_path, b"new-data");
+
+        let changes = watcher.poll();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, gltf_path);
+        assert_eq!(changes[0].kind, AssetKind::Gltf);
+        assert_eq!(changes[0].event, ChangeEvent::Modified);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn deleted_external_buffer_reimports_dependent_gltf_only() {
+        let root = tmp_root("deleted-external-buffer");
+        let gltf_path = root.join("scene.gltf");
+        let buffer_path = root.join("mesh.custom");
+        let document = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"uri": "mesh.custom", "byteLength": 4}]
+        });
+        write(&gltf_path, &serde_json::to_vec(&document).unwrap());
+        write(&buffer_path, b"data");
+
+        let mut watcher = AssetWatcher::new(&root);
+        let initial = watcher.poll();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].path, gltf_path);
+        std::fs::remove_file(&buffer_path).unwrap();
+
+        let changes = watcher.poll();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, gltf_path);
+        assert_eq!(changes[0].kind, AssetKind::Gltf);
+        assert_eq!(changes[0].event, ChangeEvent::Modified);
+        assert!(!changes.iter().any(|change| change.path == buffer_path));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn imported_model_matches_the_bytes_captured_for_this_reimport() {
+        let root = tmp_root("snapshot-consistency");
+        let path = root.join("asset.obj");
+        let snapshot = b"o Captured Version\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        write(
+            &path,
+            b"o On Disk Version\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+        );
+
+        let model = import_model_snapshot(&path, AssetKind::Obj, snapshot).unwrap();
+        assert_eq!(model.name, "Captured Version");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -566,14 +1024,22 @@ mod tests {
         for c in watcher.poll() {
             store.apply(&c).unwrap();
         }
-        assert_eq!(store.get(&p).unwrap().model.as_ref().unwrap().vertex_count, 3);
+        assert_eq!(
+            store.get(&p).unwrap().model.as_ref().unwrap().vertex_count,
+            3
+        );
         // Replace with garbage, same extension.
         rewrite(&p, b"this is not a glb at all");
         let changes = watcher.poll();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].event, ChangeEvent::Modified);
-        let err = store.apply(&changes[0]).expect_err("corrupt file must fail cleanly");
-        assert!(err.to_string().contains("cube.glb"), "error names the file: {err}");
+        let err = store
+            .apply(&changes[0])
+            .expect_err("corrupt file must fail cleanly");
+        assert!(
+            err.to_string().contains("cube.glb"),
+            "error names the file: {err}"
+        );
         // Old asset is untouched.
         let kept = store.get(&p).expect("old asset must be kept");
         assert_eq!(kept.model.as_ref().unwrap().vertex_count, 3);
@@ -603,7 +1069,13 @@ mod tests {
             })
             .expect_err("bad PNG must fail");
         assert!(matches!(err, ReimportError::InvalidPng(..)));
-        assert_eq!(store.get(&p).unwrap().png, Some(PngInfo { width: 2, height: 3 }));
+        assert_eq!(
+            store.get(&p).unwrap().png,
+            Some(PngInfo {
+                width: 2,
+                height: 3
+            })
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -622,5 +1094,31 @@ mod tests {
     #[test]
     fn watcher_status_names_the_polling_implementation() {
         assert!(AssetWatcher::new("/tmp").status().contains("polling"));
+    }
+
+    #[test]
+    fn png_parser_requires_exact_ihdr_length_and_complete_chunk_framing() {
+        let mut wrong_length = png_bytes(2, 3);
+        wrong_length[11] = 12;
+        assert!(parse_png_info(&wrong_length, "bad.png").is_err());
+        for len in [24, 32] {
+            let mut truncated = png_bytes(2, 3);
+            truncated.truncate(len);
+            assert!(parse_png_info(&truncated, "short.png").is_err());
+        }
+        assert_eq!(parse_png_info(&png_bytes(2, 3), "ok.png").unwrap().width, 2);
+    }
+
+    #[test]
+    fn png_parser_rejects_dimensions_above_the_format_limit() {
+        assert!(matches!(
+            parse_png_info(&png_bytes(0x8000_0000, 1), "wide.png"),
+            Err(ReimportError::InvalidPng(..))
+        ));
+        assert!(matches!(
+            parse_png_info(&png_bytes(1, 0x8000_0000), "tall.png"),
+            Err(ReimportError::InvalidPng(..))
+        ));
+        assert!(parse_png_info(&png_bytes(0x7fff_ffff, 1), "edge.png").is_ok());
     }
 }

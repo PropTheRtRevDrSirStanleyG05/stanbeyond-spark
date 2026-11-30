@@ -17,7 +17,12 @@ pub fn jump() -> SfxParams {
         freq_end_hz: 900.0,
         duration_secs: 0.25,
         volume: 0.6,
-        envelope: Envelope { attack_secs: 0.005, decay_secs: 0.05, sustain_level: 0.8, release_secs: 0.08 },
+        envelope: Envelope {
+            attack_secs: 0.005,
+            decay_secs: 0.05,
+            sustain_level: 0.8,
+            release_secs: 0.08,
+        },
         noise_mix: 0.0,
         seed: 0x5EED,
     }
@@ -29,11 +34,16 @@ pub fn coin() -> SfxParams {
     SfxParams {
         name: "coin".to_string(),
         oscillator: Oscillator::Sine,
-        freq_start_hz: 987.77,  // B5
-        freq_end_hz: 1318.51, // E6
+        freq_start_hz: 987.77, // B5
+        freq_end_hz: 1318.51,  // E6
         duration_secs: 0.35,
         volume: 0.7,
-        envelope: Envelope { attack_secs: 0.002, decay_secs: 0.1, sustain_level: 0.6, release_secs: 0.1 },
+        envelope: Envelope {
+            attack_secs: 0.002,
+            decay_secs: 0.1,
+            sustain_level: 0.6,
+            release_secs: 0.1,
+        },
         noise_mix: 0.0,
         seed: 0xC01A,
     }
@@ -49,7 +59,12 @@ pub fn explosion() -> SfxParams {
         freq_end_hz: 40.0,
         duration_secs: 0.8,
         volume: 0.9,
-        envelope: Envelope { attack_secs: 0.002, decay_secs: 0.3, sustain_level: 0.3, release_secs: 0.3 },
+        envelope: Envelope {
+            attack_secs: 0.002,
+            decay_secs: 0.3,
+            sustain_level: 0.3,
+            release_secs: 0.3,
+        },
         noise_mix: 0.7,
         seed: 0xB00B,
     }
@@ -64,7 +79,12 @@ pub fn hit() -> SfxParams {
         freq_end_hz: 110.0,
         duration_secs: 0.15,
         volume: 0.7,
-        envelope: Envelope { attack_secs: 0.001, decay_secs: 0.05, sustain_level: 0.4, release_secs: 0.05 },
+        envelope: Envelope {
+            attack_secs: 0.001,
+            decay_secs: 0.05,
+            sustain_level: 0.4,
+            release_secs: 0.05,
+        },
         noise_mix: 0.4,
         seed: 0x4111,
     }
@@ -90,11 +110,20 @@ mod tests {
         ];
         for (p, expected_len) in cases {
             let samples = render(&p, 44100);
-            assert_eq!(samples.len(), expected_len, "{}: wrong sample count", p.name);
+            assert_eq!(
+                samples.len(),
+                expected_len,
+                "{}: wrong sample count",
+                p.name
+            );
             let level = rms(&samples);
             assert!(level > 0.05, "{}: unexpectedly quiet (RMS {level})", p.name);
             assert!(level <= 1.0, "{}: RMS above unit range", p.name);
-            assert!(samples.iter().any(|s| s.abs() > 0.1), "{}: no audible peak", p.name);
+            assert!(
+                samples.iter().any(|s| s.abs() > 0.1),
+                "{}: no audible peak",
+                p.name
+            );
         }
     }
 
@@ -104,11 +133,17 @@ mod tests {
         // rate than the pure-sine coin — a real content check, not
         // just "non-silent".
         fn zero_crossings(samples: &[f32]) -> usize {
-            samples.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count()
+            samples
+                .windows(2)
+                .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+                .count()
         }
         let boom = zero_crossings(&render(&explosion(), 44100));
         let chime = zero_crossings(&render(&coin(), 44100));
-        assert!(boom > chime * 2, "explosion crossings {boom} should dwarf coin {chime}");
+        assert!(
+            boom > chime * 2,
+            "explosion crossings {boom} should dwarf coin {chime}"
+        );
     }
 
     #[test]
@@ -116,11 +151,17 @@ mod tests {
         // First 10 ms of the jump should be lower-pitched than the
         // last 10 ms: count zero crossings in each window.
         fn crossings(samples: &[f32]) -> usize {
-            samples.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count()
+            samples
+                .windows(2)
+                .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+                .count()
         }
         let s = render(&jump(), 44100);
         let first = crossings(&s[..441]);
         let last = crossings(&s[s.len() - 441..]);
-        assert!(last > first, "jump must sweep up: first {first} vs last {last}");
+        assert!(
+            last > first,
+            "jump must sweep up: first {first} vs last {last}"
+        );
     }
 }

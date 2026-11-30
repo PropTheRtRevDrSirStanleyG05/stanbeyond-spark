@@ -150,13 +150,13 @@ impl Uploader for ButlerUploader {
                 api_key,
             )));
         }
-        let detail = stdout.lines().last().unwrap_or("butler push ok").to_string();
-        let (user_project, _channel) = target
-            .split_once(':')
-            .unwrap_or((target, DEFAULT_CHANNEL));
-        let (user, project) = user_project
-            .split_once('/')
-            .unwrap_or((user_project, ""));
+        let detail = stdout
+            .lines()
+            .last()
+            .unwrap_or("butler push ok")
+            .to_string();
+        let (user_project, _channel) = target.split_once(':').unwrap_or((target, DEFAULT_CHANNEL));
+        let (user, project) = user_project.split_once('/').unwrap_or((user_project, ""));
         Ok(PublishOutcome {
             target: target.to_string(),
             url: if user.is_empty() || project.is_empty() {
@@ -189,9 +189,13 @@ impl HttpUploader {
 impl Uploader for HttpUploader {
     fn upload(&self, zip_path: &Path, target: &str, api_key: &str) -> ShareResult<PublishOutcome> {
         let (host, port, path) = parse_http_endpoint(&self.endpoint)?;
+        reject_http_controls("request path", &path)?;
+        reject_http_controls("API key", api_key)?;
+        reject_http_controls("target", target)?;
         let body = std::fs::read(zip_path)?;
-        let mut stream = TcpStream::connect((host.as_str(), port))
-            .map_err(|e| ShareError::PublishFailed(format!("connect to {host}:{port} failed: {e}")))?;
+        let mut stream = TcpStream::connect((host.as_str(), port)).map_err(|e| {
+            ShareError::PublishFailed(format!("connect to {host}:{port} failed: {e}"))
+        })?;
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .map_err(|e| ShareError::PublishFailed(e.to_string()))?;
@@ -205,9 +209,14 @@ impl Uploader for HttpUploader {
         stream.write_all(request.as_bytes())?;
         stream.write_all(&body)?;
         stream.flush()?;
-        let mut response = String::new();
-        stream.read_to_string(&mut response)?;
-        let status: u32 = response
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response)?;
+        let header_end = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(response.len());
+        let headers = String::from_utf8_lossy(&response[..header_end]);
+        let status: u32 = headers
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse().ok())
@@ -221,18 +230,27 @@ impl Uploader for HttpUploader {
         } else {
             Err(ShareError::PublishFailed(format!(
                 "upload endpoint returned HTTP {status}: {}",
-                redact_secret(response.lines().last().unwrap_or(""), api_key)
+                redact_secret(&String::from_utf8_lossy(&response), api_key)
             )))
         }
     }
 }
 
+fn reject_http_controls(field: &str, value: &str) -> ShareResult<()> {
+    if value.chars().any(char::is_control) {
+        return Err(ShareError::InvalidConfig(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
 /// Parse `http://host:port/path` (host defaults to 127.0.0.1,
 /// port required, path defaults to `/`).
 fn parse_http_endpoint(endpoint: &str) -> ShareResult<(String, u16, String)> {
-    let rest = endpoint
-        .strip_prefix("http://")
-        .ok_or_else(|| ShareError::InvalidConfig(format!("endpoint must be http://…: {endpoint}")))?;
+    let rest = endpoint.strip_prefix("http://").ok_or_else(|| {
+        ShareError::InvalidConfig(format!("endpoint must be http://…: {endpoint}"))
+    })?;
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], rest[i..].to_string()),
         None => (rest, "/".to_string()),
@@ -244,11 +262,13 @@ fn parse_http_endpoint(endpoint: &str) -> ShareResult<(String, u16, String)> {
                 ShareError::InvalidConfig(format!("bad port in endpoint: {endpoint}"))
             })?,
         ),
-        None => (
-            hostport.to_string(),
-            80u16,
-        ),
+        None => (hostport.to_string(), 80u16),
     };
+    if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
+        return Err(ShareError::InvalidConfig(
+            "plain HTTP publishing is restricted to localhost; use the Butler uploader for remote publishing".to_string(),
+        ));
+    }
     Ok((host, port, path))
 }
 
@@ -276,6 +296,111 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
+    #[test]
+    fn http_upload_accepts_success_with_non_utf8_body() {
+        use std::net::TcpListener;
+        use std::thread;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 512];
+            let mut request_end = None;
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request_end.is_none() {
+                    if let Some(header_end) = request
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|i| i + 4)
+                    {
+                        let headers = String::from_utf8_lossy(&request[..header_end]);
+                        let content_length = headers
+                            .lines()
+                            .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                            .and_then(|line| line.split_once(':')?.1.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        request_end = Some(header_end + content_length);
+                    }
+                }
+                if request_end.is_some_and(|end| request.len() >= end) {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n\xff\xfe",
+                )
+                .unwrap();
+        });
+        let scratch = Scratch::new("non-utf8-http");
+        let zip = scratch.path.join("payload.zip");
+        std::fs::write(&zip, b"zip").unwrap();
+        let result =
+            HttpUploader::new(format!("http://{addr}/upload")).upload(&zip, "u/p:html", "key");
+        server.join().unwrap();
+        assert_eq!(
+            result.unwrap().detail,
+            "mock upload accepted (HTTP 200)",
+            "a successful response must not depend on body UTF-8"
+        );
+    }
+
+    #[test]
+    fn http_upload_rejects_control_characters_before_connecting() {
+        use std::io::ErrorKind;
+        use std::net::TcpListener;
+
+        let scratch = Scratch::new("http-header-controls");
+        let zip = scratch.path.join("payload.zip");
+        std::fs::write(&zip, b"zip").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let valid_endpoint = format!("http://{addr}/upload");
+
+        let invalid_requests = [
+            (
+                format!("http://{addr}/upload\r\nX-Injected: yes"),
+                "u/p:html",
+                "key",
+                "request path",
+            ),
+            (
+                valid_endpoint.clone(),
+                "u/p:html",
+                "key\r\nX-Injected: yes",
+                "API key",
+            ),
+            (
+                valid_endpoint,
+                "u/p:html\r\nX-Injected: yes",
+                "key",
+                "target",
+            ),
+        ];
+
+        for (endpoint, target, api_key, field) in invalid_requests {
+            let error = HttpUploader::new(endpoint)
+                .upload(&zip, target, api_key)
+                .unwrap_err();
+            assert!(matches!(error, ShareError::InvalidConfig(_)));
+            assert!(error.to_string().contains(field));
+            assert!(matches!(
+                listener.accept(),
+                Err(ref error) if error.kind() == ErrorKind::WouldBlock
+            ));
+        }
+    }
+
     /// Uploader that records whether it was called (and with what).
     /// Never touches a network.
     struct CountingUploader {
@@ -284,11 +409,21 @@ mod tests {
     impl CountingUploader {
         fn new() -> (Self, Arc<Mutex<Vec<(PathBuf, String)>>>) {
             let calls = Arc::new(Mutex::new(Vec::new()));
-            (Self { calls: calls.clone() }, calls)
+            (
+                Self {
+                    calls: calls.clone(),
+                },
+                calls,
+            )
         }
     }
     impl Uploader for CountingUploader {
-        fn upload(&self, zip_path: &Path, target: &str, _api_key: &str) -> ShareResult<PublishOutcome> {
+        fn upload(
+            &self,
+            zip_path: &Path,
+            target: &str,
+            _api_key: &str,
+        ) -> ShareResult<PublishOutcome> {
             self.calls
                 .lock()
                 .unwrap()
@@ -321,7 +456,10 @@ mod tests {
         let err = publish(&cfg, Path::new("game.zip"), &uploader).unwrap_err();
         assert!(matches!(err, ShareError::KeyMissing(_)));
         assert!(err.to_string().contains(crate::ITCH_API_KEYS_URL));
-        assert!(calls.lock().unwrap().is_empty(), "uploader must never be called");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "uploader must never be called"
+        );
     }
 
     #[test]
@@ -399,7 +537,11 @@ mod tests {
         assert!(butler_available(stub.to_str().unwrap()));
         let up = ButlerUploader::new(stub.to_str().unwrap());
         let out = up
-            .upload(Path::new("game.zip"), "stanley/my-game:html", "SECRET-KEY-XYZ")
+            .upload(
+                Path::new("game.zip"),
+                "stanley/my-game:html",
+                "SECRET-KEY-XYZ",
+            )
             .unwrap();
         assert_eq!(out.url.as_deref(), Some("https://stanley.itch.io/my-game"));
         assert_eq!(out.detail, "push ok: my-game");
@@ -426,10 +568,17 @@ mod tests {
         }
         let up = ButlerUploader::new(stub.to_str().unwrap());
         let err = up
-            .upload(Path::new("game.zip"), "stanley/my-game:html", "SECRET-KEY-XYZ")
+            .upload(
+                Path::new("game.zip"),
+                "stanley/my-game:html",
+                "SECRET-KEY-XYZ",
+            )
             .unwrap_err();
         assert!(matches!(err, ShareError::PublishFailed(_)));
-        assert!(!err.to_string().contains("SECRET-KEY-XYZ"), "stderr must be redacted");
+        assert!(
+            !err.to_string().contains("SECRET-KEY-XYZ"),
+            "stderr must be redacted"
+        );
         assert!(err.to_string().contains("[REDACTED]"));
     }
 
@@ -511,11 +660,17 @@ mod tests {
         // The mock server received exactly the zip bytes.
         let rec = server.recorded.lock().unwrap();
         let (headers, body) = rec.as_ref().expect("mock server saw no request");
-        assert!(headers.starts_with("POST /upload HTTP/1.1"), "got: {headers}");
+        assert!(
+            headers.starts_with("POST /upload HTTP/1.1"),
+            "got: {headers}"
+        );
         assert!(headers.contains("Content-Type: application/zip"));
         assert!(headers.contains("Authorization: Bearer test-key-123"));
         assert!(headers.contains("X-Butler-Target: stanley/my-game:html"));
-        assert_eq!(body, &zip_bytes, "uploaded body must be the zip byte-for-byte");
+        assert_eq!(
+            body, &zip_bytes,
+            "uploaded body must be the zip byte-for-byte"
+        );
         assert_eq!(&body[..4], b"PK\x03\x04");
         // And the endpoint is localhost, never itch.io.
         assert!(server.endpoint.contains("127.0.0.1"));
@@ -544,9 +699,23 @@ mod tests {
         assert!(text.contains("butler push my-game-web.zip stanley/my-game:html"));
         assert!(text.contains("BUTLER_API_KEY"));
         assert!(text.contains(&cfg.key_path().display().to_string()));
-        assert!(!text.contains("test-key-123"), "the real key must never appear");
+        assert!(
+            !text.contains("test-key-123"),
+            "the real key must never appear"
+        );
         // No `NAME=value` shape: output layers that redact
         // credential assignments must not be able to eat the command.
         assert!(!text.contains("BUTLER_API_KEY="));
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+
+    #[test]
+    fn rejects_remote_http_endpoints_for_bearer_credentials() {
+        assert!(parse_http_endpoint("http://uploads.example:8080/upload").is_err());
+        assert!(parse_http_endpoint("http://127.0.0.1:8080/upload").is_ok());
     }
 }

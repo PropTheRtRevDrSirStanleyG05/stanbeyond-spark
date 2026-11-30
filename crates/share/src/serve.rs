@@ -8,8 +8,10 @@
 //!   ([`LocalServer`]) that serves the exported folder on
 //!   `http://127.0.0.1:<port>/stanbeyond-game.html`. The same server
 //!   is reachable on the LAN via [`lan_address`] (best effort), so
-//!   the user can share the link with anyone on their Wi-Fi. The
-//!   server binds localhost only, serves GETs only, and refuses
+//!   the user can share the link with anyone on their Wi-Fi. When a LAN
+//!   route is available, the server binds all interfaces; anyone able to
+//!   reach the machine can access the served folder until it is stopped.
+//!   It serves GETs only, and refuses
 //!   path traversal (`..` never escapes the served folder).
 
 use crate::{ShareError, ShareResult};
@@ -72,12 +74,18 @@ impl LocalServer {
         let dir = dir
             .canonicalize()
             .map_err(|e| ShareError::ServeFailed(format!("cannot serve {}: {e}", dir.display())))?;
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| ShareError::ServeFailed(format!("bind 127.0.0.1 failed: {e}")))?;
+        let bind_addr = if lan_address().is_some() {
+            "0.0.0.0:0"
+        } else {
+            "127.0.0.1:0"
+        };
+        let listener = TcpListener::bind(bind_addr)
+            .map_err(|e| ShareError::ServeFailed(format!("bind {bind_addr} failed: {e}")))?;
         listener
             .set_nonblocking(true)
             .map_err(|e| ShareError::ServeFailed(e.to_string()))?;
-        let port = listener.local_addr()?.port();
+        let local_addr = listener.local_addr()?;
+        let port = local_addr.port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let serve_dir = dir.clone();
@@ -188,14 +196,23 @@ fn handle_connection(mut stream: TcpStream, dir: &Path, index: &str) {
     }
 }
 
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn url_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(high), Some(low)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                out.push((high << 4) | low);
                 i += 3;
                 continue;
             }
@@ -240,7 +257,10 @@ mod tests {
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         stream
-            .write_all(format!("GET /{path} HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\n\r\n").as_bytes())
+            .write_all(
+                format!("GET /{path} HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
             .unwrap();
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).unwrap();
@@ -276,12 +296,37 @@ mod tests {
         let (status, body) = http_get(&server.url());
         assert_eq!(status, 200);
         assert_eq!(body, b"<html>fake game</html>");
-        let wasm_url = format!("http://127.0.0.1:{}/pkg/stanbeyond_game_bg.wasm", server.port());
+        let wasm_url = format!(
+            "http://127.0.0.1:{}/pkg/stanbeyond_game_bg.wasm",
+            server.port()
+        );
         let (status, body) = http_get(&wasm_url);
         assert_eq!(status, 200);
         assert_eq!(body, b"\0asm\x01\0\0\0fake-wasm-bytes");
         let (status, _) = http_get(&format!("http://127.0.0.1:{}/nope.txt", server.port()));
         assert_eq!(status, 404);
+        server.stop();
+    }
+
+    #[test]
+    fn malformed_utf8_percent_escape_does_not_kill_local_server() {
+        let s = Scratch::new("serve-bad-escape");
+        let bundle = s.bundle();
+        let mut server = LocalServer::serve_dir(&bundle, LOADER_PAGE).unwrap();
+
+        let malformed = format!("http://127.0.0.1:{}/%aé", server.port());
+        let (status, _) = http_get(&malformed);
+        assert_eq!(
+            status, 404,
+            "malformed escape should be handled as a bad path"
+        );
+
+        let (status, body) = http_get(&server.url());
+        assert_eq!(
+            status, 200,
+            "the server must remain alive after the bad request"
+        );
+        assert_eq!(body, b"<html>fake game</html>");
         server.stop();
     }
 
@@ -321,8 +366,14 @@ mod tests {
         let bundle = s.bundle();
         let mut server = LocalServer::serve_dir(&bundle, LOADER_PAGE).unwrap();
         if let Some(lan) = server.lan_url() {
+            let (status, body) = http_get(&lan);
+            assert_eq!(status, 200);
+            assert_eq!(body, b"<html>fake game</html>");
             assert!(lan.ends_with("/stanbeyond-game.html"));
-            assert!(!lan.contains("127.0.0.1"), "LAN URL must use the LAN address");
+            assert!(
+                !lan.contains("127.0.0.1"),
+                "LAN URL must use the LAN address"
+            );
             assert_eq!(lan_address().map(|ip| ip), {
                 let rest = lan.strip_prefix("http://").unwrap();
                 Some(rest.split(':').next().unwrap().to_string())

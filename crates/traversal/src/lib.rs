@@ -24,6 +24,8 @@ pub enum TraversalError {
     NotMountedFlying(RiderState),
     #[error("cannot land: not flying (state: {0:?})")]
     NotFlying(RiderState),
+    #[error("cannot dismount while flying; land first (state: {0:?})")]
+    CannotDismountFlying(RiderState),
     #[error("cannot mount a flying kind directly into the air: mount first, then take off")]
     MountFlyingDirectly,
 }
@@ -102,7 +104,11 @@ pub enum FlyKind {
 
 impl FlyKind {
     pub fn options() -> &'static [(&'static str, &'static str)] {
-        &[("griffin", "Griffin"), ("dragon", "Dragon"), ("glider", "Glider")]
+        &[
+            ("griffin", "Griffin"),
+            ("dragon", "Dragon"),
+            ("glider", "Glider"),
+        ]
     }
     pub fn speed_mps(&self) -> f32 {
         match self {
@@ -209,7 +215,7 @@ impl RiderState {
     pub fn dismount(&self) -> Result<RiderState, TraversalError> {
         match self {
             RiderState::Mounted { .. } => Ok(RiderState::OnFoot),
-            RiderState::Flying { .. } => Err(TraversalError::NotFlying(*self)),
+            RiderState::Flying { .. } => Err(TraversalError::CannotDismountFlying(*self)),
             RiderState::OnFoot => Err(TraversalError::AlreadyOnFoot),
         }
     }
@@ -218,9 +224,12 @@ impl RiderState {
     /// ground (altitude 0).
     pub fn take_off(&self) -> Result<RiderState, TraversalError> {
         match self {
-            RiderState::Mounted { kind: TraversalKind::Flying(fly) } => {
-                Ok(RiderState::Flying { kind: *fly, altitude_m: 0.0 })
-            }
+            RiderState::Mounted {
+                kind: TraversalKind::Flying(fly),
+            } => Ok(RiderState::Flying {
+                kind: *fly,
+                altitude_m: 0.0,
+            }),
             other => Err(TraversalError::NotMountedFlying(*other)),
         }
     }
@@ -228,9 +237,9 @@ impl RiderState {
     /// Land: flying -> mounted on the same flying kind, on the ground.
     pub fn land(&self) -> Result<RiderState, TraversalError> {
         match self {
-            RiderState::Flying { kind, .. } => {
-                Ok(RiderState::Mounted { kind: TraversalKind::Flying(*kind) })
-            }
+            RiderState::Flying { kind, .. } => Ok(RiderState::Mounted {
+                kind: TraversalKind::Flying(*kind),
+            }),
             other => Err(TraversalError::NotFlying(*other)),
         }
     }
@@ -269,7 +278,10 @@ pub struct FlightConfig {
 
 impl Default for FlightConfig {
     fn default() -> Self {
-        Self { ceiling_m: 120.0, max_bank_deg: 45.0 }
+        Self {
+            ceiling_m: 120.0,
+            max_bank_deg: 45.0,
+        }
     }
 }
 
@@ -281,7 +293,12 @@ pub fn clamp_altitude(altitude_m: f32, ceiling_m: f32) -> f32 {
 /// Pure function: bank angle for a turn. Bank grows with turn rate
 /// and speed (bank_deg = turn_rate_deg_s * speed_mps * 0.05) and is
 /// clamped to +/- `max_bank_deg`. `turn_input` is -1..=1 (left..right).
-pub fn bank_angle_deg(turn_rate_deg_s: f32, speed_mps: f32, turn_input: f32, max_bank_deg: f32) -> f32 {
+pub fn bank_angle_deg(
+    turn_rate_deg_s: f32,
+    speed_mps: f32,
+    turn_input: f32,
+    max_bank_deg: f32,
+) -> f32 {
     let bank = turn_rate_deg_s * speed_mps * 0.05 * turn_input.clamp(-1.0, 1.0);
     bank.clamp(-max_bank_deg.abs(), max_bank_deg.abs())
 }
@@ -323,7 +340,12 @@ pub fn ride_step(
     let yaw = pose.yaw_deg + state.effective_turn_rate_deg_s() * turn_input.clamp(-1.0, 1.0) * dt;
     let speed = state.effective_speed_mps() * forward_input.clamp(-1.0, 1.0);
     let r = yaw.to_radians();
-    let mut next = Pose::new(pose.x + r.sin() * speed * dt, pose.y, pose.z + r.cos() * speed * dt, yaw);
+    let mut next = Pose::new(
+        pose.x + r.sin() * speed * dt,
+        pose.y,
+        pose.z + r.cos() * speed * dt,
+        yaw,
+    );
     let mut next_state = *state;
     if let RiderState::Flying { kind, altitude_m } = state {
         let alt = clamp_altitude(
@@ -331,7 +353,10 @@ pub fn ride_step(
             flight.ceiling_m,
         );
         next.y = alt;
-        next_state = RiderState::Flying { kind: *kind, altitude_m: alt };
+        next_state = RiderState::Flying {
+            kind: *kind,
+            altitude_m: alt,
+        };
     }
     (next, next_state)
 }
@@ -344,17 +369,25 @@ mod tests {
     fn mounting_changes_the_effective_speed() {
         let on_foot = RiderState::OnFoot;
         assert_eq!(on_foot.effective_speed_mps(), ON_FOOT_SPEED_MPS);
-        let horse = on_foot.mount(TraversalKind::Mount(MountKind::Horse)).unwrap();
+        let horse = on_foot
+            .mount(TraversalKind::Mount(MountKind::Horse))
+            .unwrap();
         assert_eq!(horse.effective_speed_mps(), 9.0);
-        let car = RiderState::OnFoot.mount(TraversalKind::Vehicle(VehicleKind::Car)).unwrap();
+        let car = RiderState::OnFoot
+            .mount(TraversalKind::Vehicle(VehicleKind::Car))
+            .unwrap();
         assert_eq!(car.effective_speed_mps(), 25.0);
-        let dragon = RiderState::OnFoot.mount(TraversalKind::Flying(FlyKind::Dragon)).unwrap();
+        let dragon = RiderState::OnFoot
+            .mount(TraversalKind::Flying(FlyKind::Dragon))
+            .unwrap();
         assert_eq!(dragon.effective_speed_mps(), 30.0);
     }
 
     #[test]
     fn dismount_restores_on_foot_control() {
-        let horse = RiderState::OnFoot.mount(TraversalKind::Mount(MountKind::Horse)).unwrap();
+        let horse = RiderState::OnFoot
+            .mount(TraversalKind::Mount(MountKind::Horse))
+            .unwrap();
         let back = horse.dismount().unwrap();
         assert_eq!(back, RiderState::OnFoot);
         assert_eq!(back.effective_speed_mps(), ON_FOOT_SPEED_MPS);
@@ -363,21 +396,35 @@ mod tests {
 
     #[test]
     fn state_machine_rejects_invalid_transitions() {
-        let horse = RiderState::OnFoot.mount(TraversalKind::Mount(MountKind::Horse)).unwrap();
+        let horse = RiderState::OnFoot
+            .mount(TraversalKind::Mount(MountKind::Horse))
+            .unwrap();
         // Mount while already mounted.
         assert!(matches!(
             horse.mount(TraversalKind::Mount(MountKind::Wolf)),
             Err(TraversalError::AlreadyMounted(_, _))
         ));
         // Take off on a ground mount.
-        assert!(matches!(horse.take_off(), Err(TraversalError::NotMountedFlying(_))));
+        assert!(matches!(
+            horse.take_off(),
+            Err(TraversalError::NotMountedFlying(_))
+        ));
         // Take off on foot.
-        assert!(matches!(RiderState::OnFoot.take_off(), Err(TraversalError::NotMountedFlying(_))));
+        assert!(matches!(
+            RiderState::OnFoot.take_off(),
+            Err(TraversalError::NotMountedFlying(_))
+        ));
         // Land while on foot / mounted.
-        assert!(matches!(RiderState::OnFoot.land(), Err(TraversalError::NotFlying(_))));
+        assert!(matches!(
+            RiderState::OnFoot.land(),
+            Err(TraversalError::NotFlying(_))
+        ));
         assert!(matches!(horse.land(), Err(TraversalError::NotFlying(_))));
         // Dismount while on foot.
-        assert!(matches!(RiderState::OnFoot.dismount(), Err(TraversalError::AlreadyOnFoot)));
+        assert!(matches!(
+            RiderState::OnFoot.dismount(),
+            Err(TraversalError::AlreadyOnFoot)
+        ));
         // Dismount while flying: must land first.
         let flying = RiderState::OnFoot
             .mount(TraversalKind::Flying(FlyKind::Griffin))
@@ -385,9 +432,15 @@ mod tests {
             .take_off()
             .unwrap();
         assert!(flying.is_flying());
-        assert!(matches!(flying.dismount(), Err(TraversalError::NotFlying(_))));
+        assert!(matches!(
+            flying.dismount(),
+            Err(TraversalError::CannotDismountFlying(_))
+        ));
         // Land, then dismount works.
-        assert_eq!(flying.land().unwrap().dismount().unwrap(), RiderState::OnFoot);
+        assert_eq!(
+            flying.land().unwrap().dismount().unwrap(),
+            RiderState::OnFoot
+        );
     }
 
     #[test]
@@ -398,16 +451,39 @@ mod tests {
         // Through ride_step: climbing hard for a long time stops at
         // the ceiling, and descending stops at the ground.
         let flight = FlightConfig::default(); // ceiling 120 m
-        let flying = RiderState::Flying { kind: FlyKind::Dragon, altitude_m: 115.0 };
+        let flying = RiderState::Flying {
+            kind: FlyKind::Dragon,
+            altitude_m: 115.0,
+        };
         let pose = Pose::new(0.0, 115.0, 0.0, 0.0);
         let (up, state) = ride_step(&flying, &pose, 10.0, 0.0, 0.0, 1.0, &flight);
         assert_eq!(up.y, 120.0);
-        assert_eq!(state, RiderState::Flying { kind: FlyKind::Dragon, altitude_m: 120.0 });
-        let low = RiderState::Flying { kind: FlyKind::Dragon, altitude_m: 2.0 };
-        let (down, _) = ride_step(&low, &Pose::new(0.0, 2.0, 0.0, 0.0), 10.0, 0.0, 0.0, -1.0, &flight);
+        assert_eq!(
+            state,
+            RiderState::Flying {
+                kind: FlyKind::Dragon,
+                altitude_m: 120.0
+            }
+        );
+        let low = RiderState::Flying {
+            kind: FlyKind::Dragon,
+            altitude_m: 2.0,
+        };
+        let (down, _) = ride_step(
+            &low,
+            &Pose::new(0.0, 2.0, 0.0, 0.0),
+            10.0,
+            0.0,
+            0.0,
+            -1.0,
+            &flight,
+        );
         assert_eq!(down.y, 0.0);
         // A lower ceiling clamps lower.
-        let low_ceiling = FlightConfig { ceiling_m: 30.0, max_bank_deg: 45.0 };
+        let low_ceiling = FlightConfig {
+            ceiling_m: 30.0,
+            max_bank_deg: 45.0,
+        };
         assert_eq!(clamp_altitude(50.0, low_ceiling.ceiling_m), 30.0);
     }
 
@@ -415,15 +491,45 @@ mod tests {
     fn ride_step_is_driven_by_mount_params() {
         let flight = FlightConfig::default();
         // Horse at 9 m/s forward for 2 s, heading 0 (+z): z += 18.
-        let horse = RiderState::OnFoot.mount(TraversalKind::Mount(MountKind::Horse)).unwrap();
-        let (pose, _) = ride_step(&horse, &Pose::new(0.0, 0.0, 0.0, 0.0), 2.0, 1.0, 0.0, 0.0, &flight);
+        let horse = RiderState::OnFoot
+            .mount(TraversalKind::Mount(MountKind::Horse))
+            .unwrap();
+        let (pose, _) = ride_step(
+            &horse,
+            &Pose::new(0.0, 0.0, 0.0, 0.0),
+            2.0,
+            1.0,
+            0.0,
+            0.0,
+            &flight,
+        );
         assert!((pose.z - 18.0).abs() < 1e-5, "z = {}", pose.z);
         // On foot the same input moves 8 m.
-        let (walk, _) = ride_step(&RiderState::OnFoot, &Pose::new(0.0, 0.0, 0.0, 0.0), 2.0, 1.0, 0.0, 0.0, &flight);
+        let (walk, _) = ride_step(
+            &RiderState::OnFoot,
+            &Pose::new(0.0, 0.0, 0.0, 0.0),
+            2.0,
+            1.0,
+            0.0,
+            0.0,
+            &flight,
+        );
         assert!((walk.z - 8.0).abs() < 1e-5, "z = {}", walk.z);
         // Turning: horse turn rate 120 deg/s, full right for 1 s.
-        let (turned, _) = ride_step(&horse, &Pose::new(0.0, 0.0, 0.0, 0.0), 1.0, 0.0, 1.0, 0.0, &flight);
-        assert!((turned.yaw_deg - 120.0).abs() < 1e-5, "yaw = {}", turned.yaw_deg);
+        let (turned, _) = ride_step(
+            &horse,
+            &Pose::new(0.0, 0.0, 0.0, 0.0),
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            &flight,
+        );
+        assert!(
+            (turned.yaw_deg - 120.0).abs() < 1e-5,
+            "yaw = {}",
+            turned.yaw_deg
+        );
     }
 
     #[test]
@@ -441,16 +547,28 @@ mod tests {
     fn every_kind_has_a_controller_preset_name() {
         // The seam for the controllers crate (round 3, item 21):
         // each kind names the preset the shell wires up when it lands.
-        assert_eq!(TraversalKind::Mount(MountKind::Horse).controller_preset_name(), "horse");
-        assert_eq!(TraversalKind::Vehicle(VehicleKind::Car).controller_preset_name(), "car");
-        assert_eq!(TraversalKind::Flying(FlyKind::Glider).controller_preset_name(), "glider");
+        assert_eq!(
+            TraversalKind::Mount(MountKind::Horse).controller_preset_name(),
+            "horse"
+        );
+        assert_eq!(
+            TraversalKind::Vehicle(VehicleKind::Car).controller_preset_name(),
+            "car"
+        );
+        assert_eq!(
+            TraversalKind::Flying(FlyKind::Glider).controller_preset_name(),
+            "glider"
+        );
         assert!(TraversalKind::Flying(FlyKind::Dragon).is_flying_kind());
         assert!(!TraversalKind::Mount(MountKind::Horse).is_flying_kind());
     }
 
     #[test]
     fn serde_round_trip_for_rider_state() {
-        let state = RiderState::Flying { kind: FlyKind::Griffin, altitude_m: 42.5 };
+        let state = RiderState::Flying {
+            kind: FlyKind::Griffin,
+            altitude_m: 42.5,
+        };
         let json = serde_json::to_string(&state).unwrap();
         assert_eq!(serde_json::from_str::<RiderState>(&json).unwrap(), state);
         let kind = TraversalKind::Vehicle(VehicleKind::Boat);

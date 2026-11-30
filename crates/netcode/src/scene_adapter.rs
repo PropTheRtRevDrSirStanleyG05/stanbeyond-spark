@@ -129,10 +129,15 @@ impl SceneSim {
     }
 
     /// Change gravity (takes effect on the next tick, and is kept
-    /// across snapshot restores).
-    pub fn set_gravity(&mut self, gravity: Vec3) {
-        self.gravity = gravity;
-        self.world.set_gravity(gravity);
+    /// across snapshot restores). Returns `false` without changing either
+    /// the cached or simulated gravity if any component is non-finite.
+    pub fn set_gravity(&mut self, gravity: Vec3) -> bool {
+        if self.world.set_gravity(gravity) {
+            self.gravity = gravity;
+            true
+        } else {
+            false
+        }
     }
 
     /// Apply one player's input to its body, then step one fixed tick.
@@ -146,11 +151,8 @@ impl SceneSim {
         } else {
             (current.y, input.move_y as f32 / 127.0 * self.move_speed)
         };
-        self.world
-            .set_linear_velocity(&id, Vec3::new(vx, vy, vz));
-        if input.buttons & BUTTON_JUMP != 0
-            && self.world.is_grounded(&id) == Some(true)
-        {
+        self.world.set_linear_velocity(&id, Vec3::new(vx, vy, vz));
+        if input.buttons & BUTTON_JUMP != 0 && self.world.is_grounded(&id) == Some(true) {
             self.world
                 .apply_impulse(&id, Vec3::new(0.0, self.jump_impulse, 0.0));
         }
@@ -232,13 +234,14 @@ impl SceneSim {
         }
     }
 
-    fn decode_snapshot(
-        bytes: &[u8],
-    ) -> Result<Vec<(String, BodySnapshot)>, String> {
+    fn decode_snapshot(bytes: &[u8]) -> Result<Vec<(String, BodySnapshot)>, String> {
         let mut off = 0usize;
         let need = |off: usize, n: usize, total: usize| -> Result<(), String> {
             if off + n > total {
-                Err(format!("snapshot truncated at byte {off} (need {n}, have {})", total - off))
+                Err(format!(
+                    "snapshot truncated at byte {off} (need {n}, have {})",
+                    total - off
+                ))
             } else {
                 Ok(())
             }
@@ -246,7 +249,16 @@ impl SceneSim {
         need(off, 4, bytes.len())?;
         let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
         off += 4;
-        let mut out = Vec::with_capacity(count);
+        let remaining = bytes.len().saturating_sub(off);
+        const MIN_BODY_RECORD_BYTES: usize = 2 + 40;
+        if count > remaining / MIN_BODY_RECORD_BYTES {
+            return Err(format!(
+                "snapshot body count {count} exceeds the remaining data"
+            ));
+        }
+        let mut out = Vec::new();
+        out.try_reserve(count)
+            .map_err(|e| format!("snapshot body count is too large: {e}"))?;
         for _ in 0..count {
             need(off, 2, bytes.len())?;
             let id_len = u16::from_le_bytes([bytes[off], bytes[off + 1]]) as usize;
@@ -277,10 +289,7 @@ impl SceneSim {
             ));
         }
         if off != bytes.len() {
-            return Err(format!(
-                "snapshot has {} trailing bytes",
-                bytes.len() - off
-            ));
+            return Err(format!("snapshot has {} trailing bytes", bytes.len() - off));
         }
         Ok(out)
     }
@@ -408,6 +417,7 @@ pub fn proof_scene() -> (Scene, [String; 2]) {
         name: "Netcode proof".to_string(),
         objects: vec![ground, p1, p2],
         events: vec![],
+        active_camera_id: None,
         background: [0.1, 0.12, 0.18],
         lighting_quality: QualityMode::Auto,
         frame_gen: FrameGenMode::Auto,
@@ -421,8 +431,8 @@ mod tests {
     use crate::input::BUTTON_JUMP;
     use crate::rollback::RollbackSession;
 
-    fn scripted(tick: u32, player: usize) -> PlayerInput {
-        let phase = (tick / 15 + player as u32) % 4;
+    fn scripted(tick: u64, player: usize) -> PlayerInput {
+        let phase = (tick / 15 + player as u64) % 4;
         let move_x = match phase {
             0 => 127,
             1 => 0,
@@ -430,7 +440,7 @@ mod tests {
             _ => 64,
         };
         let mut buttons = 0;
-        if tick % 37 == (player as u32 * 11) % 37 {
+        if tick % 37 == (player as u64 * 11) % 37 {
             buttons |= BUTTON_JUMP;
         }
         PlayerInput {
@@ -477,10 +487,8 @@ mod tests {
         // The balls are still falling (no ground contact inside the
         // window), so the restore must be bit-exact.
         let ticks = 40;
-        let mut reference = RollbackSession::new(
-            SceneSim::new(proof_scene().0, proof_scene().1).unwrap(),
-            0,
-        );
+        let mut reference =
+            RollbackSession::new(SceneSim::new(proof_scene().0, proof_scene().1).unwrap(), 0);
         for t in 0..ticks {
             reference.queue_local_input(t, scripted(t, 0));
             reference.queue_remote_input(t, scripted(t, 1));
@@ -490,10 +498,8 @@ mod tests {
         }
         let ref_checksums = reference.checksum_history();
 
-        let mut session = RollbackSession::new(
-            SceneSim::new(proof_scene().0, proof_scene().1).unwrap(),
-            0,
-        );
+        let mut session =
+            RollbackSession::new(SceneSim::new(proof_scene().0, proof_scene().1).unwrap(), 0);
         for t in 0..ticks {
             session.queue_local_input(t, scripted(t, 0));
             if t >= 5 {
@@ -616,5 +622,15 @@ mod tests {
             sim.position_of("ground").unwrap(),
             Vec3::new(0.0, -0.5, 0.0)
         );
+    }
+
+    #[test]
+    fn legacy_v2_snapshot_rejects_impossible_body_count_without_panicking() {
+        let (scene, ids) = proof_scene();
+        let mut sim = SceneSim::new(scene, ids).unwrap();
+        let mut state = vec![2u8];
+        state.extend_from_slice(&u32::MAX.to_le_bytes());
+
+        assert!(sim.load_state(&state).is_err());
     }
 }

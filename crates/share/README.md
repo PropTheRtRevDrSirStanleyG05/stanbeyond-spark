@@ -23,6 +23,10 @@ CLI.
    LAN URL for the same server). Once published, the link is the
    itch.io project page: `https://<user>.itch.io/<project>`.
 
+Reading an existing archive is bounded to 256 MiB per entry; oversized
+declared or decompressed entries return a clean ZIP error instead of
+allocating without limit.
+
 ## What the user must supply (exactly this, nothing else)
 
 | Need | Where to get it | Where it goes |

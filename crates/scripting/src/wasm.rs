@@ -77,6 +77,8 @@ use engine_core::{GameObject, Light, ObjectKind, Vec3};
 /// Generous for a mod's startup code; an infinite loop still traps
 /// instead of hanging the engine.
 pub const DEFAULT_FUEL: u64 = 200_000_000;
+/// Maximum guest-provided string accepted by a host function.
+const MAX_GUEST_STRING_BYTES: usize = 64 * 1024;
 
 /// Per-plugin store state: the shared scene (same `Arc` the Lua
 /// engine holds) plus the plugin's own WASI preview-1 context.
@@ -162,10 +164,8 @@ impl WasmEngine {
             let func = instance.get_typed_func::<(), ()>(&mut store, "on_start")?;
             func.call(&mut store, ())?;
         }
-        self.plugins.insert(
-            name.to_string(),
-            WasmPlugin { store, instance },
-        );
+        self.plugins
+            .insert(name.to_string(), WasmPlugin { store, instance });
         Ok(())
     }
 
@@ -207,10 +207,14 @@ fn read_guest_str(caller: &mut Caller<'_, WasmHost>, ptr: i32, len: i32) -> Opti
         return None;
     }
     let memory = guest_memory(caller)?;
-    let mut buf = vec![0u8; len as usize];
-    memory
-        .read(caller.as_context(), ptr as usize, &mut buf)
-        .ok()?;
+    let ptr = ptr as usize;
+    let len = len as usize;
+    let end = ptr.checked_add(len)?;
+    if len > MAX_GUEST_STRING_BYTES || end > memory.data_size(caller.as_context()) {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    memory.read(caller.as_context(), ptr, &mut buf).ok()?;
     String::from_utf8(buf).ok()
 }
 
@@ -227,7 +231,7 @@ fn write_guest_bytes(caller: &mut Caller<'_, WasmHost>, ptr: i32, bytes: &[u8]) 
 }
 
 /// Create an object the same way Lua's `create_object` does.
-/// Returns the 0-based object index, or -1 for an unknown kind.
+/// Returns the 0-based object index, or -1 for an unknown kind or exhausted IDs.
 fn host_create_object(
     shared: &Arc<Mutex<Shared>>,
     name: &str,
@@ -241,8 +245,9 @@ fn host_create_object(
         Err(_) => return -1,
     };
     let mut s = shared.lock().unwrap();
-    let id = format!("obj-{}", s.next_id);
-    s.next_id += 1;
+    let Some(id) = s.allocate_object_id() else {
+        return -1;
+    };
     let mut obj = GameObject::sprite_2d(&id, name, "");
     obj.kind = kind;
     obj.asset = None;
@@ -354,9 +359,7 @@ fn register_env_functions(linker: &mut Linker<WasmHost>) -> Result<(), ScriptErr
             };
             let mut s = caller.data().scene.lock().unwrap();
             match s.scene.objects.get_mut(index as usize) {
-                Some(obj) => {
-                    apply_property_value(obj, &key, &PropValue::Text(value)) as i32
-                }
+                Some(obj) => apply_property_value(obj, &key, &PropValue::Text(value)) as i32,
                 None => 0,
             }
         },
@@ -435,9 +438,13 @@ fn register_env_functions(linker: &mut Linker<WasmHost>) -> Result<(), ScriptErr
         },
     )?;
 
-    linker.func_wrap("env", "object_count", |caller: Caller<'_, WasmHost>| -> i32 {
-        caller.data().scene.lock().unwrap().scene.objects.len() as i32
-    })?;
+    linker.func_wrap(
+        "env",
+        "object_count",
+        |caller: Caller<'_, WasmHost>| -> i32 {
+            caller.data().scene.lock().unwrap().scene.objects.len() as i32
+        },
+    )?;
 
     linker.func_wrap(
         "env",
@@ -502,7 +509,11 @@ mod tests {
         engine.load_wasm("demo", &wasm_bytes(DEMO_WAT)).unwrap();
 
         let scene = engine.scene();
-        assert_eq!(scene.objects.len(), 2, "lua coin + wasm hero share one scene");
+        assert_eq!(
+            scene.objects.len(),
+            2,
+            "lua coin + wasm hero share one scene"
+        );
         assert_eq!(scene.objects[0].name, "coin");
         let hero = &scene.objects[1];
         assert_eq!(hero.name, "hero");
@@ -534,6 +545,23 @@ mod tests {
         assert_eq!(engine.logs(), vec!["update ran"]);
         assert!(engine.call_wasm("ticker", "no_such_fn").is_err());
         assert!(engine.call_wasm("no_such_plugin", "update").is_err());
+    }
+
+    #[test]
+    fn wasm_guest_cannot_claim_an_unbounded_string_length() {
+        let wat = r#"
+(module
+  (import "env" "log" (func $log (param i32 i32)))
+  (memory (export "memory") 1)
+  (func (export "on_start")
+    (call $log (i32.const 0) (i32.const 2147483647)))
+)
+        "#;
+        let engine = test_engine();
+        engine
+            .load_wasm("oversized-string", &wasm_bytes(wat))
+            .unwrap();
+        assert!(engine.logs().is_empty());
     }
 
     #[test]
@@ -597,13 +625,39 @@ mod tests {
     }
 
     #[test]
+    fn wasm_host_create_object_handles_exhausted_ids() {
+        let mut scene = crate::engine::empty_scene();
+        scene.objects.push(GameObject::sprite_2d(
+            &format!("obj-{}", u64::MAX),
+            "existing",
+            "",
+        ));
+        let shared = Arc::new(Mutex::new(Shared {
+            scene,
+            next_id: None,
+            logs: Vec::new(),
+            draw_commands: Vec::new(),
+            controls: input::InputMap::default(),
+        }));
+
+        assert_eq!(
+            host_create_object(&shared, "duplicate", "sprite", 0.0, 0.0, 0.0),
+            -1
+        );
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.scene.objects.len(), 1);
+        assert_eq!(shared.scene.objects[0].id, format!("obj-{}", u64::MAX));
+    }
+
+    #[test]
     fn wasm_infinite_loop_traps_on_fuel() {
         let wat = r#"(module (memory (export "memory") 1)
           (func (export "on_start") (loop $l (br $l))))"#;
         let shared = Arc::new(Mutex::new(Shared {
             scene: crate::engine::empty_scene(),
-            next_id: 1,
+            next_id: Some(1),
             logs: Vec::new(),
+            draw_commands: Vec::new(),
             controls: input::InputMap::default(),
         }));
         let mut wasm = WasmEngine::with_fuel(shared, 10_000).unwrap();

@@ -7,9 +7,9 @@
 //! are nestable (a region may list child region names, e.g. a "Town"
 //! region inside a "Valley" region). The [`RegionManager`] owns the
 //! region table. Loading and unloading a region goes through the
-//! world-streaming scheduler — read-only use of that crate's public
-//! API (`request_chunks` / `release_chunks` / `update`); the
-//! world-streaming crate was NOT modified, and no API was missing.
+//! world-streaming scheduler through owner-scoped chunk requests and
+//! `update`, so overlapping regions can release their own requests
+//! without unloading chunks another region still needs.
 //!
 //! The game and the editor load regions through the SAME function,
 //! [`load_region`] / [`unload_region`]. The editor adds only a view
@@ -25,6 +25,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 use world_streaming::{ChunkId, ChunkLoader, StreamingScheduler};
 
 /// Inclusive chunk-coordinate bounds rect of a region.
@@ -45,7 +46,12 @@ impl Bounds {
         let max_x = chunks.iter().map(|c| c.x).max().unwrap();
         let min_z = chunks.iter().map(|c| c.z).min().unwrap();
         let max_z = chunks.iter().map(|c| c.z).max().unwrap();
-        Some(Self { min_x, min_z, max_x, max_z })
+        Some(Self {
+            min_x,
+            min_z,
+            max_x,
+            max_z,
+        })
     }
 
     /// All chunks inside the rect (inclusive).
@@ -66,8 +72,13 @@ impl Bounds {
             && chunk.z <= self.max_z
     }
 
-    pub fn chunk_count(&self) -> usize {
-        ((self.max_x - self.min_x + 1) as usize) * ((self.max_z - self.min_z + 1) as usize)
+    /// Number of chunks in the inclusive rect, or `None` if it cannot fit in `usize`.
+    pub fn chunk_count(&self) -> Option<usize> {
+        let width = i64::from(self.max_x) - i64::from(self.min_x) + 1;
+        let height = i64::from(self.max_z) - i64::from(self.min_z) + 1;
+        let width = usize::try_from(width).ok()?;
+        let height = usize::try_from(height).ok()?;
+        width.checked_mul(height)
     }
 }
 
@@ -133,6 +144,7 @@ pub enum RegionError {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RegionManager {
     regions: HashMap<String, Region>,
+    active_requests: Mutex<HashMap<String, BTreeSet<ChunkId>>>,
 }
 
 impl RegionManager {
@@ -221,7 +233,15 @@ pub fn load_region(
     player_world: (f64, f64),
 ) -> Result<RegionLoadReport, RegionError> {
     let chunks = manager.region_chunks(region_name)?;
-    scheduler.request_chunks(&chunks);
+    if let Some(previous) = manager.active_requests.lock().unwrap().remove(region_name) {
+        scheduler.release_chunks_for(region_name, &previous.iter().copied().collect::<Vec<_>>());
+    }
+    scheduler.request_chunks_for(region_name, &chunks);
+    manager
+        .active_requests
+        .lock()
+        .unwrap()
+        .insert(region_name.to_string(), chunks.iter().copied().collect());
     let stats = scheduler.update(player_world, loader);
     Ok(RegionLoadReport {
         region_chunks: chunks.len(),
@@ -240,8 +260,20 @@ pub fn unload_region(
     region_name: &str,
     player_world: (f64, f64),
 ) -> Result<RegionLoadReport, RegionError> {
-    let chunks = manager.region_chunks(region_name)?;
-    scheduler.release_chunks(&chunks);
+    let current_chunks = manager
+        .regions
+        .get(region_name)
+        .map(|region| region.chunks.iter().copied().collect::<Vec<_>>());
+    let mut active_requests = manager.active_requests.lock().unwrap();
+    let saved_request = active_requests.remove(region_name);
+    let current_chunks = match (current_chunks, saved_request.is_some()) {
+        (Some(chunks), _) => chunks,
+        (None, true) => Vec::new(),
+        (None, false) => return Err(RegionError::NotFound(region_name.to_string())),
+    };
+    let chunks = saved_request.unwrap_or_else(|| current_chunks.iter().copied().collect());
+    drop(active_requests);
+    scheduler.release_chunks_for(region_name, &chunks.iter().copied().collect::<Vec<_>>());
     let stats = scheduler.update(player_world, loader);
     Ok(RegionLoadReport {
         region_chunks: chunks.len(),
@@ -384,12 +416,22 @@ mod tests {
         // Town: 2x2 chunks at (0,0)-(1,1). Valley: 3x1 at (-3,0)-(-1,0).
         m.add_region(Region::from_bounds(
             "Town",
-            Bounds { min_x: 0, min_z: 0, max_x: 1, max_z: 1 },
+            Bounds {
+                min_x: 0,
+                min_z: 0,
+                max_x: 1,
+                max_z: 1,
+            },
         ))
         .unwrap();
         m.add_region(Region::from_bounds(
             "Valley",
-            Bounds { min_x: -3, min_z: 0, max_x: -1, max_z: 0 },
+            Bounds {
+                min_x: -3,
+                min_z: 0,
+                max_x: -1,
+                max_z: 0,
+            },
         ))
         .unwrap();
         // Valley nests inside "Northlands" (parent region, no chunks
@@ -405,16 +447,48 @@ mod tests {
     fn region_bounds_derive_from_chunks() {
         let region = Region::from_bounds(
             "Rect",
-            Bounds { min_x: -2, min_z: 1, max_x: 0, max_z: 2 },
+            Bounds {
+                min_x: -2,
+                min_z: 1,
+                max_x: 0,
+                max_z: 2,
+            },
         );
         assert_eq!(region.chunk_count(), 6); // 3 cols (x -2..0) x 2 rows (z 1..2)
         assert_eq!(
             region.bounds,
-            Some(Bounds { min_x: -2, min_z: 1, max_x: 0, max_z: 2 })
+            Some(Bounds {
+                min_x: -2,
+                min_z: 1,
+                max_x: 0,
+                max_z: 2
+            })
         );
         assert!(region.contains(&ChunkId::new(-2, 2)));
         assert!(!region.contains(&ChunkId::new(1, 1)));
-        assert_eq!(region.bounds.unwrap().chunk_count(), 6);
+        assert_eq!(region.bounds.unwrap().chunk_count(), Some(6));
+    }
+
+    #[test]
+    fn bounds_chunk_count_handles_full_i32_ranges_without_panicking() {
+        let full_range = Bounds {
+            min_x: i32::MIN,
+            min_z: i32::MIN,
+            max_x: i32::MAX,
+            max_z: i32::MAX,
+        };
+        assert_eq!(full_range.chunk_count(), None);
+
+        let one_axis_full_range = Bounds {
+            min_x: i32::MIN,
+            min_z: 7,
+            max_x: i32::MAX,
+            max_z: 7,
+        };
+        assert_eq!(
+            one_axis_full_range.chunk_count(),
+            usize::try_from(1u64 << 32).ok()
+        );
     }
 
     #[test]
@@ -422,13 +496,23 @@ mod tests {
         let mut m = RegionManager::new();
         m.add_region(Region::from_bounds(
             "A",
-            Bounds { min_x: 0, min_z: 0, max_x: 0, max_z: 0 },
+            Bounds {
+                min_x: 0,
+                min_z: 0,
+                max_x: 0,
+                max_z: 0,
+            },
         ))
         .unwrap();
         assert!(matches!(
             m.add_region(Region::from_bounds(
                 "A",
-                Bounds { min_x: 1, min_z: 1, max_x: 1, max_z: 1 },
+                Bounds {
+                    min_x: 1,
+                    min_z: 1,
+                    max_x: 1,
+                    max_z: 1
+                },
             )),
             Err(RegionError::AlreadyExists(_))
         ));
@@ -440,7 +524,11 @@ mod tests {
     fn recursive_chunks_include_children_but_not_parents() {
         let m = manager_with_regions();
         let rec = m.region_chunks_recursive("Northlands").unwrap();
-        assert_eq!(rec.len(), 3, "Northlands has no own chunks, only Valley's 3");
+        assert_eq!(
+            rec.len(),
+            3,
+            "Northlands has no own chunks, only Valley's 3"
+        );
         assert!(rec.contains(&ChunkId::new(-3, 0)));
         let town = m.region_chunks_recursive("Town").unwrap();
         assert_eq!(town.len(), 4);
@@ -453,8 +541,8 @@ mod tests {
         let mut loader = loader_for(&all_chunks());
         // Player far away (chunk 5,5) with radius 0: without the region
         // request only the player's own chunk would load.
-        let report = load_region(&mut sched, &mut loader, &manager, "Town", (320.0, 320.0))
-            .unwrap();
+        let report =
+            load_region(&mut sched, &mut loader, &manager, "Town", (320.0, 320.0)).unwrap();
         assert_eq!(report.region_chunks, 4);
         assert_eq!(report.deferred, 0);
         for id in manager.region_chunks("Town").unwrap() {
@@ -462,7 +550,10 @@ mod tests {
         }
         // Exactly the 4 Town chunks + the player's own chunk are loaded.
         assert_eq!(sched.loaded_count(), 5);
-        assert!(!sched.is_loaded(&ChunkId::new(-3, 0)), "Valley must stay unloaded");
+        assert!(
+            !sched.is_loaded(&ChunkId::new(-3, 0)),
+            "Valley must stay unloaded"
+        );
     }
 
     #[test]
@@ -474,11 +565,116 @@ mod tests {
         assert_eq!(sched.loaded_count(), 5);
         unload_region(&mut sched, &mut loader, &manager, "Town", (320.0, 320.0)).unwrap();
         for id in manager.region_chunks("Town").unwrap() {
-            assert!(!sched.is_loaded(&id), "Town chunk {id} still loaded after unload");
+            assert!(
+                !sched.is_loaded(&id),
+                "Town chunk {id} still loaded after unload"
+            );
         }
         // Only the player's own chunk remains.
         assert_eq!(sched.loaded_count(), 1);
         assert!(sched.is_loaded(&ChunkId::new(5, 5)));
+    }
+
+    #[test]
+    fn unloading_after_region_chunks_change_releases_previously_requested_chunks() {
+        let mut manager = RegionManager::new();
+        let original = ChunkId::new(0, 0);
+        let replacement = ChunkId::new(1, 0);
+        manager
+            .add_region(Region::new("Mutable", [original].into_iter().collect()))
+            .unwrap();
+        let mut sched = StreamingScheduler::new(64.0, 0, 0, Duration::from_millis(100));
+        let mut loader = loader_for(&all_chunks());
+        load_region(&mut sched, &mut loader, &manager, "Mutable", (320.0, 320.0)).unwrap();
+        assert!(sched.is_loaded(&original));
+        manager.get_mut("Mutable").unwrap().chunks = [replacement].into_iter().collect();
+        unload_region(&mut sched, &mut loader, &manager, "Mutable", (320.0, 320.0)).unwrap();
+        assert!(!sched.is_loaded(&original), "old request must be released");
+        assert!(!sched.is_loaded(&replacement));
+    }
+
+    #[test]
+    fn unloading_after_serializing_and_removing_region_releases_saved_request() {
+        let mut manager = RegionManager::new();
+        let chunk = ChunkId::new(0, 0);
+        manager
+            .add_region(Region::new("Temporary", [chunk].into_iter().collect()))
+            .unwrap();
+        let mut scheduler = StreamingScheduler::new(64.0, 0, 0, Duration::from_millis(100));
+        let mut loader = loader_for(&all_chunks());
+
+        load_region(
+            &mut scheduler,
+            &mut loader,
+            &manager,
+            "Temporary",
+            (320.0, 320.0),
+        )
+        .unwrap();
+        assert!(scheduler.is_loaded(&chunk));
+        let serialized = serde_json::to_vec(&manager).unwrap();
+        let mut manager: RegionManager = serde_json::from_slice(&serialized).unwrap();
+        assert!(manager.remove("Temporary").is_some());
+        let report = unload_region(
+            &mut scheduler,
+            &mut loader,
+            &manager,
+            "Temporary",
+            (320.0, 320.0),
+        )
+        .unwrap();
+
+        assert_eq!(report.region_chunks, 1);
+        assert!(!scheduler.is_loaded(&chunk));
+        assert_eq!(scheduler.loaded_count(), 1, "only the player chunk remains");
+    }
+
+    #[test]
+    fn repeated_load_replaces_recorded_requests_and_unload_is_idempotent() {
+        let mut manager = RegionManager::new();
+        let first = ChunkId::new(0, 0);
+        let second = ChunkId::new(1, 0);
+        manager
+            .add_region(Region::new("Mutable", [first].into_iter().collect()))
+            .unwrap();
+        let mut sched = StreamingScheduler::new(64.0, 0, 0, Duration::from_millis(100));
+        let mut loader = loader_for(&all_chunks());
+        load_region(&mut sched, &mut loader, &manager, "Mutable", (320.0, 320.0)).unwrap();
+        manager.get_mut("Mutable").unwrap().chunks = [second].into_iter().collect();
+        load_region(&mut sched, &mut loader, &manager, "Mutable", (320.0, 320.0)).unwrap();
+        unload_region(&mut sched, &mut loader, &manager, "Mutable", (320.0, 320.0)).unwrap();
+        unload_region(&mut sched, &mut loader, &manager, "Mutable", (320.0, 320.0)).unwrap();
+        assert!(!sched.is_loaded(&first));
+        assert!(!sched.is_loaded(&second));
+    }
+
+    #[test]
+    fn unloading_one_of_two_overlapping_regions_keeps_shared_chunks_loaded() {
+        let shared = ChunkId::new(0, 0);
+        let mut manager = RegionManager::new();
+        for name in ["A", "B"] {
+            manager
+                .add_region(Region::new(name, [shared].into_iter().collect()))
+                .unwrap();
+        }
+        let mut sched = StreamingScheduler::new(64.0, 0, 0, Duration::from_millis(100));
+        let mut loader = loader_for(&all_chunks());
+
+        load_region(&mut sched, &mut loader, &manager, "A", (320.0, 320.0)).unwrap();
+        load_region(&mut sched, &mut loader, &manager, "B", (320.0, 320.0)).unwrap();
+        assert!(sched.is_loaded(&shared));
+
+        unload_region(&mut sched, &mut loader, &manager, "A", (320.0, 320.0)).unwrap();
+        assert!(
+            sched.is_loaded(&shared),
+            "region B still owns the shared chunk request"
+        );
+
+        unload_region(&mut sched, &mut loader, &manager, "B", (320.0, 320.0)).unwrap();
+        assert!(
+            !sched.is_loaded(&shared),
+            "shared chunk unloads after both regions release it"
+        );
     }
 
     /// Game and editor load/unload through the SAME function: run the
@@ -503,7 +699,10 @@ mod tests {
         view.load_region_in_editor(&mut sched, &mut loader, &manager, "Town", (320.0, 320.0))
             .unwrap();
         assert!(view.is_loaded("Town"));
-        assert!(view.is_loaded("Valley") == false, "editor view only tracks what IT loaded");
+        assert!(
+            view.is_loaded("Valley") == false,
+            "editor view only tracks what IT loaded"
+        );
         assert!(sched.is_loaded(&ChunkId::new(0, 0)));
         assert!(sched.is_loaded(&ChunkId::new(-1, 0)), "Valley stays loaded");
 
@@ -512,7 +711,10 @@ mod tests {
         view.unload_region_in_editor(&mut sched, &mut loader, &manager, "Valley", (320.0, 320.0))
             .unwrap();
         assert!(!sched.is_loaded(&ChunkId::new(-3, 0)));
-        assert!(sched.is_loaded(&ChunkId::new(0, 0)), "Town untouched by Valley unload");
+        assert!(
+            sched.is_loaded(&ChunkId::new(0, 0)),
+            "Town untouched by Valley unload"
+        );
         assert!(!view.is_loaded("Valley"));
         assert!(view.is_loaded("Town"));
     }

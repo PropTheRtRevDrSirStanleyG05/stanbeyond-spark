@@ -53,7 +53,7 @@ when the user asks for Lua.
 ## 2. Keywords (complete list — transpiler supports every one)
 
 `PRINT`, `LET`, `IF`, `THEN`, `ELSEIF`, `ELSE`, `ENDIF`, `FOR`, `TO`,
-`STEP`, `NEXT`, `WHILE`, `WEND`, `REM`, `CREATE`, `MOVE`, `SET`,
+`STEP`, `NEXT`, `WHILE`, `WEND`, `REM`, `CREATE`, `MOVE`, `DRAW`, `SET`,
 `DESTROY`, `PLAY`, `STOP`, `FUNCTION`, `ENDFUNCTION`, `RETURN`, `ON`,
 `ENDON`, `EVERY`, `ADD`, `IMPORT`, `BIND`, `UNBIND`, `RESET`, `LIST`,
 `END`.
@@ -177,6 +177,31 @@ tracing). An unknown mode is a transpiler error. `SET QUALITY`
 forces a tier; the engine still falls back gracefully when the
 hardware cannot do it — same scene, same project, no rework.
 
+## Script-generated 2D overlay commands
+
+Top-level `DRAW RECT x, y, width, height, r, g, b, a` emits a filled
+screen-space rectangle; `DRAW CIRCLE x, y, radius, r, g, b, a` emits a
+filled circle centered at `(x, y)`; `DRAW LINE x1, y1, x2, y2, width,
+r, g, b, a` emits a straight stroke; and `DRAW BEZIER x0, y0, c1x, c1y,
+c2x, c2y, x3, y3, width, r, g, b, a` emits a cubic Bézier stroke. These
+map to Lua's `draw_rect`, `draw_circle`, `draw_line`, and
+`draw_cubic_bezier` exactly. Coordinates are top-left-origin pixels,
+bounded to ±65,536; rectangle dimensions are positive with right/bottom
+edges within the bound; circle radius is positive and its full bounds stay
+within ±65,536; stroke widths are 0.1–4,096 pixels; and linear RGBA
+components must be finite in `[0, 1]`.
+The shared buffer accepts at most 128 commands per engine.
+These commands are transient output, not scene objects, and are only
+accepted outside `ON ... ENDON` event blocks. Successful script-panel
+runs transfer the output to the editor; the Android frame renderer
+consumes it in command-emission order across rectangles, circles, lines,
+and curves, below opaque UI chrome, and only in the 2D/3D viewport panels.
+The desktop GPUI viewport tabs also show the same commands in a clipped
+320×160 shapes-only preview, not as scene geometry. The Android renderer
+approximates circles with cubic curves and cubic strokes with bounded
+filled outlines to preserve mixed-command order. This is not a per-frame
+gameplay callback.
+
 ## 8. Event rows — every When/If/Do row has a Basic equivalent
 
 An editor event row `When on_collision / If is_visible / Do add_score`
@@ -193,15 +218,28 @@ ENDON
 
 Event triggers: `ON START`, `ON COLLISION "a", "b"`, `ON KEY "Space"`,
 `ON CLICK "obj"`, `EVERY FRAME`. Conditions: `VISIBLE "obj"`,
-`SCORE > n`, `ALWAYS`. Actions: `ADD SCORE n`, `PLAY SOUND "file"`,
+`SCORE > n`, `ALWAYS`. Actions: `ADD SCORE n`, `PLAY SOUND "name"`,
 `MOVE "obj", x, y`, `DESTROY "obj"`, `SET "obj", "key", value`.
 
 Rules: one `IF` condition per block (no `ELSE`, no nested `IF`);
 without an `IF` the condition is `ALWAYS`. Only the five actions
 above may appear inside a block. `ON COLLISION` records the pair as
-its trigger argument (`"Player,Coin"`). `PLAY SOUND` registers the
-sound as an event action — there is no audio system in v0.1, so a
-top-level `PLAY SOUND` outside an event block is an error.
+its trigger argument (`"Player,Coin"`). A top-level `PLAY SOUND`
+outside an event block is an error. The optional native `native-audio`
+PlaySession route handles only enabled `ON START` / `ALWAYS` / `PLAY
+SOUND` rows whose argument is one of the built-in preset names
+`"jump"`, `"coin"`, `"explosion"`, or `"hit"`:
+
+```basic
+ON START
+  PLAY SOUND "coin"
+ENDON
+```
+
+File paths and other triggers (including collision rows) are still
+registered as event data but are not played by this limited route; the
+default `PlaySession::new` remains headless. This is the same shared
+event-row capability that Lua reaches with `add_event_row`.
 
 ## 9. 2D example — collect the coins
 

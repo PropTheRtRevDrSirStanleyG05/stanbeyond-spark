@@ -90,8 +90,16 @@ anywhere yet — the GitHub step is separate.
   no objects drawn until the renderer surface path is wired into
   `web.rs`); no browser load run in this VM.
 - **Item 12:** `apply_balance_suggestion` unwired.
-  **Item 35:** no video decoder. **Item 40:** soft-body is a
-  translation-only approximation. Debugger edge cases open.
+  **Item 12:** desktop apply controls are wired; Android chat review
+  controls remain open. **Item 35:** native FFmpeg CLI decoding, a
+  timestamp-synchronized playback session, and fullscreen renderer upload
+  are implemented and tested with a generated MP4; system `ffmpeg`/`ffprobe`
+  are not bundled. Editor-driven playback, audio, and Android/Web decoder
+  integration remain open. **Item 40:** custom Neo-Hookean FEM and
+  Rapier contact coupling are implemented; the legacy `SoftBlob` remains
+  approximate. Convex and star-shaped shells are supported, as are non-star
+  volumes with an explicit conforming convex-cell decomposition; arbitrary
+  automatic PLC tetrahedralization remains open. Debugger edge cases open.
   **GLB signed URLs expire ~24 h.** FBX positive test still open.
 - **.deb / AppImage:** only verified `--help` under xvfb here;
   install + editor launch on a real Linux desktop is untested.

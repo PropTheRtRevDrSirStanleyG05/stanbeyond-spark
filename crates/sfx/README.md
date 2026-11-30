@@ -2,9 +2,9 @@
 
 Pure-Rust sample synthesis: oscillator + envelope + pitch slide +
 deterministic noise, rendering to PCM samples and 16-bit mono WAV
-bytes. **No external audio dependencies, no audio device needed.**
-Playback on a real device is the editor/app's job (feed the WAV/PCM
-to the platform audio backend); this crate is the sound *source*.
+bytes. The default build stays headless and does not need an audio device.
+An opt-in native `kira-output` feature adds live playback of generated or
+existing mono PCM through Kira/CPAL.
 
 ## What is real
 
@@ -43,17 +43,47 @@ to the platform audio backend); this crate is the sound *source*.
 | Clip indicator | `Mixer::last_clipped` after each `mix(n)` call |
 | Project storage | `SfxParams` / `Mixer` / `Voice` are all serde JSON |
 
+## Optional live output
+
+- Enable with `cargo test -p sfx --features kira-output` or by enabling the
+  `kira-output` Cargo feature in a native application. `KiraAudioOutput::new`
+  opens the default device; `play_sfx` renders and plays a preset/parameter
+  set, while `play_pcm` plays an existing mono `f32` buffer. Both playback
+  methods return Kira handles for pause, stop, volume, and panning control.
+- The feature is disabled by default, native-only, and uses Kira 0.12.6 with
+  its default features disabled. Kira file decoders (including Symphonia)
+  are not enabled, so this first slice adds device output, not asset decoding
+  or streaming. On Linux, building the CPAL backend requires ALSA development
+  headers (for example, the platform's `libasound2-dev` package).
+- The app's separate `native-audio` feature forwards to `kira-output` and
+  exposes `PlaySession::new_with_native_audio`. It plays enabled
+  `on_start` / `always` / `play_sound` rows only when `action_arg` is exactly
+  one built-in preset name (`jump`, `coin`, `explosion`, or `hit`). The normal
+  `PlaySession::new` stays headless.
+- The editor's `native-audio-preview` feature adds Jump / Coin / Explosion / Hit
+  preview buttons to the GPUI viewport panel; the app's `native-audio` feature
+  forwards to it. The editor opens and retains the native output manager only
+  after the first preview click. This is an explicit SFX preview seam, not
+  general gameplay audio routing or a general event dispatcher.
+- File paths such as `sounds/coin.wav`, other event triggers/conditions,
+  asset decoding and streaming are intentionally not interpreted by this
+  first route; Kira's decoder features remain disabled. The controls and native
+  feature can be compile-tested without a device, but audible physical-device
+  output and Android support have not been verified in the cloud test
+  environment.
+
 ## Honest limits
 
-- No live audio output: this crate renders samples/WAV only. The app
-  must hand the PCM to a platform backend (rodio/cpal/wgpu-audio is
-  the app-wiring worker's choice, not this crate's).
 - No streaming/looping voices yet: a `Voice` plays once to the end.
 - No filters (low-pass etc.): explosion rumble is shaped by the
   envelope + noise mix only.
 - No MP3/OGG: WAV only, by design (no deps, lossless, universal).
+- No WASM/browser output path from this adapter; target support must be
+  validated separately before claiming mobile or web parity.
 
 ## Tests
 
-`cargo test -p sfx` — 17 tests (synth 6, presets 3, mixer 5, wav 3),
-all headless and deterministic.
+`cargo test -p sfx` — 28 tests, headless and deterministic.
+`cargo test -p sfx --features kira-output` — 30 tests, including the two
+PCM-to-Kira conversion/sanitization tests. These prove buffer preparation,
+not audible physical-device playback.

@@ -520,8 +520,7 @@ mod tests {
             "only {} doc examples found — extraction is broken or docs lost blocks",
             results.len()
         );
-        let failed: Vec<&DocExampleResult> =
-            results.iter().filter(|r| !r.passed).collect();
+        let failed: Vec<&DocExampleResult> = results.iter().filter(|r| !r.passed).collect();
         assert!(
             failed.is_empty(),
             "{} doc example(s) failed:\n{}",
@@ -548,12 +547,21 @@ mod tests {
         // real source). See rust-plugin-api.md "What the v0.1 Rust
         // check proves".
         const CHECKED: &[(&str, &str)] = &[
-            ("stanbeyond_register", "docs/examples/dll-plugin-skeleton/src/lib.rs"),
-            ("stanbeyond_plugin_name", "docs/examples/dll-plugin-skeleton/src/lib.rs"),
+            (
+                "stanbeyond_register",
+                "docs/examples/dll-plugin-skeleton/src/lib.rs",
+            ),
+            (
+                "stanbeyond_plugin_name",
+                "docs/examples/dll-plugin-skeleton/src/lib.rs",
+            ),
             ("ModManifest", "crates/engine-core/src/mods.rs"),
             ("ModSource", "crates/engine-core/src/mods.rs"),
             ("ModRegistry", "crates/engine-core/src/mods.rs"),
-            ("engine_version_compatible", "crates/engine-core/src/mods.rs"),
+            (
+                "engine_version_compatible",
+                "crates/engine-core/src/mods.rs",
+            ),
             ("JsonMod", "crates/engine-core/src/mods.rs"),
             ("ModPack", "crates/engine-core/src/mods.rs"),
             ("install_pack", "crates/engine-core/src/mods.rs"),
@@ -587,10 +595,9 @@ mod tests {
         for page in all_pages() {
             for block in extract_code_blocks_in(page.id, page.content, "json") {
                 json_count += 1;
-                let v: serde_json::Value = serde_json::from_str(&block.code)
-                    .unwrap_or_else(|e| {
-                        panic!("json block in {}:{} is invalid: {}", page.id, block.line, e)
-                    });
+                let v: serde_json::Value = serde_json::from_str(&block.code).unwrap_or_else(|e| {
+                    panic!("json block in {}:{} is invalid: {}", page.id, block.line, e)
+                });
                 // The manifest example in rust-plugin-api.md must
                 // validate as a real ModManifest.
                 if page.id == "rust-plugin-api" {
@@ -607,10 +614,7 @@ mod tests {
     #[test]
     fn json_mod_example_loads_through_engine_core() {
         // The full JSON mod in modding.md must load as a real JsonMod.
-        let page = all_pages()
-            .into_iter()
-            .find(|p| p.id == "modding")
-            .unwrap();
+        let page = all_pages().into_iter().find(|p| p.id == "modding").unwrap();
         let blocks = extract_code_blocks_in(page.id, page.content, "json");
         assert!(!blocks.is_empty());
         let m = engine_core::mods::JsonMod::from_json(&blocks[0].code)
@@ -628,10 +632,7 @@ mod tests {
             serde_json::from_str(&workspace_file("quests/first-game.json"))
                 .expect("first-game.json must parse");
         let steps = quest["steps"].as_array().expect("quest steps");
-        let ids: Vec<&str> = steps
-            .iter()
-            .filter_map(|s| s["id"].as_str())
-            .collect();
+        let ids: Vec<&str> = steps.iter().filter_map(|s| s["id"].as_str()).collect();
         for want in ["ground", "hero", "coin", "score-event", "play-test"] {
             assert!(ids.contains(&want), "quest is missing step `{}`", want);
         }

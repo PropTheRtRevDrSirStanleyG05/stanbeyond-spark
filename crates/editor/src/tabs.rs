@@ -191,10 +191,7 @@ pub struct RagExampleSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GlbValidation {
     /// Bytes passed `validate_glb_bytes`.
-    Valid {
-        version: u32,
-        total_length: usize,
-    },
+    Valid { version: u32, total_length: usize },
     /// Validation failed (or export never ran): human reason.
     Invalid(String),
 }
@@ -349,13 +346,19 @@ mod tests {
         assert_eq!(tabs.modeling.selected_hit().unwrap().title, "Goblin");
         tabs.switch_to(EditorTab::Viewport2d);
         assert_eq!(tabs.active, EditorTab::Viewport2d);
-        assert_eq!((tabs.viewport_2d.pan_x, tabs.viewport_2d.pan_y), (10.0, -5.0));
+        assert_eq!(
+            (tabs.viewport_2d.pan_x, tabs.viewport_2d.pan_y),
+            (10.0, -5.0)
+        );
         assert!((tabs.viewport_2d.zoom - 1.25).abs() < 1e-6);
         assert_eq!(tabs.active_selection(), Some("obj-coin"));
         // And the other tabs' state survived the round trip.
         assert_eq!(tabs.viewport_3d.yaw_deg, 75.0);
         assert!((tabs.viewport_3d.distance - 8.0).abs() < 1e-6);
-        assert_eq!(tabs.viewport_3d.selected_object.as_deref(), Some("obj-tree"));
+        assert_eq!(
+            tabs.viewport_3d.selected_object.as_deref(),
+            Some("obj-tree")
+        );
         assert_eq!(tabs.modeling.results.len(), 1);
     }
 

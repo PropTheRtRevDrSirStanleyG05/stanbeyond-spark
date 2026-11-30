@@ -32,6 +32,12 @@ pub enum ApplyOutcome {
 /// Mutates the scene for one accepted suggestion.
 pub trait SuggestionApplier {
     fn apply(&self, suggestion: &BalancingSuggestion) -> Result<ApplyOutcome, String>;
+
+    /// Capture the live physics mass used by the Health durability
+    /// proxy. Other appliers may not have a scene-backed value.
+    fn capture_health_proxy_mass_kg(&self, _target_id: &str) -> Result<Option<f32>, String> {
+        Ok(None)
+    }
 }
 
 /// [`SuggestionApplier`] over a live [`mcp_server::SharedState`].
@@ -50,21 +56,63 @@ impl McpApplier {
     pub fn new(state: mcp_server::SharedState) -> Self {
         Self { state }
     }
+
+    fn current_mass_kg(&self, target_id: &str) -> Result<Option<f32>, String> {
+        let scene = mcp_call(&self.state, "read_scene", json!({}))?;
+        let objects = scene
+            .get("scene")
+            .and_then(|scene| scene.get("objects"))
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| "read_scene response did not contain an objects array".to_string())?;
+        let Some(object) = objects
+            .iter()
+            .find(|object| object.get("id").and_then(serde_json::Value::as_str) == Some(target_id))
+        else {
+            return Ok(None);
+        };
+        let mass = object
+            .get("physics")
+            .and_then(|physics| physics.get("mass_kg"))
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| format!("target '{target_id}' has no readable physics.mass_kg"))?
+            as f32;
+        if !mass.is_finite() {
+            return Err(format!(
+                "target '{target_id}' has a non-finite physics.mass_kg"
+            ));
+        }
+        Ok(Some(mass))
+    }
 }
 
 impl SuggestionApplier for McpApplier {
+    fn capture_health_proxy_mass_kg(&self, target_id: &str) -> Result<Option<f32>, String> {
+        self.current_mass_kg(target_id)
+    }
+
     fn apply(&self, suggestion: &BalancingSuggestion) -> Result<ApplyOutcome, String> {
+        crate::suggest::validate_suggestion_values(suggestion)?;
         match suggestion.kind {
             TweakKind::Health => {
+                let expected_mass_kg = suggestion.expected_mass_kg.ok_or_else(|| {
+                    "health suggestion is missing its live mass baseline; rerun AI balance before applying".to_string()
+                })?;
+                if !expected_mass_kg.is_finite() {
+                    return Err("health suggestion mass baseline must be finite".to_string());
+                }
                 mcp_call(
                     &self.state,
                     "set_physics",
-                    json!({ "id": suggestion.target_id, "mass_kg": suggestion.after }),
+                    json!({
+                        "id": suggestion.target_id,
+                        "mass_kg": suggestion.after,
+                        "expected_mass_kg": expected_mass_kg,
+                    }),
                 )?;
                 Ok(ApplyOutcome::Applied {
                     tool: "set_physics".to_string(),
                     property: "mass_kg".to_string(),
-                    before: suggestion.before,
+                    before: expected_mass_kg,
                     after: suggestion.after,
                 })
             }
@@ -92,8 +140,7 @@ impl InMemoryApplier {
     }
 
     pub fn calls(&self) -> usize {
-        self.calls
-            .load(std::sync::atomic::Ordering::SeqCst)
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn get(&self, target_id: &str, kind: TweakKind) -> Option<f32> {
@@ -114,8 +161,7 @@ impl InMemoryApplier {
 
 impl SuggestionApplier for InMemoryApplier {
     fn apply(&self, suggestion: &BalancingSuggestion) -> Result<ApplyOutcome, String> {
-        self.calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.values.lock().unwrap().insert(
             (suggestion.target_id.clone(), suggestion.kind),
             suggestion.after,
@@ -141,6 +187,7 @@ mod tests {
             kind: TweakKind::Health,
             before: 100.0,
             after,
+            expected_mass_kg: Some(1.0),
             rationale: "too hard".to_string(),
             accepted: true,
             mcp_mapping: Some("set_physics mass_kg".to_string()),
@@ -163,7 +210,7 @@ mod tests {
             ApplyOutcome::Applied {
                 tool: "set_physics".to_string(),
                 property: "mass_kg".to_string(),
-                before: 100.0,
+                before: 1.0,
                 after: 80.0,
             }
         );
@@ -173,6 +220,57 @@ mod tests {
             obj["physics"]["mass_kg"].as_f64(),
             Some(80.0),
             "the right property changed in the real scene: {obj}"
+        );
+    }
+
+    #[test]
+    fn mcp_applier_rejects_invalid_health_without_mutating_mass() {
+        let state = mcp_server::EngineState::new_shared();
+        mcp_call(
+            &state,
+            "create_object",
+            json!({"id": "obj-goblin", "name": "Goblin", "kind": "sprite_2d", "position": [0, 0, 0]}),
+        )
+        .unwrap();
+        let applier = McpApplier::new(state.clone());
+
+        for after in [0.0, -5.0, 10_001.0] {
+            let err = applier.apply(&health_suggestion(after)).unwrap_err();
+            assert!(err.contains("health after value"), "got: {err}");
+        }
+
+        let scene = mcp_call(&state, "read_scene", json!({})).unwrap();
+        assert_eq!(
+            scene["scene"]["objects"][0]["physics"]["mass_kg"].as_f64(),
+            Some(1.0),
+            "an invalid suggestion must not change mass"
+        );
+    }
+
+    #[test]
+    fn mcp_applier_refuses_stale_health_mass_without_mutating_current_value() {
+        let state = mcp_server::EngineState::new_shared();
+        mcp_call(
+            &state,
+            "create_object",
+            json!({"id": "obj-goblin", "name": "Goblin", "kind": "sprite_2d", "position": [0, 0, 0]}),
+        )
+        .unwrap();
+        mcp_call(
+            &state,
+            "set_physics",
+            json!({"id": "obj-goblin", "mass_kg": 5.0}),
+        )
+        .unwrap();
+
+        let applier = McpApplier::new(state.clone());
+        let error = applier.apply(&health_suggestion(80.0)).unwrap_err();
+        assert!(error.contains("stale"), "got: {error}");
+        let scene = mcp_call(&state, "read_scene", json!({})).unwrap();
+        assert_eq!(
+            scene["scene"]["objects"][0]["physics"]["mass_kg"].as_f64(),
+            Some(5.0),
+            "stale suggestions must preserve the newer mass"
         );
     }
 
@@ -195,8 +293,15 @@ mod tests {
         );
         let scene = mcp_call(&state, "read_scene", json!({})).unwrap();
         let obj = &scene["scene"]["objects"][0];
-        assert_eq!(obj["physics"]["mass_kg"].as_f64(), Some(1.0), "mass untouched: {obj}");
-        assert!(obj["physics"].get("speed").is_none(), "no speed field invented: {obj}");
+        assert_eq!(
+            obj["physics"]["mass_kg"].as_f64(),
+            Some(1.0),
+            "mass untouched: {obj}"
+        );
+        assert!(
+            obj["physics"].get("speed").is_none(),
+            "no speed field invented: {obj}"
+        );
     }
 
     #[test]
@@ -206,7 +311,10 @@ mod tests {
         let mut s = health_suggestion(0.8);
         s.kind = TweakKind::SpawnRate;
         let out = applier.apply(&s).unwrap();
-        assert!(matches!(out, ApplyOutcome::NotAddressable { .. }), "{out:?}");
+        assert!(
+            matches!(out, ApplyOutcome::NotAddressable { .. }),
+            "{out:?}"
+        );
     }
 
     #[test]

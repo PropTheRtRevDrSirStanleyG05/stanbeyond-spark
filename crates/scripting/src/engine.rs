@@ -36,21 +36,31 @@
 //!                                     -- the number of actions
 //! get_bindings(action)                -- table of input labels, or nil
 //! print(...) / log(...)               -- captured into the engine log (not stdout)
+//! draw_circle(x, y, radius, r, g, b, a) -- filled screen-space circle
 //! ```
 //!
 //! Object arguments take an id (`"obj-1"`) OR a name (`"Player"`):
 //! id wins, then the first object with that name. Names should be
 //! unique; a duplicate name resolves to the first match.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use crate::wasm::WasmEngine;
-use engine_core::{EventRow, GameObject, Light, LightType, ObjectKind, QualityMode, Scene, Shape, Vec3};
+use engine_core::{
+    EventRow, GameObject, Light, LightType, ObjectKind, QualityMode, Scene, Shape, Vec3,
+};
 use input::{BindingProfile, InputCode, InputMap};
-#[cfg(not(target_arch = "wasm32"))]
-use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Value, VmState};
+#[cfg(not(target_family = "wasm"))]
+use mlua::{
+    DebugEvent, Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Value, VmState,
+};
+#[cfg(not(target_family = "wasm"))]
+use std::cell::Cell;
 use std::cell::RefCell;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::draw::ScriptDrawCommand;
 use crate::ScriptError;
 
 /// Mutable state shared between Rust, Lua and Wasm. `Arc<Mutex<..>>`
@@ -60,10 +70,20 @@ use crate::ScriptError;
 /// Lua closures share the scene.)
 pub(crate) struct Shared {
     pub(crate) scene: Scene,
-    pub(crate) next_id: u64,
+    pub(crate) next_id: Option<u64>,
     pub(crate) logs: Vec<String>,
+    /// Bounded renderer-independent commands emitted by Lua or Basic.
+    pub(crate) draw_commands: Vec<ScriptDrawCommand>,
     /// The active control-binding profile (edited by BIND etc.).
     pub(crate) controls: InputMap,
+}
+
+impl Shared {
+    pub(crate) fn allocate_object_id(&mut self) -> Option<String> {
+        let next = self.next_id?;
+        self.next_id = next.checked_add(1);
+        Some(format!("obj-{next}"))
+    }
 }
 
 /// The eight actions scripts may bind. Exactly the names from
@@ -78,6 +98,16 @@ pub(crate) const KNOWN_ACTIONS: [&str; 8] = [
     "attack",
     "pause",
 ];
+
+/// Per-entry-point budget for Lua VM instructions, shared by Lua and Basic.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const LUA_INSTRUCTION_BUDGET: usize = 5_000_000;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const LUA_HOOK_INTERVAL: u32 = 1_000;
+#[cfg(not(target_family = "wasm"))]
+const LUA_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const DEBUG_LIBRARY_REGISTRY_KEY: &str = "stanbeyond_spark_private_debug_library";
 
 /// Parse a lighting quality mode name (case-insensitive, `_` and
 /// spaces ignored): `AUTO`, `RASTER`, `RAYTRACED`, `PATHTRACING`
@@ -181,13 +211,15 @@ fn find_object_mut<'a>(scene: &'a mut Scene, id_or_name: &str) -> Option<&'a mut
 /// pure Rust and still runs.
 pub struct ScriptEngine {
     /// Native only: the mlua state. Absent on wasm32.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) lua: Lua,
     state: Arc<Mutex<Shared>>,
     /// Native-only: the wasmtime plugin runtime. Absent on wasm32
     /// (see `load_wasm`).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     wasm: RefCell<WasmEngine>,
+    #[cfg(not(target_family = "wasm"))]
+    trace_enabled: Cell<bool>,
     pub(crate) debug: RefCell<Option<crate::debugger::ActiveDebug>>,
 }
 
@@ -203,14 +235,20 @@ pub(crate) fn parse_kind(kind: &str) -> Result<ObjectKind, ScriptError> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn value_to_string(v: &Value) -> String {
     match v {
         Value::Nil => "nil".to_string(),
         Value::Boolean(b) => b.to_string(),
         Value::Integer(i) => i.to_string(),
         Value::Number(n) => {
-            if n.fract() == 0.0 && n.is_finite() {
+            // Float-to-int casts saturate outside the integer range, so only
+            // use integer formatting when the value is representable.
+            if n.fract() == 0.0
+                && n.is_finite()
+                && *n >= i64::MIN as f64
+                && *n < 9_223_372_036_854_775_808.0
+            {
                 format!("{}", *n as i64)
             } else {
                 n.to_string()
@@ -239,6 +277,16 @@ pub(crate) fn empty_scene() -> Scene {
     scene
 }
 
+fn next_object_id(scene: &Scene) -> Option<u64> {
+    scene
+        .objects
+        .iter()
+        .filter_map(|object| object.id.strip_prefix("obj-")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+}
+
 impl ScriptEngine {
     /// Create a new engine with an empty scene named "Main".
     pub fn new() -> Result<Self, ScriptError> {
@@ -247,37 +295,52 @@ impl ScriptEngine {
 
     /// Create a new engine operating on the given scene.
     pub fn with_scene(scene: Scene) -> Result<Self, ScriptError> {
-        // Native only: build the mlua state (ALL_SAFE plus the debug
-        // library: the step-through debugger reads locals / the call
-        // stack from a suspended coroutine with `debug.getlocal` /
-        // `debug.getinfo`, and mlua's safe `Lua::new()` deliberately
-        // leaves `debug` unloaded. This also makes `debug.*`
-        // callable from user scripts — acceptable: scripts are the
-        // user's own code, the sandbox boundary is the Wasm runtime,
-        // not Lua.
-        // SAFETY: only the debug library is added to the safe set;
-        // no FFI or other unsafe library is loaded.
+        // Native only: keep the safe libraries except package/require
+        // and coroutine, which would otherwise expose debug or allow
+        // threads to bypass per-thread instruction hooks, and io/os,
+        // which expose filesystem and process access. The debugger needs
+        // Lua's debug library, but it is kept in the registry and removed
+        // from the script-visible globals.
+        // SAFETY: debug is the only unsafe library loaded; scripts cannot
+        // access it, and no FFI or other unsafe library is loaded.
         // On wasm32 there is no Lua state at all (no libc for the
         // vendored C sources); the engine still owns scene/logs.
-        #[cfg(not(target_arch = "wasm32"))]
-        let lua = unsafe { Lua::unsafe_new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::default()) };
+        #[cfg(not(target_family = "wasm"))]
+        let lua = {
+            let stdlibs =
+                (StdLib::ALL_SAFE ^ StdLib::PACKAGE ^ StdLib::COROUTINE ^ StdLib::IO ^ StdLib::OS)
+                    | StdLib::DEBUG;
+            let lua = unsafe { Lua::unsafe_new_with(stdlibs, LuaOptions::default()) };
+            let debug_library: Table = lua.globals().get("debug")?;
+            lua.set_named_registry_value(DEBUG_LIBRARY_REGISTRY_KEY, debug_library)?;
+            let globals = lua.globals();
+            globals.set("debug", Value::Nil)?;
+            globals.set("dofile", Value::Nil)?;
+            globals.set("loadfile", Value::Nil)?;
+            lua.set_memory_limit(LUA_MEMORY_LIMIT_BYTES)?;
+            lua
+        };
+        let next_id = next_object_id(&scene);
         let state = Arc::new(Mutex::new(Shared {
             scene,
-            next_id: 1,
+            next_id,
             logs: Vec::new(),
+            draw_commands: Vec::new(),
             controls: InputMap::default(),
         }));
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let wasm = RefCell::new(WasmEngine::new(state.clone())?);
         let engine = Self {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             lua,
             state,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             wasm,
+            #[cfg(not(target_family = "wasm"))]
+            trace_enabled: Cell::new(false),
             debug: RefCell::new(None),
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         engine.register_globals()?;
         Ok(engine)
     }
@@ -292,43 +355,43 @@ impl ScriptEngine {
     /// [`ScriptError::WasmUnavailable`]: the engine itself is the
     /// wasm module there, so there is no wasmtime host runtime.
     /// Lua / Basic scripts are unaffected.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn load_wasm(&self, name: &str, bytes: &[u8]) -> Result<(), ScriptError> {
         self.wasm.borrow_mut().load(name, bytes)
     }
 
     /// wasm32 stub: Wasm plugins cannot run inside the wasm module.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     pub fn load_wasm(&self, _name: &str, _bytes: &[u8]) -> Result<(), ScriptError> {
         Err(ScriptError::WasmUnavailable)
     }
 
     /// Call a no-argument exported function of a loaded Wasm plugin.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn call_wasm(&self, module: &str, func: &str) -> Result<(), ScriptError> {
         self.wasm.borrow_mut().call(module, func)
     }
 
     /// wasm32 stub: no plugins are ever loaded (see `load_wasm`).
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     pub fn call_wasm(&self, _module: &str, _func: &str) -> Result<(), ScriptError> {
         Err(ScriptError::WasmUnavailable)
     }
 
     /// Names of the currently loaded Wasm plugins.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn wasm_plugin_names(&self) -> Vec<String> {
         self.wasm.borrow().plugin_names()
     }
 
     /// wasm32 stub: always empty — no plugins can load.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     pub fn wasm_plugin_names(&self) -> Vec<String> {
         Vec::new()
     }
 
     /// Native only: registers the Lua globals. Absent on wasm32.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn register_globals(&self) -> Result<(), ScriptError> {
         let globals = self.lua.globals();
 
@@ -337,16 +400,22 @@ impl ScriptEngine {
         let create_object = self.lua.create_function(
             move |_, (name, kind, x, y, z): (String, String, f64, f64, f64)| {
                 let kind = parse_kind(&kind).map_err(mlua::Error::external)?;
+                let position = finite_vec3(x, y, z).ok_or_else(|| {
+                    mlua::Error::RuntimeError(
+                        "coordinates must be finite representable f32 values".to_string(),
+                    )
+                })?;
                 let mut s = st.lock().unwrap();
-                let id = format!("obj-{}", s.next_id);
-                s.next_id += 1;
+                let id = s.allocate_object_id().ok_or_else(|| {
+                    mlua::Error::RuntimeError("object ID space exhausted".to_string())
+                })?;
                 // Build from the sprite constructor so new GameObject
                 // fields (light, material, ...) always get sane
                 // defaults even as engine-core grows.
                 let mut obj = GameObject::sprite_2d(&id, &name, "");
                 obj.kind = kind;
                 obj.asset = None;
-                obj.position = Vec3::new(x as f32, y as f32, z as f32);
+                obj.position = position;
                 // Sprites keep the conventional 2D plane.
                 if kind == ObjectKind::Sprite2d {
                     obj.position.z = 0.0;
@@ -362,57 +431,62 @@ impl ScriptEngine {
 
         // move_object(id_or_name, x, y, z) -> bool
         let st = self.state.clone();
-        let move_object = self.lua.create_function(
-            move |_, (id, x, y, z): (String, f64, f64, f64)| {
-                let mut s = st.lock().unwrap();
-                match find_object_mut(&mut s.scene, &id) {
-                    Some(obj) => {
-                        obj.position = Vec3::new(x as f32, y as f32, z as f32);
-                        Ok(true)
+        let move_object =
+            self.lua
+                .create_function(move |_, (id, x, y, z): (String, f64, f64, f64)| {
+                    let position = finite_vec3(x, y, z).ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                            "coordinates must be finite representable f32 values".to_string(),
+                        )
+                    })?;
+                    let mut s = st.lock().unwrap();
+                    match find_object_mut(&mut s.scene, &id) {
+                        Some(obj) => {
+                            obj.position = position;
+                            Ok(true)
+                        }
+                        None => {
+                            s.logs
+                                .push(format!("move_object: unknown object id `{}`", id));
+                            Ok(false)
+                        }
                     }
-                    None => {
-                        s.logs
-                            .push(format!("move_object: unknown object id `{}`", id));
-                        Ok(false)
-                    }
-                }
-            },
-        )?;
+                })?;
         globals.set("move_object", move_object)?;
 
         // set_property(id_or_name, key, value) -> bool
         let st = self.state.clone();
-        let set_property = self.lua.create_function(
-            move |lua, (id, key, value): (String, String, Value)| {
-                let mut s = st.lock().unwrap();
-                let Some(obj) = find_object_mut(&mut s.scene, &id) else {
-                    s.logs
-                        .push(format!("set_property: unknown object id `{}`", id));
-                    return Ok(false);
-                };
-                let ok = apply_property(lua, obj, &key, &value)?;
-                if !ok {
-                    s.logs.push(format!(
-                        "set_property: unknown key `{}` for object `{}`",
-                        key, id
-                    ));
-                }
-                Ok(ok)
-            },
-        )?;
+        let set_property =
+            self.lua
+                .create_function(move |lua, (id, key, value): (String, String, Value)| {
+                    let mut s = st.lock().unwrap();
+                    let Some(obj) = find_object_mut(&mut s.scene, &id) else {
+                        s.logs
+                            .push(format!("set_property: unknown object id `{}`", id));
+                        return Ok(false);
+                    };
+                    let ok = apply_property(lua, obj, &key, &value)?;
+                    if !ok {
+                        s.logs.push(format!(
+                            "set_property: unknown key `{}` for object `{}`",
+                            key, id
+                        ));
+                    }
+                    Ok(ok)
+                })?;
         globals.set("set_property", set_property)?;
 
         // get_property(id_or_name, key) -> value | nil
         let st = self.state.clone();
-        let get_property = self.lua.create_function(
-            move |lua, (id, key): (String, String)| {
+        let get_property = self
+            .lua
+            .create_function(move |lua, (id, key): (String, String)| {
                 let s = st.lock().unwrap();
                 let Some(obj) = find_object(&s.scene, &id) else {
                     return Ok(Value::Nil);
                 };
                 read_property(lua, obj, &key)
-            },
-        )?;
+            })?;
         globals.set("get_property", get_property)?;
 
         // destroy_object(id_or_name) -> bool
@@ -448,15 +522,7 @@ impl ScriptEngine {
         let st = self.state.clone();
         let add_event_row = self.lua.create_function(
             move |_,
-                  (
-                when,
-                condition,
-                action,
-                when_arg,
-                condition_arg,
-                target,
-                arg,
-            ): (
+                  (when, condition, action, when_arg, condition_arg, target, arg): (
                 String,
                 String,
                 String,
@@ -479,9 +545,9 @@ impl ScriptEngine {
 
         // event_count() -> number
         let st = self.state.clone();
-        let event_count = self.lua.create_function(move |_, ()| {
-            Ok(st.lock().unwrap().scene.events.len() as u64)
-        })?;
+        let event_count = self
+            .lua
+            .create_function(move |_, ()| Ok(st.lock().unwrap().scene.events.len() as u64))?;
         globals.set("event_count", event_count)?;
 
         // import_glb(path, name?) -> id | nil. v0.1 import =
@@ -489,36 +555,39 @@ impl ScriptEngine {
         // NOT parse or validate the GLB — that lives in the importers
         // crate. The name defaults to the file stem.
         let st = self.state.clone();
-        let import_glb = self.lua.create_function(
-            move |_, (path, name): (String, Option<String>)| {
-                if path.trim().is_empty() {
-                    st.lock().unwrap().logs.push(
-                        "import_glb: empty path".to_string(),
-                    );
-                    return Ok(None);
-                }
-                let name = match name {
-                    Some(n) if !n.trim().is_empty() => n,
-                    _ => {
-                        let file = path.rsplit(['/', '\\']).next().unwrap_or(&path);
-                        let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
-                        if stem.is_empty() {
-                            "model".to_string()
-                        } else {
-                            stem.to_string()
-                        }
+        let import_glb =
+            self.lua
+                .create_function(move |_, (path, name): (String, Option<String>)| {
+                    if path.trim().is_empty() {
+                        st.lock()
+                            .unwrap()
+                            .logs
+                            .push("import_glb: empty path".to_string());
+                        return Ok(None);
                     }
-                };
-                let mut s = st.lock().unwrap();
-                let id = format!("obj-{}", s.next_id);
-                s.next_id += 1;
-                let obj = GameObject::model_3d(&id, &name, &path);
-                s.scene.objects.push(obj);
-                s.logs
-                    .push(format!("imported GLB {} as {}", path, name));
-                Ok(Some(id))
-            },
-        )?;
+                    let name = match name {
+                        Some(n) if !n.trim().is_empty() => n,
+                        _ => {
+                            let file = path.rsplit(['/', '\\']).next().unwrap_or(&path);
+                            let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+                            if stem.is_empty() {
+                                "model".to_string()
+                            } else {
+                                stem.to_string()
+                            }
+                        }
+                    };
+                    let mut s = st.lock().unwrap();
+                    let Some(id) = s.allocate_object_id() else {
+                        s.logs
+                            .push("import_glb: object ID space exhausted".to_string());
+                        return Ok(None);
+                    };
+                    let obj = GameObject::model_3d(&id, &name, &path);
+                    s.scene.objects.push(obj);
+                    s.logs.push(format!("imported GLB {} as {}", path, name));
+                    Ok(Some(id))
+                })?;
         globals.set("import_glb", import_glb)?;
 
         // set_quality(mode) -> bool; get_quality() -> string.
@@ -549,45 +618,47 @@ impl ScriptEngine {
         // bind_control(action, input) -> bool — remap (replaces all
         // bindings for the action). Unknown actions are rejected.
         let st = self.state.clone();
-        let bind_control = self.lua.create_function(move |_, (action, input): (String, String)| {
-            let mut s = st.lock().unwrap();
-            let action = action.to_ascii_lowercase();
-            if !KNOWN_ACTIONS.contains(&action.as_str()) {
-                s.logs.push(format!(
-                    "bind_control: unknown action `{}` (expected one of {})",
-                    action,
-                    KNOWN_ACTIONS.join(", ")
-                ));
-                return Ok(false);
-            }
-            s.controls
-                .active_mut()
-                .remap(&action, parse_input_code(&input));
-            Ok(true)
-        })?;
+        let bind_control =
+            self.lua
+                .create_function(move |_, (action, input): (String, String)| {
+                    let mut s = st.lock().unwrap();
+                    let action = action.to_ascii_lowercase();
+                    if !KNOWN_ACTIONS.contains(&action.as_str()) {
+                        s.logs.push(format!(
+                            "bind_control: unknown action `{}` (expected one of {})",
+                            action,
+                            KNOWN_ACTIONS.join(", ")
+                        ));
+                        return Ok(false);
+                    }
+                    s.controls
+                        .active_mut()
+                        .remap(&action, parse_input_code(&input));
+                    Ok(true)
+                })?;
         globals.set("bind_control", bind_control)?;
 
         // bind_control_add(action, input) -> bool — keep the old
         // bindings, add one more.
         let st = self.state.clone();
-        let bind_control_add = self.lua.create_function(
-            move |_, (action, input): (String, String)| {
-                let mut s = st.lock().unwrap();
-                let action = action.to_ascii_lowercase();
-                if !KNOWN_ACTIONS.contains(&action.as_str()) {
-                    s.logs.push(format!(
-                        "bind_control_add: unknown action `{}` (expected one of {})",
-                        action,
-                        KNOWN_ACTIONS.join(", ")
-                    ));
-                    return Ok(false);
-                }
-                s.controls
-                    .active_mut()
-                    .add_binding(&action, parse_input_code(&input));
-                Ok(true)
-            },
-        )?;
+        let bind_control_add =
+            self.lua
+                .create_function(move |_, (action, input): (String, String)| {
+                    let mut s = st.lock().unwrap();
+                    let action = action.to_ascii_lowercase();
+                    if !KNOWN_ACTIONS.contains(&action.as_str()) {
+                        s.logs.push(format!(
+                            "bind_control_add: unknown action `{}` (expected one of {})",
+                            action,
+                            KNOWN_ACTIONS.join(", ")
+                        ));
+                        return Ok(false);
+                    }
+                    s.controls
+                        .active_mut()
+                        .add_binding(&action, parse_input_code(&input));
+                    Ok(true)
+                })?;
         globals.set("bind_control_add", bind_control_add)?;
 
         // unbind_control(action) -> bool — remove all its bindings.
@@ -670,9 +741,9 @@ impl ScriptEngine {
 
         // object_count() -> number
         let st = self.state.clone();
-        let object_count = self.lua.create_function(move |_, ()| {
-            Ok(st.lock().unwrap().scene.objects.len() as u64)
-        })?;
+        let object_count = self
+            .lua
+            .create_function(move |_, ()| Ok(st.lock().unwrap().scene.objects.len() as u64))?;
         globals.set("object_count", object_count)?;
 
         // print(...) / log(...) -> captured into the engine log.
@@ -685,19 +756,184 @@ impl ScriptEngine {
         globals.set("print", print_fn.clone())?;
         globals.set("log", print_fn)?;
 
+        // draw_rect(x, y, width, height, r, g, b, a) -> true.
+        // These validated screen-space commands are consumed by a frame host;
+        // the scripting crate deliberately has no renderer dependency.
+        let st = self.state.clone();
+        let draw_rect =
+            self.lua.create_function(
+                move |_,
+                      (x, y, width, height, r, g, b, a): (
+                    f64,
+                    f64,
+                    f64,
+                    f64,
+                    f64,
+                    f64,
+                    f64,
+                    f64,
+                )| {
+                    let command = ScriptDrawCommand::rect([x, y, width, height, r, g, b, a])
+                        .map_err(|message| mlua::Error::RuntimeError(message.to_string()))?;
+                    let mut state = st.lock().unwrap();
+                    if state.draw_commands.len() >= crate::draw::MAX_SCRIPT_DRAW_COMMANDS {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "script draw-command limit reached ({})",
+                            crate::draw::MAX_SCRIPT_DRAW_COMMANDS
+                        )));
+                    }
+                    state.draw_commands.push(command);
+                    Ok(true)
+                },
+            )?;
+        globals.set("draw_rect", draw_rect)?;
+
+        // draw_circle(x, y, radius, r, g, b, a) -> true.
+        let st = self.state.clone();
+        let draw_circle = self.lua.create_function(
+            move |_, (x, y, radius, r, g, b, a): (f64, f64, f64, f64, f64, f64, f64)| {
+                let command = ScriptDrawCommand::circle([x, y, radius, r, g, b, a])
+                    .map_err(|message| mlua::Error::RuntimeError(message.to_string()))?;
+                let mut state = st.lock().unwrap();
+                if state.draw_commands.len() >= crate::draw::MAX_SCRIPT_DRAW_COMMANDS {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "script draw-command limit reached ({})",
+                        crate::draw::MAX_SCRIPT_DRAW_COMMANDS
+                    )));
+                }
+                state.draw_commands.push(command);
+                Ok(true)
+            },
+        )?;
+        globals.set("draw_circle", draw_circle)?;
+
+        // draw_line(x1, y1, x2, y2, width, r, g, b, a) -> true.
+        let st = self.state.clone();
+        let draw_line = self.lua.create_function(
+            move |_,
+                  (x1, y1, x2, y2, width, r, g, b, a): (
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+            )| {
+                let command = ScriptDrawCommand::line([x1, y1, x2, y2, width, r, g, b, a])
+                    .map_err(|message| mlua::Error::RuntimeError(message.to_string()))?;
+                let mut state = st.lock().unwrap();
+                if state.draw_commands.len() >= crate::draw::MAX_SCRIPT_DRAW_COMMANDS {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "script draw-command limit reached ({})",
+                        crate::draw::MAX_SCRIPT_DRAW_COMMANDS
+                    )));
+                }
+                state.draw_commands.push(command);
+                Ok(true)
+            },
+        )?;
+        globals.set("draw_line", draw_line)?;
+
+        // draw_cubic_bezier(x0, y0, c1x, c1y, c2x, c2y, x3, y3,
+        //                   width, r, g, b, a) -> true.
+        let st = self.state.clone();
+        let draw_cubic_bezier = self.lua.create_function(
+            move |_,
+                  (x0, y0, c1x, c1y, c2x, c2y, x3, y3, width, r, g, b, a): (
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+            )| {
+                let command = ScriptDrawCommand::cubic_bezier([
+                    x0, y0, c1x, c1y, c2x, c2y, x3, y3, width, r, g, b, a,
+                ])
+                .map_err(|message| mlua::Error::RuntimeError(message.to_string()))?;
+                let mut state = st.lock().unwrap();
+                if state.draw_commands.len() >= crate::draw::MAX_SCRIPT_DRAW_COMMANDS {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "script draw-command limit reached ({})",
+                        crate::draw::MAX_SCRIPT_DRAW_COMMANDS
+                    )));
+                }
+                state.draw_commands.push(command);
+                Ok(true)
+            },
+        )?;
+        globals.set("draw_cubic_bezier", draw_cubic_bezier)?;
+
         Ok(())
     }
 
-    /// Load and run a Lua chunk (defines functions, runs top-level code).
+    /// Run one Lua chunk under the shared Lua/Basic instruction budget.
+    /// Functions it defines are subject to the same limit when called
+    /// through the engine's bounded entry points.
     /// Native only — on wasm32 see the stub below.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn load_source(&self, source: &str) -> Result<(), ScriptError> {
-        self.lua.load(source).exec()?;
+        self.with_execution_budget(|| self.lua.load(source).exec())?;
         Ok(())
+    }
+
+    /// Run a Lua operation with a fresh VM-instruction budget. Hooks
+    /// also preserve optional line tracing, so tracing cannot disable
+    /// the execution limit.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn with_execution_budget<T>(
+        &self,
+        execute: impl FnOnce() -> mlua::Result<T>,
+    ) -> mlua::Result<T> {
+        let remaining = Arc::new(AtomicUsize::new(LUA_INSTRUCTION_BUDGET));
+        let hook_budget = remaining.clone();
+        let trace = self.trace_enabled.get();
+        let trace_state = self.state.clone();
+        let mut triggers = HookTriggers::new().every_nth_instruction(LUA_HOOK_INTERVAL);
+        if trace {
+            triggers = triggers.every_line();
+        }
+        self.lua.set_hook(triggers, move |_lua, debug| {
+            match debug.event() {
+                DebugEvent::Count => {
+                    if hook_budget.fetch_sub(LUA_HOOK_INTERVAL as usize, Ordering::Relaxed)
+                        <= LUA_HOOK_INTERVAL as usize
+                    {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "script instruction budget exceeded ({LUA_INSTRUCTION_BUDGET} VM instructions)"
+                        )));
+                    }
+                }
+                DebugEvent::Line if trace => {
+                    if let Some(line) = debug.current_line() {
+                        trace_state
+                            .lock()
+                            .unwrap()
+                            .logs
+                            .push(format!("trace: line {line}"));
+                    }
+                }
+                _ => {}
+            }
+            Ok(VmState::Continue)
+        })?;
+        let result = execute();
+        self.lua.remove_hook();
+        result
     }
 
     /// wasm32 stub: Lua cannot run (no libc for vendored Lua).
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     pub fn load_source(&self, _source: &str) -> Result<(), ScriptError> {
         Err(ScriptError::LuaUnavailable)
     }
@@ -720,77 +956,80 @@ impl ScriptEngine {
         self.load_source(&lua)
     }
 
-    /// Enable the v0.1 line trace: an mlua every-line hook
-    /// ([`HookTriggers::EVERY_LINE`]) that appends one
-    /// `trace: line N` entry to the engine log per executed Lua line.
-    /// See `LUA-API.md` §12. Verbose by design (a loop body logs
-    /// once per iteration) — use on small scripts, not a full game
-    /// loop. This is a trace, not a debugger: it cannot pause, step
-    /// or inspect variables. Call [`disable_trace`](Self::disable_trace)
-    /// to remove it.
+    /// Enable line tracing for subsequent Lua execution: the bounded
+    /// execution hook also appends one `trace: line N` entry to the
+    /// engine log per executed Lua line. See `LUA-API.md` §12. Verbose
+    /// by design (a loop body logs once per iteration) — use it on
+    /// small scripts. This trace cannot pause, step or inspect
+    /// variables, and it does not replace the instruction budget.
     ///
     /// Native only — on wasm32 see the stub below.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn enable_trace(&self) -> Result<(), ScriptError> {
-        let st = self.state.clone();
-        self.lua.set_hook(HookTriggers::EVERY_LINE, move |_lua, debug| {
-            if let Some(line) = debug.current_line() {
-                st.lock().unwrap().logs.push(format!("trace: line {}", line));
-            }
-            Ok(VmState::Continue)
-        })?;
+        self.trace_enabled.set(true);
         Ok(())
     }
 
-    /// Remove a line trace previously installed by
-    /// [`enable_trace`](Self::enable_trace). A no-op when no trace
-    /// is installed.
+    /// Disable line tracing previously enabled by
+    /// [`enable_trace`](Self::enable_trace). A no-op when tracing is
+    /// already off.
     ///
     /// Native only — on wasm32 see the stub below.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn disable_trace(&self) {
-        self.lua.remove_hook();
+        self.trace_enabled.set(false);
     }
 
     /// wasm32 stub: no trace can be installed without Lua.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     pub fn enable_trace(&self) -> Result<(), ScriptError> {
         Err(ScriptError::LuaUnavailable)
     }
 
     /// wasm32 stub: no-op (no trace exists).
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     pub fn disable_trace(&self) {}
 
     /// Evaluate a Lua expression and return its value.
     /// Native only: absent on wasm32 (no `mlua::Value` there).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn eval(&self, expr: &str) -> Result<Value, ScriptError> {
-        Ok(self.lua.load(expr).eval()?)
+        Ok(self.with_execution_budget(|| self.lua.load(expr).eval())?)
     }
 
     /// Call a global Lua function with no arguments.
     /// Native only: absent on wasm32.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn call(&self, name: &str) -> Result<Value, ScriptError> {
         self.call_function::<(), Value>(name, ())
     }
 
     /// Call a global Lua function with arguments, returning its result.
     /// Native only: absent on wasm32.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn call_function<A, R>(&self, name: &str, args: A) -> Result<R, ScriptError>
     where
         A: mlua::IntoLuaMulti,
         R: mlua::FromLuaMulti,
     {
         let f: Function = self.lua.globals().get(name)?;
-        Ok(f.call(args)?)
+        Ok(self.with_execution_budget(|| f.call(args))?)
     }
 
     /// The current scene (a clone; Lua keeps mutating the live one).
     pub fn scene(&self) -> Scene {
         self.state.lock().unwrap().scene.clone()
+    }
+    /// Renderer-independent commands emitted since this engine was created.
+    /// Hosts should treat the result as transient frame output.
+    pub fn draw_commands(&self) -> Vec<ScriptDrawCommand> {
+        self.state.lock().unwrap().draw_commands.clone()
+    }
+
+    /// Take renderer-independent commands emitted since the previous drain.
+    /// Hosts can use this to commit only the output of a successful script.
+    pub fn take_draw_commands(&self) -> Vec<ScriptDrawCommand> {
+        std::mem::take(&mut self.state.lock().unwrap().draw_commands)
     }
 
     /// The active control-binding profile (a clone).
@@ -800,7 +1039,9 @@ impl ScriptEngine {
 
     /// Replace the scene the engine operates on.
     pub fn set_scene(&self, scene: Scene) {
-        self.state.lock().unwrap().scene = scene;
+        let mut state = self.state.lock().unwrap();
+        state.next_id = next_object_id(&scene);
+        state.scene = scene;
     }
 
     /// Lines captured by Lua `print` / `log`, plus engine warnings.
@@ -832,7 +1073,7 @@ pub(crate) enum PropValue {
 
 impl PropValue {
     /// Native only: mlua values do not exist on wasm32.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn from_lua(value: &Value) -> Option<Self> {
         match value {
             Value::Number(n) => Some(PropValue::Number(*n)),
@@ -852,7 +1093,16 @@ fn prop_text(v: &PropValue) -> Option<&str> {
     }
 }
 
-/// Parse `"r, g, b"` (three floats) into a colour array.
+fn finite_f32(value: f64) -> Option<f32> {
+    let narrowed = value as f32;
+    narrowed.is_finite().then_some(narrowed)
+}
+
+fn finite_vec3(x: f64, y: f64, z: f64) -> Option<Vec3> {
+    Some(Vec3::new(finite_f32(x)?, finite_f32(y)?, finite_f32(z)?))
+}
+
+/// Parse "r, g, b" (three floats) into a colour array.
 fn parse_rgb(text: &str) -> Option<[f32; 3]> {
     let parts: Vec<&str> = text.split(',').collect();
     if parts.len() != 3 {
@@ -860,7 +1110,11 @@ fn parse_rgb(text: &str) -> Option<[f32; 3]> {
     }
     let mut out = [0.0f32; 3];
     for (i, p) in parts.iter().enumerate() {
-        out[i] = p.trim().parse::<f32>().ok()?;
+        let component = p.trim().parse::<f32>().ok()?;
+        if !component.is_finite() {
+            return None;
+        }
+        out[i] = component;
     }
     Some(out)
 }
@@ -937,7 +1191,7 @@ fn ensure_light(obj: &mut GameObject) -> &mut Light {
 pub(crate) fn apply_property_value(obj: &mut GameObject, key: &str, value: &PropValue) -> bool {
     let num = |v: &PropValue| -> Option<f32> {
         match v {
-            PropValue::Number(n) => Some(*n as f32),
+            PropValue::Number(n) => finite_f32(*n),
             _ => None,
         }
     };
@@ -976,18 +1230,10 @@ pub(crate) fn apply_property_value(obj: &mut GameObject, key: &str, value: &Prop
         // --- physics (`SET PHYSICS`) ---
         "mass" | "mass_kg" => num(value).map(|n| obj.physics.mass_kg = n).is_some(),
         "friction" => num(value).map(|n| obj.physics.friction = n).is_some(),
-        "bounce" | "restitution" => {
-            num(value).map(|n| obj.physics.restitution = n).is_some()
-        }
-        "gravity" | "gravity_scale" => {
-            num(value).map(|n| obj.physics.gravity_scale = n).is_some()
-        }
-        "physics_enabled" | "enabled" => {
-            flag(value).map(|b| obj.physics.enabled = b).is_some()
-        }
-        "is_static" | "static" => {
-            flag(value).map(|b| obj.physics.is_static = b).is_some()
-        }
+        "bounce" | "restitution" => num(value).map(|n| obj.physics.restitution = n).is_some(),
+        "gravity" | "gravity_scale" => num(value).map(|n| obj.physics.gravity_scale = n).is_some(),
+        "physics_enabled" | "enabled" => flag(value).map(|b| obj.physics.enabled = b).is_some(),
+        "is_static" | "static" => flag(value).map(|b| obj.physics.is_static = b).is_some(),
         "ccd" => flag(value).map(|b| obj.physics.ccd = b).is_some(),
         "shape" => match text(value).and_then(parse_shape) {
             Some(s) => {
@@ -1004,11 +1250,13 @@ pub(crate) fn apply_property_value(obj: &mut GameObject, key: &str, value: &Prop
             }
             None => false,
         },
-        "intensity" => num(value).map(|n| ensure_light(obj).intensity = n).is_some(),
+        "intensity" => num(value)
+            .map(|n| ensure_light(obj).intensity = n)
+            .is_some(),
         "range" => num(value).map(|n| ensure_light(obj).range = n).is_some(),
-        "angle" | "angle_deg" => {
-            num(value).map(|n| ensure_light(obj).angle_deg = n).is_some()
-        }
+        "angle" | "angle_deg" => num(value)
+            .map(|n| ensure_light(obj).angle_deg = n)
+            .is_some(),
         "shadows" => flag(value).map(|b| ensure_light(obj).shadows = b).is_some(),
         "light_colour" | "light_color" => match text(value).and_then(parse_rgb) {
             Some(rgb) => {
@@ -1031,9 +1279,9 @@ pub(crate) fn apply_property_value(obj: &mut GameObject, key: &str, value: &Prop
         // --- material (`SET MATERIAL`) ---
         "metallic" => num(value).map(|n| obj.material.metallic = n).is_some(),
         "roughness" => num(value).map(|n| obj.material.roughness = n).is_some(),
-        "emissive_strength" | "emissive" => {
-            num(value).map(|n| obj.material.emissive_strength = n).is_some()
-        }
+        "emissive_strength" | "emissive" => num(value)
+            .map(|n| obj.material.emissive_strength = n)
+            .is_some(),
         "base_colour" | "base_color" => match text(value).and_then(parse_rgb) {
             Some(rgb) => {
                 obj.material.base_colour = rgb;
@@ -1084,14 +1332,14 @@ pub(crate) fn read_property_value(obj: &GameObject, key: &str) -> Option<PropVal
         "ccd" => PropValue::Bool(obj.physics.ccd),
         "shape" => PropValue::Text(shape_name(obj.physics.shape).to_string()),
         // Light (nil when the object has no light).
-        "light_type" | "type" => PropValue::Text(light_type_name(obj.light.as_ref()?.light_type).to_string()),
+        "light_type" | "type" => {
+            PropValue::Text(light_type_name(obj.light.as_ref()?.light_type).to_string())
+        }
         "intensity" => PropValue::Number(obj.light.as_ref()?.intensity as f64),
         "range" => PropValue::Number(obj.light.as_ref()?.range as f64),
         "angle" | "angle_deg" => PropValue::Number(obj.light.as_ref()?.angle_deg as f64),
         "shadows" => PropValue::Bool(obj.light.as_ref()?.shadows),
-        "light_colour" | "light_color" => {
-            PropValue::Text(fmt_rgb(obj.light.as_ref()?.colour))
-        }
+        "light_colour" | "light_color" => PropValue::Text(fmt_rgb(obj.light.as_ref()?.colour)),
         "colour" | "color" => PropValue::Text(fmt_rgb(match &obj.light {
             Some(l) => l.colour,
             None => obj.material.base_colour,
@@ -1110,7 +1358,7 @@ pub(crate) fn read_property_value(obj: &GameObject, key: &str) -> Option<PropVal
 /// Apply one property write from Lua. Returns Ok(false) for an
 /// unknown key or a value of the wrong type.
 /// Native only: absent on wasm32.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn apply_property(
     _lua: &Lua,
     obj: &mut GameObject,
@@ -1125,7 +1373,7 @@ fn apply_property(
 
 /// Read one property. Unknown keys return nil.
 /// Native only: absent on wasm32.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn read_property(lua: &Lua, obj: &GameObject, key: &str) -> Result<Value, mlua::Error> {
     Ok(match read_property_value(obj, key) {
         Some(PropValue::Number(n)) => Value::Number(n),
@@ -1135,10 +1383,82 @@ fn read_property(lua: &Lua, obj: &GameObject, key: &str) -> Result<Value, mlua::
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use crate::basic::transpile;
+
+    fn scene_with_object(id: &str, name: &str) -> Scene {
+        let mut scene = empty_scene();
+        scene.objects.push(GameObject::sprite_2d(id, name, ""));
+        scene
+    }
+
+    fn assert_created_object_is_resolvable_and_mutable(engine: &ScriptEngine, expected_id: &str) {
+        let created_id: String = engine
+            .call_function("create_object", ("new", "sprite", 0.0, 0.0, 0.0))
+            .unwrap();
+        assert_eq!(created_id, expected_id);
+        let found_id: Option<String> = engine.call_function("find_object", ("new",)).unwrap();
+        assert_eq!(found_id.as_deref(), Some(expected_id));
+        let moved: bool = engine
+            .call_function("move_object", (expected_id, 3.0, 4.0, 0.0))
+            .unwrap();
+        assert!(moved);
+        let object = engine
+            .scene()
+            .objects
+            .into_iter()
+            .find(|object| object.id == expected_id)
+            .unwrap();
+        assert_eq!(object.name, "new");
+        assert_eq!(object.position, Vec3::new(3.0, 4.0, 0.0));
+    }
+
+    #[test]
+    fn with_scene_allocates_after_existing_object_ids() {
+        let engine = ScriptEngine::with_scene(scene_with_object("obj-1", "existing")).unwrap();
+        assert_created_object_is_resolvable_and_mutable(&engine, "obj-2");
+    }
+
+    #[test]
+    fn set_scene_resets_allocator_after_existing_object_ids() {
+        let engine = ScriptEngine::new().unwrap();
+        engine.set_scene(scene_with_object("obj-4", "existing"));
+        assert_created_object_is_resolvable_and_mutable(&engine, "obj-5");
+    }
+
+    #[test]
+    fn exhausted_object_ids_never_duplicate_or_overflow() {
+        let before_last = format!("obj-{}", u64::MAX - 1);
+        let engine = ScriptEngine::with_scene(scene_with_object(&before_last, "existing")).unwrap();
+        let last_id: String = engine
+            .call_function("create_object", ("last", "sprite", 0.0, 0.0, 0.0))
+            .unwrap();
+        assert_eq!(last_id, format!("obj-{}", u64::MAX));
+        assert!(engine
+            .call_function::<_, String>("create_object", ("extra", "sprite", 0.0, 0.0, 0.0))
+            .is_err());
+        assert_eq!(engine.scene().objects.len(), 2);
+
+        let max_id = format!("obj-{}", u64::MAX);
+        let exhausted = ScriptEngine::with_scene(scene_with_object(&max_id, "existing")).unwrap();
+        assert!(exhausted
+            .call_function::<_, String>("create_object", ("duplicate", "sprite", 0.0, 0.0, 0.0))
+            .is_err());
+        let imported: Option<String> = exhausted
+            .call_function("import_glb", ("models/new.glb", None::<String>))
+            .unwrap();
+        assert_eq!(imported, None);
+        assert_eq!(exhausted.scene().objects.len(), 1);
+
+        let reset = ScriptEngine::new().unwrap();
+        reset.set_scene(scene_with_object(&max_id, "existing"));
+        assert!(reset
+            .call_function::<_, String>("create_object", ("duplicate", "sprite", 0.0, 0.0, 0.0))
+            .is_err());
+        assert_eq!(reset.scene().objects.len(), 1);
+    }
 
     #[test]
     fn create_and_move_object_via_lua() {
@@ -1158,6 +1478,76 @@ mod tests {
         assert_eq!(obj.name, "hero");
         assert_eq!(obj.kind, ObjectKind::Sprite2d);
         assert_eq!(obj.position, Vec3::new(10.0, 20.0, 0.0));
+    }
+
+    #[test]
+    fn non_finite_object_coordinates_are_rejected_before_mutation() {
+        let engine = ScriptEngine::new().unwrap();
+        let invalid = [
+            (f64::NAN, 0.0, 0.0),
+            (0.0, f64::INFINITY, 0.0),
+            (0.0, 0.0, f64::NEG_INFINITY),
+            (f64::MAX, 0.0, 0.0),
+        ];
+
+        for &(x, y, z) in &invalid {
+            assert!(engine
+                .call_function::<_, String>("create_object", ("bad", "sprite", x, y, z))
+                .is_err());
+        }
+        assert!(engine.scene().objects.is_empty());
+
+        let created: String = engine
+            .call_function("create_object", ("good", "sprite", 0.0, 0.0, 0.0))
+            .unwrap();
+        assert_eq!(created, "obj-1", "rejected creates must not consume IDs");
+        let before = engine.scene().objects[0].position;
+        for &(x, y, z) in &invalid {
+            assert!(engine
+                .call_function::<_, bool>("move_object", (created.as_str(), x, y, z))
+                .is_err());
+            assert_eq!(engine.scene().objects[0].position, before);
+        }
+    }
+
+    #[test]
+    fn non_finite_numeric_property_values_are_rejected_without_mutation() {
+        let mut object = GameObject::sprite_2d("obj-1", "test", "");
+        let initial_mass = object.physics.mass_kg;
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+            assert!(!apply_property_value(
+                &mut object,
+                "x",
+                &PropValue::Number(value)
+            ));
+            assert_eq!(object.position.x, 0.0);
+            assert!(!apply_property_value(
+                &mut object,
+                "mass",
+                &PropValue::Number(value)
+            ));
+            assert_eq!(object.physics.mass_kg, initial_mass);
+        }
+
+        let engine = ScriptEngine::new().unwrap();
+        engine
+            .call_function::<_, String>("create_object", ("test", "sprite", 0.0, 0.0, 0.0))
+            .unwrap();
+        for value in [f64::NAN, f64::INFINITY, f64::MAX] {
+            let accepted: bool = engine
+                .call_function("set_property", ("obj-1", "x", value))
+                .unwrap();
+            assert!(!accepted);
+            assert_eq!(engine.scene().objects[0].position.x, 0.0);
+        }
+    }
+
+    #[test]
+    fn rgb_parser_rejects_non_finite_components() {
+        assert_eq!(parse_rgb("0.1, 0.2, 0.3"), Some([0.1, 0.2, 0.3]));
+        for colour in ["NaN, 0, 0", "inf, 0, 0", "0, -inf, 0", "1e100, 0, 0"] {
+            assert_eq!(parse_rgb(colour), None, "accepted {colour}");
+        }
     }
 
     #[test]
@@ -1187,7 +1577,9 @@ mod tests {
             .call_function("get_property", ("obj-1", "visible"))
             .unwrap();
         assert!(!visible);
-        let x: f64 = engine.call_function("get_property", ("obj-1", "x")).unwrap();
+        let x: f64 = engine
+            .call_function("get_property", ("obj-1", "x"))
+            .unwrap();
         assert_eq!(x, 0.0);
     }
 
@@ -1235,6 +1627,12 @@ mod tests {
             .load_source(r#"print("hello", 42, true) log("second line")"#)
             .unwrap();
         assert_eq!(engine.logs(), vec!["hello\t42\ttrue", "second line"]);
+    }
+    #[test]
+    fn lua_print_does_not_saturate_large_integral_float() {
+        let engine = ScriptEngine::new().unwrap();
+        engine.load_source("print(1e20)").unwrap();
+        assert_eq!(engine.logs(), vec!["100000000000000000000"]);
     }
 
     #[test]
@@ -1336,13 +1734,9 @@ ENDIF
         assert!(player.visible);
         assert_eq!(player.asset.as_deref(), Some("sprites/player.png"));
         // find_object returns the id for a name, nil for unknown.
-        let id: Option<String> = engine
-            .call_function("find_object", ("Player",))
-            .unwrap();
+        let id: Option<String> = engine.call_function("find_object", ("Player",)).unwrap();
         assert_eq!(id.as_deref(), Some(player.id.as_str()));
-        let missing: Option<String> = engine
-            .call_function("find_object", ("Nope",))
-            .unwrap();
+        let missing: Option<String> = engine.call_function("find_object", ("Nope",)).unwrap();
         assert_eq!(missing, None);
     }
 
@@ -1414,7 +1808,10 @@ ENDIF
         assert_eq!(row.action, "add_score");
         assert_eq!(row.action_arg.as_deref(), Some("10"));
         assert_eq!(scene.events[1].action, "play_sound");
-        assert_eq!(scene.events[1].action_arg.as_deref(), Some("sounds/coin.wav"));
+        assert_eq!(
+            scene.events[1].action_arg.as_deref(),
+            Some("sounds/coin.wav")
+        );
         assert_eq!(scene.events[2].action, "destroy_object");
         assert_eq!(scene.events[2].action_target.as_deref(), Some("Coin"));
         // No IF -> condition is "always".
@@ -1433,8 +1830,16 @@ ENDIF
         .unwrap();
         engine.load_source(&lua).unwrap();
         let scene = engine.scene();
-        assert_eq!(scene.objects.len(), 2, "coin destroyed, two models imported");
-        let dragon = scene.objects.iter().find(|o| o.name == "Dragon Boss").unwrap();
+        assert_eq!(
+            scene.objects.len(),
+            2,
+            "coin destroyed, two models imported"
+        );
+        let dragon = scene
+            .objects
+            .iter()
+            .find(|o| o.name == "Dragon Boss")
+            .unwrap();
         assert_eq!(dragon.kind, ObjectKind::Model3d);
         assert_eq!(dragon.asset.as_deref(), Some("models/dragon.glb"));
         // No name given -> file stem.
@@ -1446,9 +1851,7 @@ ENDIF
             engine.logs()
         );
         // Destroying an unknown object is false + a log line, not an error.
-        let gone: bool = engine
-            .call_function("destroy_object", ("Nope",))
-            .unwrap();
+        let gone: bool = engine.call_function("destroy_object", ("Nope",)).unwrap();
         assert!(!gone);
     }
 
@@ -1471,17 +1874,13 @@ ENDIF
         let err = transpile("SET QUALITY ULTRA").unwrap_err();
         assert!(err.message.contains("ULTRA"), "got: {err}");
         // ...and at runtime through Lua (false, value unchanged).
-        let ok: bool = engine
-            .call_function("set_quality", ("ultra",))
-            .unwrap();
+        let ok: bool = engine.call_function("set_quality", ("ultra",)).unwrap();
         assert!(!ok);
         assert_eq!(
             engine.scene().lighting_quality,
             engine_core::QualityMode::FullPathTracing
         );
-        engine
-            .load_source("set_quality(\"raster\")")
-            .unwrap();
+        engine.load_source("set_quality(\"raster\")").unwrap();
         assert_eq!(
             engine.scene().lighting_quality,
             engine_core::QualityMode::Raster
@@ -1491,10 +1890,8 @@ ENDIF
     #[test]
     fn basic_functions_run() {
         let engine = ScriptEngine::new().unwrap();
-        let lua = transpile(
-            "FUNCTION add(a, b)\n  RETURN a + b\nENDFUNCTION\nPRINT add(2, 3)",
-        )
-        .unwrap();
+        let lua =
+            transpile("FUNCTION add(a, b)\n  RETURN a + b\nENDFUNCTION\nPRINT add(2, 3)").unwrap();
         engine.load_source(&lua).unwrap();
         assert_eq!(engine.logs(), vec!["5"]);
         let sum: i64 = engine.call_function("add", (40, 2)).unwrap();
@@ -1506,10 +1903,8 @@ ENDIF
         let engine = ScriptEngine::new().unwrap();
         // Defaults: jump = Space, Pad A, Touch VirtualJump.
         assert_eq!(engine.controls().bindings_for("jump").len(), 3);
-        let lua = transpile(
-            "BIND \"jump\", \"J\"\nBIND ADD \"jump\", \"Pad A\"\nUNBIND \"pause\"",
-        )
-        .unwrap();
+        let lua = transpile("BIND \"jump\", \"J\"\nBIND ADD \"jump\", \"Pad A\"\nUNBIND \"pause\"")
+            .unwrap();
         engine.load_source(&lua).unwrap();
         let profile = engine.controls();
         // Remap replaced all three defaults with J; ADD kept J and added Pad A.
@@ -1524,9 +1919,7 @@ ENDIF
         // pause was unbound entirely.
         assert!(profile.bindings_for("pause").is_empty());
         // Unknown action is rejected, honestly.
-        let ok: bool = engine
-            .call_function("bind_control", ("fly", "F"))
-            .unwrap();
+        let ok: bool = engine.call_function("bind_control", ("fly", "F")).unwrap();
         assert!(!ok);
         assert!(
             engine.logs().iter().any(|l| l.contains("unknown action")),
@@ -1560,17 +1953,23 @@ ENDIF
         let md = crate::basic_reference();
         assert!(!md.is_empty());
         assert!(md.contains("SET QUALITY"), "reference documents quality");
-        assert!(md.contains("## 12. Controls"), "reference has the controls section");
+        assert!(
+            md.contains("## 12. Controls"),
+            "reference has the controls section"
+        );
         let blocks = extract_basic_blocks(md);
         assert_eq!(
             blocks.len(),
-            11,
-            "expected 11 ```basic examples in STANBEYOND-BASIC.md, found {}",
+            12,
+            "expected 12 ```basic examples in STANBEYOND-BASIC.md, found {}",
             blocks.len()
         );
         for (i, block) in blocks.iter().enumerate() {
             let lua = transpile(block).unwrap_or_else(|e| {
-                panic!("doc example {} failed to transpile: {e}\n---\n{block}", i + 1)
+                panic!(
+                    "doc example {} failed to transpile: {e}\n---\n{block}",
+                    i + 1
+                )
             });
             let engine = ScriptEngine::new().unwrap();
             engine.load_source(&lua).unwrap_or_else(|e| {
@@ -1588,7 +1987,7 @@ ENDIF
     fn lua_api_parity_with_reference() {
         // The rule, tested: every function LUA-API.md documents exists
         // as a real Lua global at runtime, and the list is exactly
-        // the 21 globals register_globals installs.
+        // the 25 globals register_globals installs.
         let md = crate::lua_reference();
         assert!(!md.is_empty());
         let names = extract_fenced_blocks(md, "```lua-api-list");
@@ -1600,8 +1999,8 @@ ENDIF
             .collect();
         assert_eq!(
             names.len(),
-            21,
-            "expected 21 Lua globals in LUA-API.md, found {}: {:?}",
+            25,
+            "expected 25 Lua globals in LUA-API.md, found {}: {:?}",
             names.len(),
             names
         );
@@ -1617,7 +2016,7 @@ ENDIF
         // No documented name may be a near-miss of a real global the
         // doc forgot: the list above IS the full global set the doc
         // claims, so a second check runs the doc's own count.
-        assert!(md.contains("That is 21 globals."));
+        assert!(md.contains("That is 24 globals."));
     }
 
     #[test]
@@ -1650,7 +2049,10 @@ ENDIF
         assert_eq!(scene.events[0].action_arg.as_deref(), Some("10"));
         assert_eq!(scene.events[1].action, "destroy_object");
         assert!(
-            engine.logs().iter().any(|l| l.starts_with("platformer ready:")),
+            engine
+                .logs()
+                .iter()
+                .any(|l| l.starts_with("platformer ready:")),
             "logs: {:?}",
             engine.logs()
         );
@@ -1672,16 +2074,79 @@ ENDIF
         assert!(light.shadows);
         let krate = scene.objects.iter().find(|o| o.name == "Crate").unwrap();
         assert_eq!(krate.material.metallic, 0.9);
-        assert_eq!(
-            scene.lighting_quality,
-            engine_core::QualityMode::RayTraced
-        );
+        assert_eq!(scene.lighting_quality, engine_core::QualityMode::RayTraced);
         let q: String = engine.call_function("get_quality", ()).unwrap();
         assert_eq!(q, "ray_traced");
         assert!(
             engine.logs().iter().any(|l| l.starts_with("scene ready:")),
             "logs: {:?}",
             engine.logs()
+        );
+    }
+
+    #[test]
+    fn lua_and_basic_emit_identical_draw_commands_and_respect_the_limit() {
+        let lua = ScriptEngine::new().unwrap();
+        lua.run_lua(
+            "draw_rect(10, 20, 30, 40, 1, 0.5, 0, 1)\ndraw_circle(50, 60, 8, 0.2, 0.4, 0.8, 1)\ndraw_line(1, 2, 3, 4, 2, 0, 1, 0, 1)\ndraw_cubic_bezier(0, 0, 10, 0, 10, 10, 20, 10, 2, 0.5, 0.25, 1, 1)",
+        )
+        .unwrap();
+
+        let basic = ScriptEngine::new().unwrap();
+        basic
+            .run_basic(
+                "DRAW RECT 10, 20, 30, 40, 1, 0.5, 0, 1\nDRAW CIRCLE 50, 60, 8, 0.2, 0.4, 0.8, 1\nDRAW LINE 1, 2, 3, 4, 2, 0, 1, 0, 1\nDRAW BEZIER 0, 0, 10, 0, 10, 10, 20, 10, 2, 0.5, 0.25, 1, 1",
+            )
+            .unwrap();
+        assert_eq!(lua.draw_commands(), basic.draw_commands());
+        assert_eq!(lua.draw_commands().len(), 4);
+
+        let capped = ScriptEngine::new().unwrap();
+        let source = format!(
+            "for i = 1, {} do draw_rect(0, 0, 1, 1, 1, 1, 1, 1) end",
+            crate::MAX_SCRIPT_DRAW_COMMANDS + 1
+        );
+        let error = capped.run_lua(&source).unwrap_err().to_string();
+        assert!(
+            error.contains("script draw-command limit reached"),
+            "{error}"
+        );
+        assert_eq!(
+            capped.draw_commands().len(),
+            crate::MAX_SCRIPT_DRAW_COMMANDS
+        );
+
+        let curve_capped = ScriptEngine::new().unwrap();
+        let curve_source = format!(
+            "for i = 1, {} do draw_cubic_bezier(0, 0, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1) end",
+            crate::MAX_SCRIPT_DRAW_COMMANDS + 1
+        );
+        let error = curve_capped.run_lua(&curve_source).unwrap_err().to_string();
+        assert!(
+            error.contains("script draw-command limit reached"),
+            "{error}"
+        );
+        assert_eq!(
+            curve_capped.draw_commands().len(),
+            crate::MAX_SCRIPT_DRAW_COMMANDS
+        );
+
+        let circle_capped = ScriptEngine::new().unwrap();
+        let circle_source = format!(
+            "for i = 1, {} do draw_circle(0, 0, 1, 1, 1, 1, 1) end",
+            crate::MAX_SCRIPT_DRAW_COMMANDS + 1
+        );
+        let error = circle_capped
+            .run_lua(&circle_source)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("script draw-command limit reached"),
+            "{error}"
+        );
+        assert_eq!(
+            circle_capped.draw_commands().len(),
+            crate::MAX_SCRIPT_DRAW_COMMANDS
         );
     }
 
@@ -1696,9 +2161,7 @@ ENDIF
             )
             .unwrap();
         engine
-            .run_basic(
-                "LET coin = CREATE SPRITE \"coin\"\nMOVE coin, 2, 1\nPRINT \"coin ready\"",
-            )
+            .run_basic("LET coin = CREATE SPRITE \"coin\"\nMOVE coin, 2, 1\nPRINT \"coin ready\"")
             .unwrap();
         let scene = engine.scene();
         assert_eq!(scene.objects.len(), 2);
@@ -1708,10 +2171,7 @@ ENDIF
 
         // File form: the same entries through the loader (.lua runs
         // as-is, .sb transpiles — the loader is the file entry point).
-        let dir = std::env::temp_dir().join(format!(
-            "sb-lua-entry-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("sb-lua-entry-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1737,6 +2197,61 @@ ENDIF
         assert_eq!(engine.scene().objects.len(), 2);
         assert_eq!(engine.logs(), vec!["basic file ran"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lua_and_basic_infinite_loops_hit_the_instruction_budget() {
+        let engine = ScriptEngine::new().unwrap();
+        let lua_error = engine.run_lua("while true do end").unwrap_err();
+        assert!(
+            lua_error
+                .to_string()
+                .contains("instruction budget exceeded"),
+            "Lua loop should stop at the execution budget: {lua_error}"
+        );
+
+        let basic_error = engine.run_basic("WHILE TRUE\nWEND").unwrap_err();
+        assert!(
+            basic_error
+                .to_string()
+                .contains("instruction budget exceeded"),
+            "Basic loop should stop at the execution budget: {basic_error}"
+        );
+    }
+
+    #[test]
+    fn scripts_cannot_access_debug_filesystem_process_or_thread_libraries() {
+        let engine = ScriptEngine::new().unwrap();
+        engine
+            .run_lua(
+                r#"
+                assert(debug == nil)
+                assert(package == nil)
+                assert(require == nil)
+                assert(coroutine == nil)
+                assert(io == nil)
+                assert(os == nil)
+                assert(dofile == nil)
+                assert(loadfile == nil)
+                local require_ok = pcall(function() return require("debug") end)
+                local hook_ok = pcall(function() debug.sethook(function() end) end)
+                assert(not require_ok)
+                assert(not hook_ok)
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn lua_state_memory_limit_rejects_oversized_allocations() {
+        let engine = ScriptEngine::new().unwrap();
+        let error = engine
+            .run_lua("local oversized = string.rep('x', 80 * 1024 * 1024)")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("memory error"),
+            "oversized allocation should hit the Lua memory cap: {error}"
+        );
     }
 
     #[test]
@@ -1840,7 +2355,10 @@ ENDIF
                 }
             }
         }
-        assert!(current.is_none(), "unclosed ```basic fence in the reference");
+        assert!(
+            current.is_none(),
+            "unclosed ```basic fence in the reference"
+        );
         blocks
     }
 }

@@ -4,13 +4,14 @@
 //! The filter stage was already proven in isolation
 //! (`tests/interest_rollback.rs`); these tests prove the **wired**
 //! path: two live sessions, filtering ON, entity Snapshot / Delta /
-//! Despawn packets travelling as `Entity` messages (protocol v2),
+//! Despawn packets travelling as `Entity` messages (protocol v3),
 //! applied to each side's [`RemoteEntityView`](netcode::RemoteEntityView).
 //!
 //! What is proven here:
 //! * a far entity produces **zero** entity packets for that player
 //!   (it never appears in the peer's view);
-//! * a near entity flows (snapshot on entry, deltas after);
+//! * a near entity flows (snapshot on entry, ACK-gated deltas after,
+//!   plus periodic keyframes);
 //! * a boundary crossing delivers a snapshot whose state equals the
 //!   authoritative state byte for byte;
 //! * leaving delivers exactly one despawn, then silence;
@@ -32,8 +33,8 @@ use std::time::Duration;
 /// Same scripted inputs as the other proofs: player 1 is
 /// non-trivial from tick 0, so predictions of NONE are wrong from
 /// the start and late packets must roll back.
-fn scripted(tick: u32, player: usize) -> PlayerInput {
-    let phase = (tick / 15 + player as u32 * 2) % 4;
+fn scripted(tick: u64, player: usize) -> PlayerInput {
+    let phase = (tick / 15 + player as u64 * 2) % 4;
     let move_x = match phase {
         0 => 127,
         1 => 0,
@@ -41,7 +42,7 @@ fn scripted(tick: u32, player: usize) -> PlayerInput {
         _ => 64,
     };
     let mut buttons = 0;
-    if tick % 37 == (player as u32 * 11) % 37 {
+    if tick % 37 == (player as u64 * 11) % 37 {
         buttons |= BUTTON_JUMP;
     }
     PlayerInput {
@@ -59,7 +60,7 @@ const FP: f64 = 65536.0;
 /// (16 bytes) — the fields that change every tick. The tick/id tail
 /// survives deltas untouched, which is what "delta applies on top"
 /// means for this layout.
-fn npc_snapshot(id: u32, x: f64, z: f64, tick: u32) -> Vec<u8> {
+fn npc_snapshot(id: u32, x: f64, z: f64, tick: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(24);
     out.extend_from_slice(&x.to_le_bytes());
     out.extend_from_slice(&z.to_le_bytes());
@@ -75,7 +76,7 @@ fn npc_delta(x: f64, z: f64) -> Vec<u8> {
     out
 }
 
-fn npc(id: u32, x: f64, z: f64, tick: u32) -> TrackedEntity {
+fn npc(id: u32, x: f64, z: f64, tick: u64) -> TrackedEntity {
     TrackedEntity::new(id, x, z, npc_delta(x, z), npc_snapshot(id, x, z, tick))
 }
 
@@ -90,7 +91,7 @@ fn npc(id: u32, x: f64, z: f64, tick: u32) -> TrackedEntity {
 /// * id 4 — a boundary crosser: far for ticks 0..9, near for
 ///   ticks 10..19, far again from tick 20. Entry must snapshot,
 ///   exit must despawn exactly once.
-fn frame_for(tick: u32, sim: &DeterministicSim) -> EntityReplicationFrame {
+fn frame_for(tick: u64, sim: &DeterministicSim) -> EntityReplicationFrame {
     let mut entities = Vec::with_capacity(5);
     for (i, p) in sim.players.iter().enumerate() {
         let mut delta = Vec::with_capacity(8);
@@ -112,27 +113,22 @@ fn frame_for(tick: u32, sim: &DeterministicSim) -> EntityReplicationFrame {
     }
     entities.push(npc(2, 10.0, 0.0, tick));
     entities.push(npc(3, 500.0, 0.0, tick));
-    let x4 = if (10..20).contains(&tick) { 10.0 } else { 500.0 };
+    let x4 = if (10..20).contains(&tick) {
+        10.0
+    } else {
+        500.0
+    };
     entities.push(npc(4, x4, 0.0, tick));
     let positions = [
-        (
-            sim.players[0].x as f64 / FP,
-            sim.players[0].y as f64 / FP,
-        ),
-        (
-            sim.players[1].x as f64 / FP,
-            sim.players[1].y as f64 / FP,
-        ),
+        (sim.players[0].x as f64 / FP, sim.players[0].y as f64 / FP),
+        (sim.players[1].x as f64 / FP, sim.players[1].y as f64 / FP),
     ];
     EntityReplicationFrame::new(entities, positions)
 }
 
 /// Build a host + joiner pair with the entity provider set on both
 /// sides and the handshake completed (no ticks advanced yet).
-fn handshake_pair() -> (
-    NetSession<DeterministicSim>,
-    NetSession<DeterministicSim>,
-) {
+fn handshake_pair() -> (NetSession<DeterministicSim>, NetSession<DeterministicSim>) {
     let mut host = NetSession::host(DeterministicSim::new(), "127.0.0.1:0").unwrap();
     let host_addr = host.local_addr().unwrap();
     let mut join = NetSession::join(DeterministicSim::new(), host_addr).unwrap();
@@ -159,10 +155,7 @@ fn drive_pair(
     ticks: u32,
     host_delay: u32,
     join_delay: u32,
-) -> (
-    NetSession<DeterministicSim>,
-    NetSession<DeterministicSim>,
-) {
+) -> (NetSession<DeterministicSim>, NetSession<DeterministicSim>) {
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let b1 = barrier.clone();
     let b2 = barrier.clone();
@@ -205,32 +198,45 @@ fn live_filtering_far_silent_near_flows_boundary_snapshot_exit_despawn() {
     assert!(!host.desynced());
     assert!(!join.desynced());
 
-    // Exact packet accounting on the host -> joiner channel, 30 ticks:
-    // snapshots 4 (players 0, 1 + near NPC 2 on tick 0, crosser 4 on
-    // tick 10); deltas 96 (3/tick ticks 1..9, 3 on tick 10, 4/tick
-    // ticks 11..19, 3 on tick 20, 3/tick ticks 21..29); despawns 1
-    // (crosser 4 on tick 20); suppressed 50 (far NPC 3 every tick =
-    // 30, crosser 4 on its 20 far ticks).
+    // Snapshot/despawn/suppression accounting is exact. Deltas are
+    // ACK-gated: depending on whether each snapshot ACK is polled before
+    // the next tick, at most one delta opportunity per snapshot is
+    // deferred. Four snapshots therefore yield 92..=96 deltas.
     let bw = host.interest_bandwidth();
     assert_eq!(bw.ticks, 30);
     assert_eq!(bw.snapshots_sent, 4, "tick-0 entries + boundary entry");
-    assert_eq!(bw.deltas_sent, 96);
+    assert!(
+        (92..=96).contains(&bw.deltas_sent),
+        "four ACK-gated snapshots allow 92..=96 deltas, got {}",
+        bw.deltas_sent
+    );
     assert_eq!(bw.despawns_sent, 1);
     assert_eq!(bw.suppressed_total, 50, "far NPC 30 + crosser far 20");
-    assert_eq!(host.stats().entity_packets_sent, 101);
-    assert_eq!(join.stats().entity_packets_received, 101);
+    let expected_packets = bw.snapshots_sent + bw.deltas_sent + bw.despawns_sent;
+    assert_eq!(host.stats().entity_packets_sent, expected_packets);
+    assert_eq!(join.stats().entity_packets_received, expected_packets);
     assert_eq!(join.stats().entity_packets_rejected, 0);
-    // Symmetric: the joiner sent the same 101 to the host.
-    assert_eq!(join.stats().entity_packets_sent, 101);
-    assert_eq!(host.stats().entity_packets_received, 101);
+    // Each direction's received count must match its actual sent count;
+    // startup timing can differ by a couple of ACK-gated deltas.
+    assert_eq!(
+        join.stats().entity_packets_received,
+        host.stats().entity_packets_sent
+    );
+    assert_eq!(
+        host.stats().entity_packets_received,
+        join.stats().entity_packets_sent
+    );
 
     // The far NPC never appears in either view: zero packets.
     let view = join.remote_entity_view();
-    assert!(!view.contains(3), "far NPC must never reach the peer's view");
+    assert!(
+        !view.contains(3),
+        "far NPC must never reach the peer's view"
+    );
     assert!(!host.remote_entity_view().contains(3));
     // The near NPC flows and its final view state is its
-    // authoritative state: snapshot (tick 0) + per-tick deltas on
-    // top, all carrying the same (10, 0) position.
+    // authoritative state: snapshot (tick 0) + acknowledged deltas
+    // on top, all carrying the same (10, 0) position.
     assert!(view.contains(2));
     assert_eq!(
         view.get(2),
@@ -246,7 +252,11 @@ fn live_filtering_far_silent_near_flows_boundary_snapshot_exit_despawn() {
         .filter(|(id, _)| *id == 4)
         .map(|(_, state)| state)
         .collect();
-    assert_eq!(snaps4.len(), 1, "crosser must snapshot exactly once, on entry");
+    assert_eq!(
+        snaps4.len(),
+        1,
+        "crosser must snapshot exactly once, on entry"
+    );
     assert_eq!(
         snaps4[0],
         &npc_snapshot(4, 10.0, 0.0, 10),
@@ -259,7 +269,11 @@ fn live_filtering_far_silent_near_flows_boundary_snapshot_exit_despawn() {
     // Exit delivered exactly one despawn, then silence: entity 4 is
     // gone from the view, and only one despawn arrived for it.
     assert!(!view.contains(4), "crosser must be gone after its despawn");
-    assert_eq!(view.despawn_count(4), 1, "exit must deliver exactly one despawn");
+    assert_eq!(
+        view.despawn_count(4),
+        1,
+        "exit must deliver exactly one despawn"
+    );
     assert_eq!(view.despawn_log, vec![4]);
     assert_eq!(host.remote_entity_view().despawn_count(4), 1);
     // A player entity's view state tracks the authoritative sim:
@@ -312,16 +326,27 @@ fn live_filtering_rollback_convergence_with_delay() {
     // for NPC 3 + 110 far ticks for crosser 4), the boundary
     // snapshot + single despawn still landed despite the delay, and
     // every entity packet sent arrived (settle flushed the tail).
+    // Persistent entities also receive a 60-tick keyframe; ACK latency
+    // intentionally withholds deltas while each snapshot is in flight.
     let bw = host.interest_bandwidth();
     assert_eq!(bw.suppressed_total, 230);
-    assert_eq!(bw.snapshots_sent, 4);
+    assert!(bw.snapshots_sent >= 7, "four entries + three keyframes");
     assert_eq!(bw.despawns_sent, 1);
-    assert_eq!(bw.deltas_sent, 366);
-    assert_eq!(host.stats().entity_packets_sent, 371);
-    assert_eq!(join.stats().entity_packets_received, 371);
+    assert!(bw.deltas_sent > 0);
+    assert_eq!(
+        host.stats().entity_packets_sent,
+        bw.snapshots_sent + bw.deltas_sent + bw.despawns_sent
+    );
+    assert_eq!(
+        join.stats().entity_packets_received,
+        host.stats().entity_packets_sent
+    );
     assert_eq!(join.stats().entity_packets_rejected, 0);
     let view = join.remote_entity_view();
-    assert!(!view.contains(3), "far NPC must never reach the peer's view");
+    assert!(
+        !view.contains(3),
+        "far NPC must never reach the peer's view"
+    );
     assert!(view.contains(2));
     assert!(!view.contains(4));
     assert_eq!(view.despawn_count(4), 1);
@@ -344,15 +369,20 @@ fn protocol_version_mismatch_is_rejected_cleanly_and_session_carries_on() {
     join.send_raw_datagram(&v1_hello);
     host.poll();
     assert_eq!(
-        host.stats().version_mismatches, 1,
+        host.stats().version_mismatches,
+        1,
         "the old-version datagram must be counted as a version mismatch"
     );
     assert_eq!(host.stats().messages_rejected, 1);
     assert_eq!(
-        host.stats().messages_decoded, decoded_before,
+        host.stats().messages_decoded,
+        decoded_before,
         "a v1 datagram must never decode as a message"
     );
-    assert!(host.is_connected(), "session must stay connected after a v1 datagram");
+    assert!(
+        host.is_connected(),
+        "session must stay connected after a v1 datagram"
+    );
     assert!(join.is_connected());
     assert!(!host.desynced());
 
@@ -365,8 +395,9 @@ fn protocol_version_mismatch_is_rejected_cleanly_and_session_carries_on() {
     assert!(!host.desynced());
     assert!(!join.desynced());
     assert_eq!(
-        host.stats().version_mismatches, 1,
-        "no further mismatches once the peer speaks v2"
+        host.stats().version_mismatches,
+        1,
+        "no further mismatches once the peer speaks v3"
     );
 }
 
@@ -376,7 +407,7 @@ fn garbage_entity_packets_are_rejected_without_panicking() {
     let rejected_before = host.stats().messages_rejected;
     let decoded_before = host.stats().messages_decoded;
 
-    // (a) v2 header + Entity type, garbage packet payload inside.
+    // (a) v3 header + Entity type, garbage packet payload inside.
     let mut garbage = vec![b'S', b'P', b'K', b'1', netcode::PROTOCOL_VERSION, 4];
     garbage.extend_from_slice(&[99u8, 0, 0, 0, 0, 0, 0, 0, 0]);
     join.send_raw_datagram(&garbage);
@@ -385,6 +416,7 @@ fn garbage_entity_packets_are_rejected_without_panicking() {
     let unknown_delta = Message::Entity {
         packet: OutgoingPacket::Delta {
             entity_id: 99,
+            sequence: 1,
             payload: vec![1, 2, 3],
         },
     }
@@ -392,7 +424,10 @@ fn garbage_entity_packets_are_rejected_without_panicking() {
     join.send_raw_datagram(&unknown_delta);
     // (c) A truncated Entity datagram.
     let full = Message::Entity {
-        packet: OutgoingPacket::Despawn { entity_id: 1 },
+        packet: OutgoingPacket::Despawn {
+            entity_id: 1,
+            sequence: 2,
+        },
     }
     .encode();
     join.send_raw_datagram(&full[..full.len() - 1]);
@@ -410,14 +445,18 @@ fn garbage_entity_packets_are_rejected_without_panicking() {
     );
     assert_eq!(host.stats().entity_packets_received, 1);
     assert_eq!(
-        host.stats().entity_packets_rejected, 1,
+        host.stats().entity_packets_rejected,
+        1,
         "the delta for an unknown entity must be counted, not applied"
     );
     assert!(
         !host.remote_entity_view().contains(99),
         "a rejected delta must not invent entity state"
     );
-    assert!(host.is_connected(), "session must stay connected after garbage");
+    assert!(
+        host.is_connected(),
+        "session must stay connected after garbage"
+    );
     assert!(!host.desynced());
 
     // The session carries on: 30 ticks agree, entity traffic flows.
@@ -429,8 +468,13 @@ fn garbage_entity_packets_are_rejected_without_panicking() {
     assert!(!host.desynced());
     assert!(!join.desynced());
     assert_eq!(
-        host.stats().entity_packets_received, 102,
-        "101 live packets plus the 1 injected unknown-entity delta"
+        host.stats().entity_packets_received,
+        join.stats().entity_packets_sent + 1,
+        "received live packets plus the 1 injected unknown-entity delta"
     );
-    assert_eq!(host.stats().entity_packets_rejected, 1, "no further rejections");
+    assert_eq!(
+        host.stats().entity_packets_rejected,
+        1,
+        "no further rejections"
+    );
 }

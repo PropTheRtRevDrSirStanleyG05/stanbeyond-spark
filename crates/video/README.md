@@ -1,64 +1,31 @@
-# video — in-game video playback (cutscenes as video files)
+# video — in-game video playback
 
-## ⚠️ v0.1 scope — read this first
+## Native decoder status
 
-**This crate does NOT bundle a video decoder, and video playback
-does NOT work end-to-end in v0.1.** The v0.1 deliverable is:
+The crate includes `FfmpegCliDecoder` for native targets. It uses `ffprobe` to inspect a file and a system-installed `ffmpeg` executable to stream decoded RGBA frames with presentation timestamps. It supports seeking by restarting decode and scanning forward to the first frame at or after the requested time; this is correct but can be slow for long clips.
 
-- `VideoAsset` — a video file reference (path, format, loop,
-  volume) as serde data in the project JSON.
-- `VideoPlayer` — a playback state machine (stopped / playing /
-  paused / finished) with position advancing on `dt`, loop wrap,
-  seek, and volume. Headless-testable, no GPU.
-- `VideoDecoder` — the trait a real decoder must implement
-  (`open`, `next_frame` → RGBA bytes + timestamp, `seek`, `close`),
-  plus `MockDecoder`, a scripted mock that yields frames in order
-  so the player + timeline editor can be built and tested today.
+`FfmpegCliDecoder::new()` looks for `ffmpeg` and `ffprobe` on `PATH`; `with_binaries` accepts explicit executable paths. The backend does **not** bundle or link FFmpeg. If a product distribution later includes FFmpeg, its build and dynamic-linking arrangement must satisfy the project's licence requirements; do not ship a GPL build.
 
-Do **not** claim video playback works end-to-end until a real
-decoder is integrated AND tested with a real video file.
+Native frame playback has a synchronous `VideoPlaybackSession` and a renderer path that uploads a decoded frame and draws it fullscreen. A generated-MP4 test exercises decode → playback session → GPU pixels. The editor's desktop GPUI shell now exposes open/play/pause/stop/seek controls and displays the controller's latest PTS-selected frame using the system FFmpeg decoder. Decode remains synchronous and can block the editor; audio, timeline-row binding, and Android MediaCodec/browser decoding remain platform work. The native FFmpeg decoder is available only on non-WASM targets.
 
-## Real-backend plan (documented, not built)
+The GPUI controls and frame-display code are implemented, but this shell integration is not yet compiler-verified: the focused GPUI test and feature check stopped during dependency linking before editor diagnostics while workspace disk space was exhausted. See the editor README for the retry commands.
 
-Candidates, most permissive licence first:
+## Model and APIs
 
-1. A pure-Rust permissively-licensed decoder (MIT/Apache) for one
-   standardised container/codec (e.g. WebM + VP9 via a Rust port,
-   or AV1 via `rav1d` — Apache-2.0 — behind a C FFI the packaging
-   layer builds per platform).
-2. Platform decoders via the packaging layer: Android MediaCodec,
-   Windows Media Foundation, Linux GStreamer / FFmpeg. **Licence
-   warning:** FFmpeg is LGPL/GPL depending on build flags — only
-   an LGPL build with dynamic linking is acceptable under the
-   most-permissive rule; a GPL FFmpeg build is NOT allowed in a
-   shipped build.
-3. Transcode-on-import: the editor converts the user's video to
-   the engine's one supported format at import time, so the
-   runtime decoder only ever sees that format.
+- `VideoAsset` stores a project-relative path, container family, optional duration, loop setting, and volume.
+- `VideoPlayer` tracks stopped/playing/paused/finished state, time, looping, seeking, and volume. It stays independent of the decoder and GPU.
+- `VideoPlaybackSession<D>` owns a player and decoder, advances with host `dt`, and keeps the latest decoded frame at or before the playhead. Loop wraps and backward seeks restart decode from the beginning, so long clips can seek slowly.
+- `VideoDecoder` is the common backend interface: `open`, `next_frame`, `seek`, `close`, `duration_secs`, and `is_open`.
+- `VideoFrame` contains tightly packed RGBA bytes, dimensions, and a presentation timestamp. `is_well_formed()` checks that the byte count matches the dimensions.
+- `MockDecoder` supplies scripted frames for tests and editor workflows that do not need a real codec.
+- `FfmpegCliDecoder` is the optional native implementation. It validates frame dimensions and caps one decoded frame at 256 MiB before allocating.
 
-Whichever lands, it implements `VideoDecoder` and the player,
-timeline editor, and cutscene system need no changes.
+Unsupported extensions are rejected by `VideoAsset::new`. A missing file returns `FileNotFound`; missing system tools return `DecoderUnavailable`; probe and decode failures return `Decoder` with diagnostics. Supported formats/codecs depend on the installed FFmpeg build.
 
-## Editor / renderer seam
+## Editor and renderer seam
 
-- Cutscene/timeline editor (round-3B item 23, `crates/timeline`):
-  a video clip row binds to `VideoAsset`; its play/pause/loop/
-  volume controls bind to `VideoPlayer`; its preview uses
-  `VideoDecoder::next_frame` RGBA frames (today: `MockDecoder`).
-- Renderer (not this crate): draws the latest
-  `VideoFrame::rgba` bytes as a fullscreen quad / texture and
-  calls `VideoPlayer::step(dt)` each frame.
-- `VideoError::DecoderUnavailable` is the error a "play" request
-  returns until a real decoder exists; the editor should surface
-  that message, not pretend playback started.
+A cutscene/timeline clip binds to `VideoAsset`; the editor crate provides `VideoPreviewController<D>` to own and drive `VideoPlaybackSession` through open/play/pause/stop/seek/advance, and exposes the latest PTS-selected frame to a host. Native hosts can construct it with the system `FfmpegCliDecoder`; tests use `MockDecoder`. The GPUI shell's native preview panel provides transport controls and renders the current frame. The renderer also accepts frames through `Renderer::render_to_image_with_video` or `Renderer::render_presented_with_video` and draws them fullscreen over the scene and UI rects. Timeline rows are not wired to the controller. Decode is synchronous; audio and Android/Web decoder integration remain outstanding.
 
-## Tests (8, all in `src/lib.rs`)
+## Tests
 
-State-machine transitions (incl. paused-stop no-op, Finished →
-play restarts); position advances with `dt` and holds while
-paused; non-looping player finishes at duration and holds;
-loop wraps keeping the overflow (10.5s on a 10s loop → 0.5s);
-seek clamps and un-finishes; mock decoder yields frames in order
-(0.0–0.4s), seeks to the first frame ≥ target, errors when not
-open; missing file = `FileNotFound`, `.avi` = `UnsupportedFormat`;
-volume clamps 0–1 and asset serde round-trips.
+`CARGO_BUILD_JOBS=1 cargo test -p video` covers the model, mock decoder, timestamp-synchronized session, and native FFmpeg backend. The decoder tests generate a small MP4 through system FFmpeg and verify RGBA pixels, timestamps, duration, end-of-stream behavior, seeking, and close. The renderer test separately generates a red/blue MP4 and verifies both timestamped frames reach headless GPU output. FFmpeg-dependent tests skip when either executable is unavailable; mock tests remain local and codec-independent.

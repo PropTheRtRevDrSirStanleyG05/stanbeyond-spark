@@ -87,13 +87,20 @@
 /// `LocalVar`, `StackFrame`, `PauseInfo`, `DebugOutcome`,
 /// `BreakpointMap`) and stub `ScriptEngine` debug methods that
 /// return [`ScriptError::LuaUnavailable`].
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use crate::engine::value_to_string;
+#[cfg(not(target_family = "wasm"))]
+use crate::engine::{DEBUG_LIBRARY_REGISTRY_KEY, LUA_HOOK_INTERVAL, LUA_INSTRUCTION_BUDGET};
 use crate::{ScriptEngine, ScriptError, ScriptLanguage};
-#[cfg(not(target_arch = "wasm32"))]
-use mlua::{DebugEvent, Function, HookTriggers, MultiValue, Table, Thread, ThreadStatus, Value, VmState};
+#[cfg(not(target_family = "wasm"))]
+use mlua::{
+    DebugEvent, Function, HookTriggers, Lua, MultiValue, Table, Thread, ThreadStatus, Value,
+    VmState,
+};
 use std::collections::{BTreeSet, HashMap};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(target_family = "wasm"))]
 use std::sync::{Arc, Mutex};
 
 /// Why the debugger paused.
@@ -174,7 +181,7 @@ enum DebugMode {
 /// scope, never by re-reading the coroutine.
 ///
 /// Native only: absent on wasm32.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 struct DebugControl {
     breakpoints: BTreeSet<usize>,
     mode: DebugMode,
@@ -188,7 +195,7 @@ struct DebugControl {
     snapshot: Option<(PauseInfo, Vec<(String, Value)>)>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 impl DebugControl {
     fn new(breakpoints: BTreeSet<usize>) -> Self {
         Self {
@@ -205,7 +212,7 @@ impl DebugControl {
 
 /// A live debug session, owned by the engine (`ScriptEngine::debug`).
 /// Native only: on wasm32 this is an empty stub (no session can start).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct ActiveDebug {
     thread: Thread,
     control: Arc<Mutex<DebugControl>>,
@@ -218,11 +225,11 @@ pub(crate) struct ActiveDebug {
 }
 
 /// wasm32 stub: no debug session can ever exist (no Lua VM).
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 pub(crate) struct ActiveDebug;
 
 /// Native only: the debug session runs on the mlua VM.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 impl ScriptEngine {
     /// Start a debug run of `source` (Lua as-is, Basic transpiled
     /// first — line numbers are preserved) with `breakpoints` set.
@@ -251,19 +258,20 @@ impl ScriptEngine {
                 ));
             }
         };
-        let func: Function = self
-            .lua
-            .load(&lua_source)
-            .set_name(name)
-            .into_function()?;
+        let func: Function = self.lua.load(&lua_source).set_name(name).into_function()?;
         let thread = self.lua.create_thread(func)?;
         let control = Arc::new(Mutex::new(DebugControl::new(breakpoints.clone())));
         let ctrl = control.clone();
+        let hook_budget = Arc::new(AtomicUsize::new(LUA_INSTRUCTION_BUDGET));
         // Clone for the hook: the snapshot read inside the hook
         // needs the thread handle for `debug.getlocal` / `getinfo`.
         let thread_for_hook = thread.clone();
         thread.set_hook(
-            HookTriggers::new().every_line().on_calls().on_returns(),
+            HookTriggers::new()
+                .every_line()
+                .on_calls()
+                .on_returns()
+                .every_nth_instruction(LUA_HOOK_INTERVAL),
             move |lua, debug| {
                 // Re-entrancy guard: the snapshot read below calls
                 // `debug.getlocal` / `debug.getinfo` on the running
@@ -271,6 +279,16 @@ impl ScriptEngine {
                 // nested calls — they must return at once, without
                 // touching the depth or the pause state.
                 if ctrl.lock().unwrap().busy {
+                    return Ok(VmState::Continue);
+                }
+                if debug.event() == DebugEvent::Count {
+                    if hook_budget.fetch_sub(LUA_HOOK_INTERVAL as usize, Ordering::Relaxed)
+                        <= LUA_HOOK_INTERVAL as usize
+                    {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "script instruction budget exceeded ({LUA_INSTRUCTION_BUDGET} VM instructions)"
+                        )));
+                    }
                     return Ok(VmState::Continue);
                 }
                 match debug.event() {
@@ -322,14 +340,8 @@ impl ScriptEngine {
                         // re-enter this hook, and they must be
                         // able to take the lock to see `busy`.
                         ctrl.lock().unwrap().busy = true;
-                        let snapshot = read_pause_snapshot(
-                            lua,
-                            &thread_for_hook,
-                            reason,
-                            line,
-                            depth,
-                            1,
-                        );
+                        let snapshot =
+                            read_pause_snapshot(lua, &thread_for_hook, reason, line, depth, 1);
                         let mut c = ctrl.lock().unwrap();
                         c.busy = false;
                         // Pause even if the snapshot read failed —
@@ -518,7 +530,7 @@ impl ScriptEngine {
     /// Current line of the suspended thread's top frame (best
     /// effort — `None` when the debug library cannot tell).
     fn debug_current_line(&self, thread: &Thread) -> Option<usize> {
-        let debug_tbl: Table = self.lua.globals().get("debug").ok()?;
+        let debug_tbl: Table = private_debug_library(&self.lua).ok()?;
         let getinfo: Function = debug_tbl.get("getinfo").ok()?;
         let info: Value = getinfo.call((thread.clone(), 0u64, "l")).ok()?;
         if let Value::Table(t) = info {
@@ -542,8 +554,7 @@ impl ScriptEngine {
         line: usize,
         depth: usize,
     ) -> Result<(PauseInfo, Vec<(String, Value)>), ScriptError> {
-        read_pause_snapshot(&self.lua, thread, reason, line, depth, 0)
-            .map_err(ScriptError::from)
+        read_pause_snapshot(&self.lua, thread, reason, line, depth, 0).map_err(ScriptError::from)
     }
 
     /// Evaluate `expr` in the paused frame, given the scope
@@ -551,30 +562,38 @@ impl ScriptEngine {
     /// the scope names become parameters of a wrapper function, so
     /// bare identifiers resolve to the live paused values and
     /// anything else falls back to globals.
-    fn eval_watch_in_scope(&self, scope: &[(String, Value)], expr: &str) -> Result<String, ScriptError> {
+    fn eval_watch_in_scope(
+        &self,
+        scope: &[(String, Value)],
+        expr: &str,
+    ) -> Result<String, ScriptError> {
         let params = scope
             .iter()
             .map(|(n, _)| n.as_str())
             .collect::<Vec<_>>()
             .join(", ");
         let chunk = format!("return function({params}) return ({expr}) end");
-        let func: Function = match self.lua.load(&chunk).eval() {
-            Ok(f) => f,
-            Err(e) => return Ok(format!("error: {e}")),
-        };
-        let args: Vec<Value> = scope.iter().map(|(_, v)| v.clone()).collect();
-        match func.call::<Value>(MultiValue::from_vec(args)) {
-            Ok(v) => Ok(value_to_string(&v)),
+        match self.with_execution_budget(|| {
+            let func: Function = self.lua.load(&chunk).eval()?;
+            let args: Vec<Value> = scope.iter().map(|(_, v)| v.clone()).collect();
+            func.call::<Value>(MultiValue::from_vec(args))
+        }) {
+            Ok(value) => Ok(value_to_string(&value)),
             Err(e) => Ok(format!("error: {e}")),
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn private_debug_library(lua: &Lua) -> Result<Table, mlua::Error> {
+    lua.named_registry_value(DEBUG_LIBRARY_REGISTRY_KEY)
 }
 
 /// wasm32 stubs: no Lua VM, so no debug session can start or be
 /// active. Same method names/signatures as the native impl so
 /// callers (e.g. the editor script panel) compile unchanged and get
 /// a clean [`ScriptError::LuaUnavailable`] instead of a link error.
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 impl ScriptEngine {
     pub fn debug_start(
         &self,
@@ -633,7 +652,7 @@ impl ScriptEngine {
 /// fallback, where no nested call sits on the stack.
 ///
 /// Native only: absent on wasm32.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn read_pause_snapshot(
     lua: &mlua::Lua,
     thread: &Thread,
@@ -680,13 +699,13 @@ fn read_pause_snapshot(
 /// value) pairs. Temporaries (`(for index)` etc.) are filtered
 /// out; shadowed names keep the innermost value (first returned
 /// by `debug.getlocal`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn frame_local_values(
     lua: &mlua::Lua,
     thread: &Thread,
     level: usize,
 ) -> Result<Vec<(String, Value)>, mlua::Error> {
-    let debug_tbl: Table = lua.globals().get("debug")?;
+    let debug_tbl = private_debug_library(lua)?;
     let getlocal: Function = debug_tbl.get("getlocal")?;
     let mut out: Vec<(String, Value)> = Vec::new();
     let mut i: i64 = 1;
@@ -725,7 +744,7 @@ fn frame_local_values(
 /// depth). Approximation, documented honestly: a same-named outer
 /// local the inner function did NOT capture still resolves (the
 /// inner function genuinely cannot see it).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn outer_scope(
     lua: &mlua::Lua,
     thread: &Thread,
@@ -745,13 +764,13 @@ fn outer_scope(
 
 /// Call stack of the coroutine, top frame first (max 64 frames),
 /// starting at `first_level` (see `read_pause_snapshot`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn call_stack(
     lua: &mlua::Lua,
     thread: &Thread,
     first_level: usize,
 ) -> Result<Vec<StackFrame>, mlua::Error> {
-    let debug_tbl: Table = lua.globals().get("debug")?;
+    let debug_tbl = private_debug_library(lua)?;
     let getinfo: Function = debug_tbl.get("getinfo")?;
     let mut frames = Vec::new();
     for level in first_level..first_level + 64 {
@@ -778,7 +797,7 @@ fn call_stack(
 /// agree on the shape.
 pub type BreakpointMap = HashMap<String, BTreeSet<usize>>;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use crate::ScriptEngine;
@@ -894,7 +913,8 @@ mod tests {
     #[test]
     fn debug_step_out_returns_to_caller() {
         let eng = engine();
-        let src = "local function inner()\n  local y = 5\n  return y\nend\nlocal r = inner()\nprint(r)\n";
+        let src =
+            "local function inner()\n  local y = 5\n  return y\nend\nlocal r = inner()\nprint(r)\n";
         let outcome = eng
             .debug_start("out.lua", ScriptLanguage::Lua, src, &bp(&[2]))
             .expect("start");
@@ -935,16 +955,16 @@ mod tests {
         assert_eq!(p.line, 4);
         // Locals of the paused frame, by name.
         assert!(p.locals.iter().any(|l| l.name == "n" && l.value == "3"));
-        assert!(p.locals.iter().any(|l| l.name == "doubled" && l.value == "6"));
+        assert!(p
+            .locals
+            .iter()
+            .any(|l| l.name == "doubled" && l.value == "6"));
         // Watches: a local, an expression over locals, a global,
         // and a broken expression (honest error, not a panic).
         assert_eq!(eng.debug_eval_watch("doubled").unwrap(), "6");
         assert_eq!(eng.debug_eval_watch("total + doubled").unwrap(), "16");
         assert_eq!(eng.debug_eval_watch("total").unwrap(), "10");
-        assert!(eng
-            .debug_eval_watch("1 +")
-            .unwrap()
-            .starts_with("error:"));
+        assert!(eng.debug_eval_watch("1 +").unwrap().starts_with("error:"));
         // The stack names the function we are inside.
         assert!(p.stack[0].name.as_deref() == Some("add"));
         assert!(matches!(
@@ -980,6 +1000,23 @@ mod tests {
     }
 
     #[test]
+    fn debug_basic_event_action_breakpoint_maps_to_basic_line() {
+        let eng = engine();
+        let src = "ON START\nADD SCORE 5\nENDON\n";
+        let outcome = eng
+            .debug_start("event.sb", ScriptLanguage::Basic, src, &bp(&[2]))
+            .expect("start");
+        let DebugOutcome::Paused(p) = outcome else {
+            panic!("expected pause on the event action line, got {outcome:?}");
+        };
+        assert_eq!(p.line, 2);
+        assert!(matches!(
+            eng.debug_continue().expect("continue"),
+            DebugOutcome::Finished
+        ));
+    }
+
+    #[test]
     fn debug_failed_run_reports_error() {
         let eng = engine();
         let src = "local x = 1\nerror(\"boom\")\n";
@@ -991,6 +1028,69 @@ mod tests {
         };
         assert!(msg.contains("boom"), "got: {msg}");
         assert!(!eng.debug_active());
+    }
+
+    #[test]
+    fn debug_lua_and_basic_infinite_loops_hit_the_instruction_budget() {
+        let eng = engine();
+        let lua = eng
+            .debug_start(
+                "loop.lua",
+                ScriptLanguage::Lua,
+                "while true do end",
+                &no_bp(),
+            )
+            .unwrap();
+        let DebugOutcome::Failed(lua_error) = lua else {
+            panic!("Lua loop should be stopped by the instruction budget, got {lua:?}");
+        };
+        assert!(
+            lua_error.contains("instruction budget exceeded"),
+            "{lua_error}"
+        );
+
+        let basic = eng
+            .debug_start(
+                "loop.basic",
+                ScriptLanguage::Basic,
+                "WHILE TRUE\nWEND",
+                &no_bp(),
+            )
+            .unwrap();
+        let DebugOutcome::Failed(basic_error) = basic else {
+            panic!("Basic loop should be stopped by the instruction budget, got {basic:?}");
+        };
+        assert!(
+            basic_error.contains("instruction budget exceeded"),
+            "{basic_error}"
+        );
+    }
+
+    #[test]
+    fn infinite_watch_expression_hits_the_instruction_budget() {
+        let eng = engine();
+        let outcome = eng
+            .debug_start(
+                "watch-loop.lua",
+                ScriptLanguage::Lua,
+                "local x = 1\nlocal y = 2\n",
+                &bp(&[1]),
+            )
+            .unwrap();
+        assert!(matches!(outcome, DebugOutcome::Paused(_)));
+
+        let result = eng
+            .debug_eval_watch("(function() while true do end end)()")
+            .unwrap();
+        assert!(
+            result.contains("instruction budget exceeded"),
+            "watch should stop at the execution budget: {result}"
+        );
+        assert!(
+            eng.debug_active(),
+            "watch failure must not discard the pause"
+        );
+        eng.debug_stop();
     }
 
     #[test]

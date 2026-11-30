@@ -1,13 +1,17 @@
-//! Cloth, rope and soft-body physics — verlet integration, headless.
+//! Cloth, rope and volumetric soft-body physics — headless.
 //!
 //! # Honest note
 //!
-//! Rapier does not do cloth, rope or soft bodies natively, so this crate
-//! does not wrap a physics engine at all: it is a small verlet solver
-//! over plain data (particles + distance constraints), testable without
-//! any physics engine. That is the real work for cloth and rope. The
-//! soft-body part is a documented approximation — see
-//! [`SoftBlob`] — not a finite-element simulation.
+//! Rapier does not do cloth, rope or soft bodies natively. Cloth and rope
+//! use a standalone Verlet constraint solver. [`TetrahedralBody`] adds a
+//! physically based volumetric model: linear tetrahedral finite elements,
+//! a compressible Neo-Hookean energy law, and forces assembled from the
+//! energy gradient. It is not a spring graph or a shape-matching pull.
+//! Finite elements and time integration are still numerical
+//! discretizations of continuum mechanics; this crate does not claim an
+//! exact closed-form continuum solution. The older [`SoftBlob`] API is
+//! retained for compatibility and remains an explicitly documented,
+//! translation-only shape-matching approximation.
 //!
 //! # Model
 //!
@@ -21,18 +25,21 @@
 //! * [`Rope`] is a 1-D chain of particles; [`Cloth`] is a 2-D grid with
 //!   structural (horizontal/vertical) constraints. Both are built by
 //!   constructors and stepped by the same solver.
-//! * [`SoftBlob`] is a volume-preserving blob: particles arranged in a
-//!   ball, held together by distance constraints to their neighbours
-//!   **plus** a shape-matching pull toward their rest offsets from the
-//!   blob centroid. Approximation, stated plainly: the shape matching
-//!   is **translation-only** — it pulls each particle toward
-//!   `centroid + rest_offset`, with no rotation estimation (no polar
-//!   decomposition, no optimal-rotation fit). A blob that is spun will
-//!   therefore resist the spin instead of rotating rigidly, and the
-//!   "volume" is preserved only approximately, via the neighbour
-//!   constraints plus the shape pull. A true FEM / XPBD soft body with
-//!   rotation-aware shape matching is the documented gap for a later
-//!   phase — this crate does not fake it.
+//! * [`SoftBlob`] is the legacy approximate sphere model; use
+//!   [`TetrahedralBody`] when material-based volumetric deformation is
+//!   required. FEM nodes use explicit velocities, lumped masses, positive
+//!   tetrahedral rest volumes, and reject inverted elements transactionally.
+//!   Surface tetrahedralization is available for closed convex boundaries,
+//!   closed genus-zero star-shaped boundaries with an explicit kernel witness,
+//!   and non-star-shaped volumes supplied as conforming convex-cell
+//!   decompositions. Arbitrary PLC support is not guaranteed. An optional,
+//!   no-vendor adapter can invoke a caller-supplied fTetWild CLI for closed
+//!   triangle surfaces; it is not bundled or linked into this crate.
+
+pub mod fem;
+pub use fem::{DeformedSurfaceMesh, FemNode, FemStepParams, NeoHookeanMaterial, TetrahedralBody};
+#[cfg(not(target_family = "wasm"))]
+pub use fem::{FtetwildError, FtetwildOptions};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -48,6 +55,7 @@ pub enum SoftBodyError {
 /// One verlet particle. Velocity is implicit: `position - prev_position`
 /// per step (divided by dt when the caller needs it).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ParticleRaw")]
 pub struct Particle {
     pub position: [f32; 3],
     pub prev_position: [f32; 3],
@@ -65,12 +73,66 @@ impl Particle {
     }
 }
 
+#[derive(Deserialize)]
+struct ParticleRaw {
+    position: [f32; 3],
+    prev_position: [f32; 3],
+    pinned: bool,
+}
+
+impl TryFrom<ParticleRaw> for Particle {
+    type Error = SoftBodyError;
+
+    fn try_from(raw: ParticleRaw) -> Result<Self, Self::Error> {
+        if raw
+            .position
+            .iter()
+            .chain(raw.prev_position.iter())
+            .any(|v| !v.is_finite())
+        {
+            return Err(SoftBodyError::Invalid(
+                "particle positions must be finite".into(),
+            ));
+        }
+        Ok(Self {
+            position: raw.position,
+            prev_position: raw.prev_position,
+            pinned: raw.pinned,
+        })
+    }
+}
+
 /// Distance constraint between two particles.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ConstraintRaw")]
 pub struct Constraint {
     pub a: usize,
     pub b: usize,
     pub rest_length: f32,
+}
+
+#[derive(Deserialize)]
+struct ConstraintRaw {
+    a: usize,
+    b: usize,
+    rest_length: f32,
+}
+
+impl TryFrom<ConstraintRaw> for Constraint {
+    type Error = SoftBodyError;
+
+    fn try_from(raw: ConstraintRaw) -> Result<Self, Self::Error> {
+        if !raw.rest_length.is_finite() || raw.rest_length < 0.0 {
+            return Err(SoftBodyError::Invalid(
+                "constraint rest length must be finite and non-negative".into(),
+            ));
+        }
+        Ok(Self {
+            a: raw.a,
+            b: raw.b,
+            rest_length: raw.rest_length,
+        })
+    }
 }
 
 /// Forces the solver applies. Wind is a constant acceleration added to
@@ -78,12 +140,13 @@ pub struct Constraint {
 /// sliders/dropdowns; gusts are the game loop's job, varying `wind`
 /// per frame).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "SolverParamsRaw")]
 pub struct SolverParams {
     /// Gravity acceleration, e.g. [0, -9.81, 0]. Y-down worlds use +Y.
     pub gravity: [f32; 3],
     /// Wind acceleration, e.g. [2.0, 0.0, 0.0] for a breeze along +X.
     pub wind: [f32; 3],
-    /// Verlet damping: 0.0 = no damping, 1.0 = frozen. 0.01–0.05 typical.
+    /// Verlet damping: 0.0 = no damping, 1.0 = zero prior motion (forces still act).
     pub damping: f32,
     /// Constraint relaxation passes per step. More passes = stiffer.
     pub iterations: u32,
@@ -105,9 +168,19 @@ impl Default for SolverParams {
 
 impl SolverParams {
     pub fn validate(&self) -> Result<(), SoftBodyError> {
-        if !(0.0..1.0).contains(&self.damping) {
+        if self
+            .gravity
+            .iter()
+            .chain(self.wind.iter())
+            .any(|v| !v.is_finite())
+        {
+            return Err(SoftBodyError::Invalid(
+                "gravity and wind components must be finite".into(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.damping) {
             return Err(SoftBodyError::Invalid(format!(
-                "damping must be 0.0..1.0, got {}",
+                "damping must be 0.0..=1.0, got {}",
                 self.damping
             )));
         }
@@ -117,13 +190,38 @@ impl SolverParams {
                 self.iterations
             )));
         }
-        if self.dt <= 0.0 || self.dt > 0.1 {
+        if !self.dt.is_finite() || self.dt <= 0.0 || self.dt > 0.1 {
             return Err(SoftBodyError::Invalid(format!(
                 "dt must be 0 < dt <= 0.1, got {}",
                 self.dt
             )));
         }
         Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct SolverParamsRaw {
+    gravity: [f32; 3],
+    wind: [f32; 3],
+    damping: f32,
+    iterations: u32,
+    dt: f32,
+}
+
+impl TryFrom<SolverParamsRaw> for SolverParams {
+    type Error = SoftBodyError;
+
+    fn try_from(raw: SolverParamsRaw) -> Result<Self, Self::Error> {
+        let params = Self {
+            gravity: raw.gravity,
+            wind: raw.wind,
+            damping: raw.damping,
+            iterations: raw.iterations,
+            dt: raw.dt,
+        };
+        params.validate()?;
+        Ok(params)
     }
 }
 
@@ -143,13 +241,40 @@ pub fn step(
     params: &SolverParams,
 ) -> Result<(), SoftBodyError> {
     params.validate()?;
+    if particles.iter().any(|p| {
+        p.position
+            .iter()
+            .chain(p.prev_position.iter())
+            .any(|v| !v.is_finite())
+    }) {
+        return Err(SoftBodyError::Invalid(
+            "particle positions must be finite".into(),
+        ));
+    }
+    if constraints
+        .iter()
+        .any(|c| !c.rest_length.is_finite() || c.rest_length < 0.0)
+    {
+        return Err(SoftBodyError::Invalid(
+            "constraint rest lengths must be finite and non-negative".into(),
+        ));
+    }
+    if constraints
+        .iter()
+        .any(|c| c.a >= particles.len() || c.b >= particles.len())
+    {
+        return Err(SoftBodyError::Invalid(
+            "constraint particle endpoint is out of range".into(),
+        ));
+    }
+    let mut next_particles = particles.to_vec();
     let dt2 = params.dt * params.dt;
     let accel = [
         params.gravity[0] + params.wind[0],
         params.gravity[1] + params.wind[1],
         params.gravity[2] + params.wind[2],
     ];
-    for p in particles.iter_mut() {
+    for p in next_particles.iter_mut() {
         if p.pinned {
             p.prev_position = p.position;
             continue;
@@ -168,8 +293,20 @@ pub fn step(
         p.position = next;
     }
     for _ in 0..params.iterations {
-        relax_once(particles, constraints);
+        relax_once(&mut next_particles, constraints);
     }
+    if next_particles.iter().any(|particle| {
+        particle
+            .position
+            .iter()
+            .chain(particle.prev_position.iter())
+            .any(|value| !value.is_finite())
+    }) {
+        return Err(SoftBodyError::Invalid(
+            "solver step produced non-finite particle state".into(),
+        ));
+    }
+    particles.clone_from_slice(&next_particles);
     Ok(())
 }
 
@@ -180,8 +317,20 @@ pub fn relax_once(particles: &mut [Particle], constraints: &[Constraint]) {
         if a >= particles.len() || b >= particles.len() || a == b {
             continue;
         }
-        let delta = sub(particles[b].position, particles[a].position);
-        let dist = len(delta).max(1e-6);
+        let mut delta = sub(particles[b].position, particles[a].position);
+        let mut dist = len(delta);
+        if dist == 0.0 {
+            if c.rest_length <= 0.0 {
+                continue;
+            }
+            // Coincident particles have no geometric direction to resolve
+            // along. Choose +X deterministically so positive rest lengths
+            // can still separate instead of producing a zero correction.
+            delta = [1e-6, 0.0, 0.0];
+            dist = 1e-6;
+        } else {
+            dist = dist.max(1e-6);
+        }
         let diff = (dist - c.rest_length) / dist;
         let pa_pinned = particles[a].pinned;
         let pb_pinned = particles[b].pinned;
@@ -238,10 +387,35 @@ pub fn chain_length(particles: &[Particle]) -> f32 {
 
 /// A hanging rope: a chain of `segments + 1` particles, top pinned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RopeRaw")]
 pub struct Rope {
     pub particles: Vec<Particle>,
     pub constraints: Vec<Constraint>,
     pub rest_length: f32,
+}
+
+#[derive(Deserialize)]
+struct RopeRaw {
+    particles: Vec<Particle>,
+    constraints: Vec<Constraint>,
+    rest_length: f32,
+}
+
+impl TryFrom<RopeRaw> for Rope {
+    type Error = SoftBodyError;
+
+    fn try_from(raw: RopeRaw) -> Result<Self, Self::Error> {
+        if !raw.rest_length.is_finite() || raw.rest_length < 0.0 {
+            return Err(SoftBodyError::Invalid(
+                "rope rest length must be finite and non-negative".into(),
+            ));
+        }
+        Ok(Self {
+            particles: raw.particles,
+            constraints: raw.constraints,
+            rest_length: raw.rest_length,
+        })
+    }
 }
 
 impl Rope {
@@ -273,7 +447,10 @@ impl Rope {
 
     /// Lowest particle (the free end).
     pub fn free_end(&self) -> [f32; 3] {
-        self.particles.last().map(|p| p.position).unwrap_or([0.0; 3])
+        self.particles
+            .last()
+            .map(|p| p.position)
+            .unwrap_or([0.0; 3])
     }
 }
 
@@ -358,6 +535,7 @@ impl Cloth {
 /// translation-only shape-matching pull (see the module docs for the
 /// honest limits of this approximation).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "SoftBlobRaw")]
 pub struct SoftBlob {
     pub particles: Vec<Particle>,
     pub constraints: Vec<Constraint>,
@@ -367,6 +545,35 @@ pub struct SoftBlob {
     /// is pulled toward `centroid + rest_offset`. 0.0 = pure verlet
     /// (the blob can flatten); 1.0 = rigid snap-back every step.
     pub shape_stiffness: f32,
+}
+
+#[derive(Deserialize)]
+struct SoftBlobRaw {
+    particles: Vec<Particle>,
+    constraints: Vec<Constraint>,
+    rest_offsets: Vec<[f32; 3]>,
+    shape_stiffness: f32,
+}
+
+impl TryFrom<SoftBlobRaw> for SoftBlob {
+    type Error = SoftBodyError;
+
+    fn try_from(raw: SoftBlobRaw) -> Result<Self, Self::Error> {
+        if !raw.shape_stiffness.is_finite()
+            || raw.rest_offsets.len() != raw.particles.len()
+            || raw.rest_offsets.iter().flatten().any(|v| !v.is_finite())
+        {
+            return Err(SoftBodyError::Invalid(
+                "soft-blob shape state must be finite and match particle count".into(),
+            ));
+        }
+        Ok(Self {
+            particles: raw.particles,
+            constraints: raw.constraints,
+            rest_offsets: raw.rest_offsets,
+            shape_stiffness: raw.shape_stiffness,
+        })
+    }
 }
 
 impl SoftBlob {
@@ -431,16 +638,13 @@ impl SoftBlob {
             return 0.0;
         }
         let n = self.particles.len() as f32;
-        let centroid = self
-            .particles
-            .iter()
-            .fold([0.0f32; 3], |acc, p| {
-                [
-                    acc[0] + p.position[0] / n,
-                    acc[1] + p.position[1] / n,
-                    acc[2] + p.position[2] / n,
-                ]
-            });
+        let centroid = self.particles.iter().fold([0.0f32; 3], |acc, p| {
+            [
+                acc[0] + p.position[0] / n,
+                acc[1] + p.position[1] / n,
+                acc[2] + p.position[2] / n,
+            ]
+        });
         self.particles
             .iter()
             .map(|p| len(sub(p.position, centroid)))
@@ -456,25 +660,32 @@ impl SoftBlob {
     }
 
     pub fn step(&mut self, params: &SolverParams) -> Result<(), SoftBodyError> {
-        step(&mut self.particles, &self.constraints, params)?;
+        if !self.shape_stiffness.is_finite()
+            || self.rest_offsets.len() != self.particles.len()
+            || self.rest_offsets.iter().flatten().any(|v| !v.is_finite())
+        {
+            return Err(SoftBodyError::Invalid(
+                "soft-blob shape state must be finite and match particle count".into(),
+            ));
+        }
+        let mut particles = self.particles.clone();
+        step(&mut particles, &self.constraints, params)?;
         // Translation-only shape matching: pull each particle toward
         // centroid + its rest offset. No rotation estimation — see docs.
-        let n = self.particles.len() as f32;
+        let n = particles.len() as f32;
         if n == 0.0 {
+            self.particles = particles;
             return Ok(());
         }
-        let centroid = self
-            .particles
-            .iter()
-            .fold([0.0f32; 3], |acc, p| {
-                [
-                    acc[0] + p.position[0] / n,
-                    acc[1] + p.position[1] / n,
-                    acc[2] + p.position[2] / n,
-                ]
-            });
+        let centroid = particles.iter().fold([0.0f32; 3], |acc, p| {
+            [
+                acc[0] + p.position[0] / n,
+                acc[1] + p.position[1] / n,
+                acc[2] + p.position[2] / n,
+            ]
+        });
         let k = self.shape_stiffness.clamp(0.0, 1.0);
-        for (i, p) in self.particles.iter_mut().enumerate() {
+        for (i, p) in particles.iter_mut().enumerate() {
             if p.pinned {
                 continue;
             }
@@ -489,6 +700,18 @@ impl SoftBlob {
                 p.position[2] + (target[2] - p.position[2]) * k,
             ];
         }
+        if particles.iter().any(|particle| {
+            particle
+                .position
+                .iter()
+                .chain(particle.prev_position.iter())
+                .any(|value| !value.is_finite())
+        }) {
+            return Err(SoftBodyError::Invalid(
+                "shape matching produced non-finite particle state".into(),
+            ));
+        }
+        self.particles = particles;
         Ok(())
     }
 }
@@ -525,7 +748,11 @@ mod tests {
         // ...but the rope has not stretched: length within 5% of rest.
         let length = chain_length(&rope.particles);
         let err = (length - rope.rest_length).abs() / rope.rest_length;
-        assert!(err < 0.05, "rope stretched {err:.3} (length {length} vs rest {})", rope.rest_length);
+        assert!(
+            err < 0.05,
+            "rope stretched {err:.3} (length {length} vs rest {})",
+            rope.rest_length
+        );
         // And the anchor never moved.
         assert_eq!(rope.particles[0].position, [0.0, 5.0, 0.0]);
     }
@@ -542,6 +769,45 @@ mod tests {
         // The free corners have fallen.
         assert!(cloth.particle(5, 0)[1] < 4.5);
         assert!(cloth.particle(5, 5)[1] < 4.5);
+    }
+
+    #[test]
+    fn coincident_unpinned_particles_separate_to_rest_length() {
+        let mut particles = vec![
+            Particle::new([0.0, 0.0, 0.0], false),
+            Particle::new([0.0, 0.0, 0.0], false),
+        ];
+        let constraints = [Constraint {
+            a: 0,
+            b: 1,
+            rest_length: 2.0,
+        }];
+
+        relax_once(&mut particles, &constraints);
+
+        assert!((particles[0].position[0] + 1.0).abs() < 1e-5);
+        assert!((particles[1].position[0] - 1.0).abs() < 1e-5);
+        assert_eq!(particles[0].position[1..], [0.0, 0.0]);
+        assert_eq!(particles[1].position[1..], [0.0, 0.0]);
+        assert!((len(sub(particles[1].position, particles[0].position)) - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn coincident_particles_with_zero_rest_length_stay_together() {
+        let original = [
+            Particle::new([0.0, 0.0, 0.0], false),
+            Particle::new([0.0, 0.0, 0.0], false),
+        ];
+        let mut particles = original.clone();
+        let constraints = [Constraint {
+            a: 0,
+            b: 1,
+            rest_length: 0.0,
+        }];
+
+        relax_once(&mut particles, &constraints);
+
+        assert_eq!(particles, original);
     }
 
     #[test]
@@ -607,7 +873,10 @@ mod tests {
             "repeated steps should nearly converge, got {s_final}"
         );
         // And the pinned-end single constraint is exact in one pass.
-        assert!(stretch_1 < 1e-5, "single pinned constraint exact: {stretch_1}");
+        assert!(
+            stretch_1 < 1e-5,
+            "single pinned constraint exact: {stretch_1}"
+        );
         let _ = &mut chain;
     }
 
@@ -692,5 +961,175 @@ mod tests {
         bad = SolverParams::default();
         bad.damping = 1.5;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn maximum_damping_is_valid_and_zeroes_prior_motion() {
+        let params = SolverParams {
+            gravity: [0.0; 3],
+            wind: [0.0; 3],
+            damping: 1.0,
+            ..SolverParams::default()
+        };
+        assert!(params.validate().is_ok());
+        let json = serde_json::to_value(&params).unwrap();
+        let decoded: SolverParams = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.damping, 1.0);
+
+        let mut particle = Particle::new([1.0, 2.0, 3.0], false);
+        particle.prev_position = [0.0, 1.0, 2.0];
+        step(std::slice::from_mut(&mut particle), &[], &params).unwrap();
+        assert_eq!(particle.position, [1.0, 2.0, 3.0]);
+        assert_eq!(particle.prev_position, [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn non_finite_solver_state_is_rejected_before_mutation() {
+        let mut bad = SolverParams::default();
+        bad.dt = f32::NAN;
+        assert!(bad.validate().is_err());
+        bad = SolverParams::default();
+        bad.gravity[0] = f32::INFINITY;
+        assert!(bad.validate().is_err());
+        bad = SolverParams::default();
+        bad.wind[2] = f32::NEG_INFINITY;
+        assert!(bad.validate().is_err());
+
+        let params = SolverParams::default();
+        let mut particle = Particle::new([1.0, 2.0, 3.0], false);
+        particle.prev_position[0] = f32::NAN;
+        let before_position = particle.position;
+        assert!(step(std::slice::from_mut(&mut particle), &[], &params).is_err());
+        assert_eq!(particle.position, before_position);
+        assert!(particle.prev_position[0].is_nan());
+
+        let mut particle = Particle::new([1.0, 2.0, 3.0], false);
+        let before = particle.position;
+        let constraints = [Constraint {
+            a: 0,
+            b: 0,
+            rest_length: f32::INFINITY,
+        }];
+        assert!(step(std::slice::from_mut(&mut particle), &constraints, &params).is_err());
+        assert_eq!(particle.position, before);
+    }
+
+    #[test]
+    fn finite_extreme_particle_state_cannot_overflow_into_successful_step() {
+        let params = SolverParams {
+            gravity: [0.0; 3],
+            wind: [0.0; 3],
+            damping: 0.0,
+            ..SolverParams::default()
+        };
+        let mut particle = Particle::new([f32::MAX, 0.0, 0.0], false);
+        particle.prev_position[0] = -f32::MAX;
+        let before = particle.clone();
+
+        assert!(step(std::slice::from_mut(&mut particle), &[], &params).is_err());
+        assert_eq!(
+            particle, before,
+            "failed steps must not partially mutate state"
+        );
+    }
+
+    #[test]
+    fn out_of_range_constraint_endpoint_is_rejected_before_mutation() {
+        let params = SolverParams::default();
+        let mut particle = Particle::new([1.0, 2.0, 3.0], false);
+        particle.prev_position = [0.5, 1.5, 2.5];
+        let before = particle.clone();
+        let constraints = [Constraint {
+            a: 0,
+            b: 1,
+            rest_length: 1.0,
+        }];
+
+        assert!(step(std::slice::from_mut(&mut particle), &constraints, &params).is_err());
+        assert_eq!(particle, before);
+    }
+
+    #[test]
+    fn serde_loaded_topology_with_out_of_range_endpoint_is_rejected_by_step() {
+        let mut rope: Rope = serde_json::from_value(serde_json::json!({
+            "particles": [{
+                "position": [1.0, 2.0, 3.0],
+                "prev_position": [0.5, 1.5, 2.5],
+                "pinned": false
+            }],
+            "constraints": [{"a": 0, "b": 1, "rest_length": 1.0}],
+            "rest_length": 1.0
+        }))
+        .unwrap();
+        let before = rope.particles.clone();
+
+        assert!(rope.step(&SolverParams::default()).is_err());
+        assert_eq!(rope.particles, before);
+    }
+
+    #[test]
+    fn deserialization_rejects_invalid_numeric_state() {
+        let bad_constraint = serde_json::json!({"a": 0, "b": 1, "rest_length": -1.0});
+        assert!(serde_json::from_value::<Constraint>(bad_constraint).is_err());
+
+        let mut params = serde_json::to_value(SolverParams::default()).unwrap();
+        params["dt"] = serde_json::json!(-1.0);
+        assert!(serde_json::from_value::<SolverParams>(params).is_err());
+
+        let rope = Rope::new([0.0, 0.0, 0.0], 1, 1.0);
+        let mut rope_json = serde_json::to_value(rope).unwrap();
+        rope_json["rest_length"] = serde_json::json!(-1.0);
+        assert!(serde_json::from_value::<Rope>(rope_json).is_err());
+
+        let blob = SoftBlob::new([0.0, 0.0, 0.0], 1.0, 1, 4);
+        let mut blob_json = serde_json::to_value(blob).unwrap();
+        blob_json["rest_offsets"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<SoftBlob>(blob_json).is_err());
+
+        // serde_json cannot encode IEEE NaN/Infinity numeric tokens. The
+        // same conversion layer used by `try_from` rejects such wire values
+        // for formats that can represent them.
+        assert!(Particle::try_from(ParticleRaw {
+            position: [f32::NAN, 0.0, 0.0],
+            prev_position: [0.0; 3],
+            pinned: false,
+        })
+        .is_err());
+        assert!(SolverParams::try_from(SolverParamsRaw {
+            gravity: [0.0, f32::INFINITY, 0.0],
+            wind: [0.0; 3],
+            damping: 0.01,
+            iterations: 10,
+            dt: 1.0 / 60.0,
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn soft_blob_rejects_invalid_shape_state_before_step() {
+        let mut blob = SoftBlob::new([0.0, 5.0, 0.0], 1.0, 1, 8);
+        let before = blob.particles.clone();
+        blob.shape_stiffness = f32::INFINITY;
+        assert!(blob.step(&SolverParams::default()).is_err());
+        assert_eq!(blob.particles, before);
+    }
+
+    #[test]
+    fn soft_blob_shape_matching_overflow_is_rejected_without_mutation() {
+        let mut blob = SoftBlob {
+            particles: vec![Particle::new([f32::MAX, 0.0, 0.0], false)],
+            constraints: vec![],
+            rest_offsets: vec![[f32::MAX, 0.0, 0.0]],
+            shape_stiffness: 1.0,
+        };
+        let before = blob.particles.clone();
+        let params = SolverParams {
+            gravity: [0.0; 3],
+            wind: [0.0; 3],
+            ..SolverParams::default()
+        };
+
+        assert!(blob.step(&params).is_err());
+        assert_eq!(blob.particles, before);
     }
 }

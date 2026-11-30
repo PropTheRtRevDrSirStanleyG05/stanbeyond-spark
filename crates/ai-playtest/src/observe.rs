@@ -51,10 +51,10 @@ pub struct StuckPoint {
     pub ticks_stalled: u64,
 }
 
-/// Deterministic stall detector: no movement (under `epsilon` per
-/// tick) and no objective progress for `stall_ticks` consecutive ticks
-/// is a stall. Emits one [`StuckPoint`] per stall episode and re-arms
-/// only after the player moves again by more than `epsilon`.
+/// Deterministic stall detector: displacement below `epsilon` (or no
+/// displacement when epsilon is zero) and no objective progress for
+/// `stall_ticks` consecutive ticks is a stall. Emits one [`StuckPoint`]
+/// per stall episode and re-arms after nonzero movement reaches the threshold.
 #[derive(Debug)]
 pub struct StallDetector {
     stall_ticks: u64,
@@ -88,7 +88,10 @@ impl StallDetector {
             return None;
         };
         let moved = match self.last_pos {
-            Some(last) => dist(last, pos) >= self.epsilon,
+            Some(last) => {
+                let distance = dist(last, pos);
+                distance > 0.0 && distance >= self.epsilon
+            }
             None => true, // First sighting is not a stall.
         };
         let progressed = (obs.objective_progress - self.last_progress).abs() >= 1e-6
@@ -131,8 +134,8 @@ pub struct LostSpot {
 /// lost spot. A visit counts when the area changes into this cell.
 #[derive(Debug, Default)]
 pub struct LostDetector {
-    /// area -> (visits, first_tick, last_tick, progress_at_first_visit)
-    seen: std::collections::HashMap<String, (u32, u64, u64, f32)>,
+    /// area -> (visits, first_tick, last_tick, initial_progress, progress_changed)
+    seen: std::collections::HashMap<String, (u32, u64, u64, f32, bool)>,
     last_area: Option<String>,
     reported: std::collections::HashSet<String>,
 }
@@ -145,20 +148,24 @@ impl LostDetector {
     /// Feed one observation; returns a [`LostSpot`] the moment an
     /// area hits its 3rd visit with no objective progress, once per area.
     pub fn observe(&mut self, obs: &TickObservation) -> Option<LostSpot> {
-        if self.last_area.as_deref() == Some(obs.area.as_str()) {
+        let is_new_visit = self.last_area.as_deref() != Some(obs.area.as_str());
+        self.last_area = Some(obs.area.clone());
+        let entry = self.seen.entry(obs.area.clone()).or_insert((
+            0,
+            obs.tick,
+            obs.tick,
+            obs.objective_progress,
+            false,
+        ));
+        if !obs.objective_progress.is_finite() || (obs.objective_progress - entry.3).abs() >= 1e-6 {
+            entry.4 = true;
+        }
+        if !is_new_visit {
             return None; // Still in the same area: not a new visit.
         }
-        self.last_area = Some(obs.area.clone());
-        let entry = self
-            .seen
-            .entry(obs.area.clone())
-            .or_insert((0, obs.tick, obs.tick, obs.objective_progress));
         entry.0 += 1;
         entry.2 = obs.tick;
-        if entry.0 >= 3
-            && !self.reported.contains(&obs.area)
-            && (obs.objective_progress - entry.3).abs() < 1e-6
-        {
+        if entry.0 >= 3 && !self.reported.contains(&obs.area) && !entry.4 {
             self.reported.insert(obs.area.clone());
             return Some(LostSpot {
                 area: obs.area.clone(),
@@ -290,11 +297,37 @@ mod tests {
     }
 
     #[test]
+    fn stall_detector_zero_epsilon_counts_repeated_stationary_observations() {
+        let mut d = StallDetector::new(3, 0.0);
+        assert!(d.observe(&obs(0, 1.0, 0.0)).is_none());
+        assert!(d.observe(&obs(1, 1.0, 0.0)).is_none());
+        assert!(d.observe(&obs(2, 1.0, 0.0)).is_none());
+        let stuck = d
+            .observe(&obs(3, 1.0, 0.0))
+            .expect("repeated stationary observations must stall at zero epsilon");
+        assert_eq!(stuck.position, [1.0, 0.0, 0.0]);
+        assert_eq!(stuck.ticks_stalled, 3);
+    }
+
+    #[test]
+    fn stall_detector_counts_exact_epsilon_movement_as_progress() {
+        let mut d = StallDetector::new(1, 0.05);
+        assert!(d.observe(&obs(0, 0.0, 0.0)).is_none());
+        assert!(d.observe(&obs(1, 0.05, 0.0)).is_none());
+        let stuck = d
+            .observe(&obs(2, 0.05, 0.0))
+            .expect("the stationary tick after threshold movement must stall");
+        assert_eq!(stuck.tick, 2);
+        assert_eq!(stuck.ticks_stalled, 1);
+    }
+
+    #[test]
     fn stall_detector_ignores_a_moving_player() {
         let mut d = StallDetector::new(5, 0.05);
         for t in 0..20 {
             assert!(
-                d.observe(&obs(t, t as f32 * 0.5, t as f32 * 0.01)).is_none(),
+                d.observe(&obs(t, t as f32 * 0.5, t as f32 * 0.01))
+                    .is_none(),
                 "a moving player must never stall"
             );
         }
@@ -379,7 +412,13 @@ mod tests {
     fn lost_detector_ignores_single_visits_and_progress() {
         let mut d = LostDetector::new();
         // Revisit an area, but objective progress advanced: not lost.
-        let seq = [("0,0", 0.0), ("1,0", 0.0), ("0,0", 0.5), ("1,0", 0.6), ("0,0", 0.9)];
+        let seq = [
+            ("0,0", 0.0),
+            ("1,0", 0.0),
+            ("0,0", 0.5),
+            ("1,0", 0.6),
+            ("0,0", 0.9),
+        ];
         for (t, (area, prog)) in seq.iter().enumerate() {
             let o = TickObservation {
                 tick: t as u64,
@@ -390,6 +429,33 @@ mod tests {
                 area: area.to_string(),
             };
             assert!(d.observe(&o).is_none(), "progress means not lost");
+        }
+    }
+
+    #[test]
+    fn lost_detector_does_not_report_after_progress_advances_then_regresses() {
+        let mut d = LostDetector::new();
+        let seq = [
+            ("A", 0.0),
+            ("A", 0.5), // Progress within one area must still disqualify it.
+            ("B", 0.5),
+            ("A", 0.0),
+            ("B", 0.5),
+            ("A", 0.0),
+        ];
+        for (tick, (area, progress)) in seq.into_iter().enumerate() {
+            let observation = TickObservation {
+                tick: tick as u64,
+                player_pos: None,
+                deaths: 0,
+                damage_taken: 0.0,
+                objective_progress: progress,
+                area: area.to_string(),
+            };
+            assert!(
+                d.observe(&observation).is_none(),
+                "a spot must not be reported after objective progress changed"
+            );
         }
     }
 
