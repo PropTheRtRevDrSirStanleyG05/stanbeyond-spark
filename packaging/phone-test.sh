@@ -34,8 +34,22 @@ PHONE_IP="${3:-}"
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
+# `adb` lives in the Android SDK platform-tools dir, which is NOT on
+# PATH in a fresh shell — add it before checking for adb, or step 1
+# fails even though adb is installed. $ANDROID_HOME /
+# $ANDROID_SDK_ROOT win when set; otherwise the default SDK location.
+for _sdk in "${ANDROID_HOME:-$HOME/Android/Sdk}" "${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}"; do
+    if [ -n "$_sdk" ] && [ -d "$_sdk/platform-tools" ]; then
+        case ":$PATH:" in
+            *":$_sdk/platform-tools:"*) ;;
+            *) PATH="$_sdk/platform-tools:$PATH" ;;
+        esac
+    fi
+done
+unset _sdk
+
 if ! command -v adb >/dev/null 2>&1; then
-    echo "adb not found — install Android platform-tools (https://developer.android.com/tools/adb) and put adb on PATH" >&2
+    echo "adb not found — install Android platform-tools (https://developer.android.com/tools/adb) and put adb on PATH (or set ANDROID_HOME to your SDK)" >&2
     exit 1
 fi
 

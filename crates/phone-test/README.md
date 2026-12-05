@@ -72,18 +72,27 @@ packaging/phone-test.sh [PACKAGE] [ACTIVITY] [PHONE_IP]
   `phone_test::DEFAULT_ACTIVITY`; there is no
   `com.stanbeyond.engine.MainActivity` class).
 
-## What is NOT here / honest status (2026-11-27, this VM)
+## What is NOT here / honest status (2026-12-04, this VM)
 
-- **`adb` is NOT installed in this VM** (`which adb` → not found).
-  The crate degrades to a clear `AdbNotFound` error ("install Android
-  platform-tools") and `status()` returns `PhoneStatus::AdbMissing`;
-  this is proven by test, not assumed. No real phone push has been
-  run anywhere yet — that needs a real phone + adb + the APK build.
-- `packaging/android-apk.sh` does **not exist yet** (packaging/
-  currently holds only its README naming it as the planned script).
-  `build_apk()` returns `ApkScriptMissing` until the packaging
-  worker lands it; the install/launch path is fully built and tested
-  against canned adb output.
+- **`adb` IS installed in this VM** at `~/Android/Sdk/platform-tools/adb`
+  (Android Debug Bridge 1.0.41 / 37.0.3-16887417, verified 2026-12-04)
+  — it is just not on `PATH` in a fresh shell (`which adb` → not
+  found). `packaging/phone-test.sh` adds the SDK platform-tools dir
+  to `PATH` before checking for adb, so the scripted path works; the
+  crate's PATH-based lookup still degrades to a clear `AdbNotFound`
+  error ("install Android platform-tools") and `status()` returns
+  `PhoneStatus::AdbMissing` in a fresh shell, while the explicit SDK
+  path runs `adb version` and reports `NoDevice` with no phone
+  connected (proven by test `real_sdk_adb_is_found_when_given_its_path`,
+  not assumed). No real phone push has been run anywhere yet — that
+  needs a real phone + adb + the APK build.
+- `packaging/android-apk.sh` exists (9,853 bytes, landed after this
+  crate was written): `build_apk()` calls it with `bash` and reports
+  `ApkBuildFailed` with the script's stderr when it fails, or the
+  APK path when it succeeds. `ApkScriptMissing` remains only as the
+  honest error when the script is absent (covered by test
+  `build_apk_reports_missing_script_honestly`); the install/launch
+  path is fully built and tested against canned adb output.
 - No USB path in this crate — Wi-Fi only, per the item spec (USB is
   only for the one-time `adb tcpip 5555` setup).
 - Launch success = `am start` exited 0; the crate does not yet

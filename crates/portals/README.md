@@ -38,12 +38,10 @@ planes resolves the first match; the caller re-checks next step).
 Walking back through the same doorway returns to the exterior cell
 with the inverse rebase.
 
-## Streaming integration (trait — the streamer implements it)
+## Streaming integration (trait + scheduler implementation)
 
 The interior cell's chunks load through the world-streaming scheduler
-ahead of the crossing. The world-streaming crate (open-world
-foundation round) does not exist yet in this workspace, so this crate
-defines the contract and the streaming worker implements it:
+ahead of the crossing. The contract is the `ChunkPrefetcher` trait:
 
 ```rust
 pub trait ChunkPrefetcher {
@@ -57,11 +55,22 @@ prefetcher)` warms the destination cell of every portal within range
 of the player. Prefetching must never block on a load and must never
 request a loading screen — the scheduler dedupes repeat calls.
 
-**Seam for the world-streaming worker:** implement `ChunkPrefetcher`
-on the streaming scheduler (e.g. `prefetch_cell` enqueues the cell's
-chunks at background priority) and call `prefetch_nearby` once per
-frame / on player movement. The portal side needs nothing else from
-the streamer, and this crate takes no dependency on it.
+The crate ships a real implementation,
+`StreamingChunkPrefetcher`, which drives the world-streaming
+`StreamingScheduler`'s public API (`request_chunks_for` under the
+`"portals"` owner). The game registers which chunks each cell covers
+(`register_cell` / `register_cell_around`); `prefetch_cell` then
+requests those chunks **plus their neighbours** (a Chebyshev ring of
+`neighbour_radius` chunks, 1 by default) around each cell chunk, so
+walking through the door lands in loaded ground on both sides.
+Requests stay wanted until released
+(`release_chunks_for("portals", …)`). A cell id with no registration
+prefetches nothing — a bare id cannot be mapped to chunks.
+
+**Seam for the world-streaming worker:** nothing further is needed
+on the portal side — call `prefetch_nearby` once per frame / on
+player movement with a `StreamingChunkPrefetcher`. Games with their
+own streamer can implement `ChunkPrefetcher` instead.
 
 ## Editor-UI seam (for the shell/editor worker)
 

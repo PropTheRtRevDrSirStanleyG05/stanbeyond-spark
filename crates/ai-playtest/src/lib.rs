@@ -58,12 +58,20 @@
 //!   is reported on every report and is `false` in the standalone
 //!   server. Positions still change, because the runner moves the
 //!   player with `move_object`.
-//! * The scene has no health / death counters, so [`McpDriver`]
-//!   reports `deaths = 0` and `damage_taken = 0.0` for every tick.
-//!   Difficulty verdicts from a live MCP session therefore rest on
-//!   completion time and stall/lost signals, not on deaths — the
-//!   report says so. Real death/damage signals need a game-side
-//!   counter the engine does not have yet (see README seam).
+//! * Deaths / damage are the play loop's [`engine_core::PlayStats`]
+//!   counters, read live by [`McpDriver`] from `read_scene` (see
+//!   the `driver` module docs for what counts as a death / damage
+//!   and the `record_*` call-site spec for the host play loop).
+//!   They are 0 only when the play loop recorded nothing — e.g. the
+//!   standalone server's simulated play test, where nothing ever
+//!   hits the player. Difficulty verdicts from a live session can
+//!   therefore rest on real deaths, including the `TooHard` branch.
+//! * Balance runs are SEEDED: each run resets the player to a
+//!   seed-derived start ([`driver::PlayDriver::begin_run`]) and
+//!   jitters the movement policy by the seed
+//!   ([`runner::PlaytestRunner::run_for_balance_seeded`]), so N
+//!   runs actually differ. Same seed → same run (reproducible).
+//!   The single playtest session (`run`) stays unseeded legacy.
 //! * The player is the object named `Player` (case-insensitive); if
 //!   there is none, the runner observes without moving anything and
 //!   the report notes that no player was found.
@@ -78,7 +86,7 @@ pub mod runner;
 pub mod testing;
 
 pub use config::AiAssist;
-pub use driver::{DriverSnapshot, McpDriver, PlayDriver, StepInfo};
+pub use driver::{DriverSnapshot, McpDriver, PlayDriver, StepInfo, KILL_PLANE_Y};
 pub use interpreter::{interpreter_for, ByokInterpreter, ModelInterpreter};
 pub use mcp::{playtest_tool_definition, PlaytestTools, DISABLED_MESSAGE};
 pub use observe::{

@@ -7,6 +7,7 @@ fn rename(seq: u64, name: &str) -> Op {
         seq,
         lamport: 7,
         origin: "peer-a".to_string(),
+        scene: 0,
         kind: OpKind::SetProperty {
             id: "obj-coin".to_string(),
             field: "name".to_string(),

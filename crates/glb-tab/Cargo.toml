@@ -9,3 +9,20 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 anyhow = "1"
+
+# GLB resolution (Phase 2b, item 9): reqwest blocking client with a
+# rustls TLS stack (no OpenSSL / native-tls anywhere — same choice as
+# the `mod-browser` and `byok` crates). Roots come from the OS
+# certificate store (`rustls-tls-native-roots`), NOT the static
+# webpki bundle: the OS store is what curl and browsers trust, so a
+# machine whose egress goes through a TLS-intercepting proxy (this
+# VM's sandbox proxy, corporate proxies) still verifies — the webpki
+# bundle rejects the proxy's private CA with `UnknownIssuer`
+# (diagnosed 2026-12-04 via the mod-browser live_diagnose test).
+# Native targets only: wasm32 has no blocking client, so the
+# resolver returns a clear error there instead of pulling in a
+# second HTTP stack.
+# NOTE: target tables must come last in this file — anything after
+# one belongs to that target table, not to [dependencies].
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }

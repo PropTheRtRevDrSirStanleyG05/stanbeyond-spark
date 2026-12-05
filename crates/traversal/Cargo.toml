@@ -8,6 +8,10 @@ description = "Vehicles, mounts and flying traversal for the STANBEYOND Spark: f
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+# Physics queries (ray casts, ground height) for ride_step_physics.
+# Additive queries only — traversal never drives the simulation.
+physics = { path = "../physics" }
+engine-core = { path = "../engine-core" }
 
 [dev-dependencies]
 serde_json = "1"

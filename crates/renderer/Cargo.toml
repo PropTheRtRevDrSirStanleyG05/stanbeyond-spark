@@ -9,12 +9,36 @@ engine-core = { path = "../engine-core" }
 importers = { path = "../importers" }
 softbody = { path = "../softbody" }
 video = { path = "../video" }
-wgpu = "30"
+vr-xr = { path = "../vr-xr" }
+wgpu = { version = "30", features = ["spirv"] }
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 lyon_path = "=1.0.19"
 lyon_tessellation = "=1.0.23"
 anyhow = "1"
+# Config directory for the NGX data path (dlss.rs): dirs 5.0.1 —
+# MIT OR Apache-2.0 (verified in the cached crates.io metadata);
+# already in the workspace lock as a transitive dep.
+dirs = "5"
+# Dynamic loading of the vendored NGX DLSS-G runtime (dlss.rs):
+# dlopen/LoadLibrary at runtime only, no link-time dependency, so
+# the build never depends on vendor/dlss/ being present.
+# libloading 0.8.9 — ISC (verified in the cached crates.io
+# metadata); already in the workspace lock as a transitive dep.
+# Target-gated at the end of this file (2026-12-05): wasm has no
+# dynamic loading, so the loader is compiled out there — an ungated
+# dep warns as unused on wasm32. NOTE: a [target...] table header
+# mid-file would swallow the deps below it; the gate lives last.
+# PNG decoding for 2D sprite textures (decode_png_rgba8).
+# png 0.17.16 — MIT OR Apache-2.0 (verified in the cached
+# crates.io metadata); pure Rust, no C library, wasm32-safe.
+png = "0.17"
+# Raw Vulkan handle types for the stereo submitter (wrapping a
+# runtime-owned VkImage as a wgpu HAL external texture).
+# ash 0.38.0 — MIT OR Apache-2.0 (verified in the cached crates.io
+# metadata); default-features off + std only, so no Vulkan loader
+# is linked (only handle types are used — no Entry is created).
+ash = { version = "0.38", default-features = false, features = ["std"] }
 # Surface presentation (Presenter): raw window/display handles,
 # platform-generic so desktop can reuse the same path later.
 # raw-window-handle 0.6.2 — MIT OR Apache-2.0 OR Zlib (verified
@@ -32,3 +56,8 @@ serde_json = "1"
 # what makes its build script link libX11 (pkg-config).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 x11 = { version = "2.21", features = ["xlib"] }
+
+# libloading, target-gated (see the dlss.rs comment in [dependencies]):
+# wasm has no dynamic loading, so the loader is compiled out there.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+libloading = "0.8"

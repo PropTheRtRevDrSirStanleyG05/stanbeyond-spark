@@ -9,3 +9,35 @@ description = "Video playback model, timestamp-synchronized sessions, and option
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# Timeline binding (V7): the video crate depends on timeline so the
+# timeline crate itself stays untouched.
+timeline = { path = "../timeline" }
+
+[features]
+default = []
+# Kira-backed audio sink (V8) over the existing sfx audio path.
+# Native targets only; headless builds stay audio-device-free.
+native-audio = ["dep:sfx", "dep:kira", "sfx/kira-output"]
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+sfx = { path = "../sfx", optional = true }
+kira = { version = "0.12.6", default-features = false, features = ["cpal"], optional = true }
+
+# Android MediaCodec backend (V9): NDK media APIs. The `media` feature
+# gates AMediaExtractor/AMediaCodec in both crates.
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", default-features = false, features = ["media"] }
+ndk-sys = { version = "0.6", features = ["media"] }
+
+# Web browser-native decode (V10): HTMLVideoElement + canvas readback.
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "HtmlVideoElement",
+    "HtmlMediaElement",
+    "HtmlCanvasElement",
+    "CanvasRenderingContext2d",
+    "ImageData",
+] }

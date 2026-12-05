@@ -175,16 +175,16 @@ impl<'a, R: BalanceRunDriver, A: SuggestionApplier> BalanceSession<'a, R, A> {
 /// deterministic playtest session (no model) against a [`PlayDriver`].
 /// `RunMetrics` come from the playtest report. The runs are authorized
 /// by the BALANCE gates (`BalanceSession` checks `balance_on` first),
-/// so each run uses [`PlaytestRunner::run_for_balance`] — the
+/// so each run uses [`PlaytestRunner::run_for_balance_seeded`] — the
 /// playtest-gated [`PlaytestRunner::run`] would refuse whenever
 /// `playtest_enabled` is off and silently make the balancer need a
 /// third opt-in.
 ///
-/// Honest limit: the playtester's policy is deterministic, so without
-/// game-side randomness the N runs measure the same playthrough N
-/// times. Seeded variation needs a game-side randomizer (see README
-/// seam); until then this driver proves the plumbing — repeated
-/// measurement — not varied play.
+/// Seeded variation (item 3): the seed reaches the session — the
+/// driver resets the player to a seed-derived start and the runner's
+/// movement policy is jittered by the seed — so N runs with different
+/// seeds actually differ instead of replaying one playthrough N
+/// times. Same seed → same run.
 pub struct PlaytestRunDriver<'a, D: PlayDriver> {
     config: &'a AiAssist,
     driver: &'a D,
@@ -199,12 +199,16 @@ impl<'a, D: PlayDriver> PlaytestRunDriver<'a, D> {
 impl<'a, D: PlayDriver> BalanceRunDriver for PlaytestRunDriver<'a, D> {
     fn run_once(&self, seed: u64) -> Result<RunMetrics, String> {
         let runner = PlaytestRunner::new(self.config, self.driver);
-        // `run_for_balance`, not `run`: the balance gates (checked
-        // by `BalanceSession` before any run) authorize this
-        // auto-play, not the playtest gate — `run` would refuse
+        // `run_for_balance_seeded`, not `run`: the balance gates
+        // (checked by `BalanceSession` before any run) authorize
+        // this auto-play, not the playtest gate — `run` would refuse
         // whenever `playtest_enabled` is off, silently making the
         // balancer need a third opt-in. No model is ever consulted.
-        let report = runner.run_for_balance().map_err(|e| e.to_string())?;
+        // The seed is passed through, so each run varies (varied
+        // start + jittered policy) instead of replaying run 1.
+        let report = runner
+            .run_for_balance_seeded(seed)
+            .map_err(|e| e.to_string())?;
         Ok(RunMetrics {
             seed,
             deaths: report.deaths,

@@ -8,6 +8,9 @@ description = "Seamless interiors via portals for the STANBEYOND Spark: walk thr
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+# The streaming scheduler this crate's prefetcher drives (item 54):
+# prefetching requests chunks from world-streaming, never a load.
+world-streaming = { path = "../world-streaming" }
 
 [dev-dependencies]
 serde_json = "1"

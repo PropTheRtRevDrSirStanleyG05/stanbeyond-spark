@@ -36,7 +36,11 @@ pub mod session;
 pub mod wire;
 
 pub use doc::{CollabDoc, LogEntry, OpOutcome};
+pub use netcode::session::SessionAuth;
 pub use op::{Op, OpKind};
 pub use presence::{PeerPresence, PresenceList, STALE_AFTER};
-pub use session::{suggest_peer_id, CollabSession, PendingJoin, Role, SessionStats};
+pub use session::{
+    suggest_peer_id, CollabSession, PendingJoin, Role, SessionStats, CHUNK_MAX_ATTEMPTS,
+    CHUNK_RETRY_INTERVAL, OP_MAX_ATTEMPTS, OP_RETRY_INTERVAL,
+};
 pub use wire::{split_snapshot, CollabMessage, MAX_DATAGRAM, PROTOCOL_VERSION};

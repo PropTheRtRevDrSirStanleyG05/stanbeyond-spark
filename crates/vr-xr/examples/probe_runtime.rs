@@ -31,5 +31,11 @@ fn main() {
         "recommended view size: {}x{}",
         info.recommended_view_size.0, info.recommended_view_size.1
     );
-    println!("horizontal FOV: {} deg", info.horizontal_fov_deg);
+    match info.horizontal_fov_deg {
+        Some(deg) => println!("horizontal FOV: {:.1} deg", deg),
+        // The probe cannot read an FOV (the runtime only
+        // reports it on located views, i.e. once a session is
+        // running) — "unknown", never 0.0.
+        None => println!("horizontal FOV: unknown (no session has located views yet)"),
+    }
 }

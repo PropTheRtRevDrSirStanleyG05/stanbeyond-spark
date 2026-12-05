@@ -13,13 +13,20 @@ sha2 = "0.10"
 
 # Remote catalogs / pack downloads: reqwest blocking client with a
 # rustls TLS stack (no OpenSSL / native-tls anywhere — same choice as
-# the `byok` crate). Native targets only: wasm32 has no blocking
-# client, so the remote-fetch functions return a clear error there
-# instead of pulling in a second HTTP stack.
+# the `byok` crate). Roots come from the OS certificate store
+# (`rustls-tls-native-roots`), NOT the static webpki bundle:
+# the OS store is what curl and browsers trust, so a machine whose
+# egress goes through a TLS-intercepting proxy (this VM's sandbox
+# proxy, corporate proxies) still verifies — the webpki bundle
+# rejects the proxy's private CA with `UnknownIssuer` (diagnosed
+# 2026-12-04 via the live_diagnose test). Native targets only:
+# wasm32 has no blocking client, so the remote-fetch functions
+# return a clear error there instead of pulling in a second HTTP
+# stack.
 # NOTE: target tables must come last in this file — anything after
 # one belongs to that target table, not to [dependencies].
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [dev-dependencies]

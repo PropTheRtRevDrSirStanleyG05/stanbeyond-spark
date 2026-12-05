@@ -121,3 +121,10 @@ xattr = { path = "vendor/xattr" }
 # Nothing else in gpui is changed; drop this patch when upstream fixes
 # the host-cfg gating. See vendor/gpui/build.rs + GPUI_STATUS.md.
 gpui = { path = "vendor/gpui" }
+
+# Release profile (shipping): strip all symbols from release binaries.
+# The Android debug .so was 548 MB unstripped; the shipped Windows .EXE /
+# .deb / AppImage / APK all build release, and the release APK must stay
+# small enough to upload (see packaging/android-apk.sh).
+[profile.release]
+strip = true

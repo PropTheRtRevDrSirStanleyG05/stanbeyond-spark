@@ -8,6 +8,9 @@ description = "NPC population for the STANBEYOND Spark: crowds, daily schedules,
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+# Read-only use of the navmesh crate's pathfinding API (item 52):
+# NPCs walk along NavMesh::find_path waypoints via PathFollower.
+navmesh = { path = "../navmesh" }
 
 [dev-dependencies]
 serde_json = "1"

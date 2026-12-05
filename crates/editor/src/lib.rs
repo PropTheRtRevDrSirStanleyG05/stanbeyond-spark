@@ -53,6 +53,7 @@ pub mod mod_browser_panel;
 #[cfg(feature = "gpui")]
 pub mod modeling;
 pub mod mods_panel;
+pub mod panels;
 pub mod script_panel;
 pub mod share_panel;
 #[cfg(feature = "gpui")]
@@ -111,6 +112,18 @@ pub trait PlaySessionAdapter: 'static {
     fn scene(&self) -> &engine_core::Scene;
     fn body_count(&self) -> usize;
     fn step_ticks(&mut self, ticks: u64);
+
+    /// Live play counters (deaths / damage / kills / falls) the
+    /// session recorded while stepping. Physics-only adapters keep
+    /// the default empty stats; the app's `PlaySession` returns its
+    /// live counters, which the shell mirrors into the chat
+    /// session's MCP `EngineState` (see
+    /// `ChatSession::sync_play_stats`) so the AI playtester's
+    /// `McpDriver` snapshots see the same numbers the Play loop
+    /// recorded instead of a second, never-updated copy.
+    fn play_stats(&self) -> engine_core::PlayStats {
+        engine_core::PlayStats::default()
+    }
 
     /// A terminal script fault is reported here; the session may continue
     /// advancing physics after the script runtime has been disabled.

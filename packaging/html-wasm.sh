@@ -69,6 +69,26 @@ else
 fi
 [ -f "$WASM" ] || { echo "ERROR: wasm output missing: $WASM" >&2; exit 1; }
 
+# Manual wasm-opt (2026-12-05): app/Cargo.toml disables wasm-pack's
+# own wasm-opt step (binaryen 130 validates with bulk-memory /
+# nontrapping-fptoint / sign-ext / mutable-globals / multivalue /
+# reference-types / SIMD all disabled, but Rust 1.100 emits those
+# instructions, so plain `wasm-opt -O` fails with "Fatal: error
+# validating input" — and wasm-pack 0.15.1 ignores a wasm-opt arg
+# list in Cargo.toml metadata). These exact flags were verified to
+# produce a valid optimized wasm (4,778,565 B -> 4,078,332 B on the
+# 2026-12-05 build). If wasm-opt is absent, keep the unoptimized
+# wasm and warn instead of failing the export.
+if command -v wasm-opt >/dev/null 2>&1; then
+    echo "optimizing wasm with wasm-opt (bulk-memory + nontrapping-fptoint + sign-ext + mutable-globals + multivalue + reference-types + simd)..."
+    wasm-opt -O --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-multivalue --enable-reference-types --enable-simd \
+        "$WASM" -o "$WASM.opt.wasm"
+    mv "$WASM.opt.wasm" "$WASM"
+    echo "optimized wasm: $(stat -c%s "$WASM") bytes"
+else
+    echo "WARNING: wasm-opt not found — shipping unoptimized wasm ($(stat -c%s "$WASM") bytes)" >&2
+fi
+
 cat > "$OUT/stanbeyond-game.html" <<'EOF'
 <!DOCTYPE html>
 <html lang="en">

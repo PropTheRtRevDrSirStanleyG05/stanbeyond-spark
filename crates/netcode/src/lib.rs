@@ -61,7 +61,7 @@ pub use interest::{
 };
 pub use rollback::{DesyncInfo, InputArrival, RollbackSession};
 pub use scene_adapter::{proof_scene, SceneSim};
-pub use session::{EntityReplicationFrame, NetSession, Role, SessionStats};
+pub use session::{EntityReplicationFrame, NetSession, Role, SessionAuth, SessionStats};
 pub use sim::{RollbackSim, MAX_PLAYERS, TICK_DT, TICK_HZ};
 pub use test_sim::DeterministicSim;
 pub use transport::{is_version_mismatch_error, Message, UdpTransport, PROTOCOL_VERSION};

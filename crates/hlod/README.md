@@ -60,11 +60,13 @@ no GPU work in this crate.
   pick the atlas layout, or decide the view-direction quantization.
 - Hysteresis is a single margin per region, applied at every
   boundary; per-boundary margins are not modelled.
-- No cross-fade / dithered transition between levels is modelled
-  here — the swap is a hard switch at the hysteresis edge. If the
-  renderer wants a fade, it should blend over a short distance
-  band *inside* the hysteresis margin (where the level is stable)
-  and tell this crate nothing.
+- Cross-fade / dithered transition: `transition()` / `HlodSwapper::transition()`
+  return a `LevelTransition { from, to, blend }` — `blend` ramps 0 -> 1
+  across the hysteresis band around a boundary ([T - h, T + h]) and is
+  0 outside it, 1 where the discrete switch lands. The renderer draws
+  `from` with weight `1 - blend` and `to` with weight `blend` (alpha
+  fade, or dithered by `blend` for opaque geometry). The discrete
+  switch itself is unchanged: it still lands at the hysteresis edge.
 
 ## Tests (11, all passing)
 

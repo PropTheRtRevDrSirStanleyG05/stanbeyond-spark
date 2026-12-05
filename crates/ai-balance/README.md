@@ -39,7 +39,9 @@ off-state proof is zero runs + zero applier calls.)
   suggestions produced, still 0 applier calls (a run never applies).
 - Both on but no call → nothing runs.
 - Accepted suggestion → the right value changes (in-memory applier:
-  all three kinds; real MCP: health via `mass_kg`).
+  all three kinds; real MCP: all three kinds write real
+  `EnemyComponent` fields — health changes `enemy.health`, never
+  `mass_kg`).
 - Rejected suggestion → `SkippedRejected`, 0 applier calls, value unchanged.
 - Apply tool is gated too (gate 2 off + `accepted: true` → refused).
 
@@ -55,36 +57,39 @@ off-state proof is zero runs + zero applier calls.)
 
 All values are clamped (health 1–10000, speed 0.1–50, spawn 0.05–10).
 
-## What "apply" can and cannot do (honest v0.1 limits)
+## What "apply" does
 
-`engine-core` has **no health, speed, or spawn-rate fields**, so the
-MCP server cannot set them directly. `McpApplier` maps:
+`engine-core` has real enemy fields (`GameObject.enemy:
+EnemyComponent` — health / max_health / speed / spawn_rate /
+damage), and `McpApplier` writes them through `set_physics`:
 
 | Stat | MCP mapping | Status |
 |------|-------------|--------|
-| Health | `set_physics` `mass_kg` | Applied — durability proxy, NOT true health; the suggestion says so |
-| Speed | — | `NotAddressable`, nothing mutated |
-| Spawn rate | — | `NotAddressable`, nothing mutated |
+| Health | `set_physics` `enemy_health` (+ `expected_enemy_health` CAS guard on the real health value) | Applied |
+| Speed | `set_physics` `enemy_speed` | Applied |
+| Spawn rate | `set_physics` `enemy_spawn_rate` | Applied |
 
-**Seam for the engine-core / shell worker:** add a real enemy
-component to `GameObject` (or a per-object custom-properties map)
-with `health` / `speed` / `spawn_rate` fields, plus `set_property`
-support for those keys. Then `McpApplier` can map all three kinds
-directly and the `NotAddressable` branches (and the `mass_kg` proxy)
-go away. Until then, do not claim speed/spawn suggestions apply —
-they are reported, not applied.
+Physics `mass_kg` is never touched: a health suggestion changes
+health, not weight. The same fields are settable one by one through
+`set_property` (`enemy.health`, `enemy.max_health`, `enemy.speed`,
+`enemy.spawn_rate`, `enemy.damage`).
 
-Two more seams:
+Two closed seams (were open in v0.1, now built):
 
 - **Enemy stats source**: `EnemyStats` (current health/speed/spawn)
-  comes from the `run_ai_balance` arguments (defaults to 100 / 5 / 1
-  when omitted), not from the scene or inspector. The desktop chat does
-  not yet source or validate those values against inspector settings.
-- **Seeded variation**: `PlaytestRunDriver` runs one deterministic
-  playtest session per run, so without game-side randomness the N runs
-  measure the same playthrough N times. Varied play needs a game-side
-  randomizer / seeded enemy behaviour; until then the driver proves
-  repeated measurement, not varied play.
+  comes from the target's actual `EnemyComponent` in the scene,
+  read by the applier at run time (defaults 100 / 3 / 1 when the
+  target has no component). A `health` / `speed` / `spawn_rate`
+  argument to `run_ai_balance` is an optional override that must
+  agree with the scene — a disagreeing value is refused as a stale
+  call before any run starts.
+- **Seeded variation**: each run is seeded — the driver resets the
+  player to a seed-derived start (±2 units) and the runner's
+  movement policy is jittered by the seed — so N runs actually
+  differ instead of replaying one playthrough N times. Same seed →
+  same run (reproducible). Seeded enemy behaviour also exists in
+  the `enemy-ai` crate (`Enemy::apply_seed_variation`), for the
+  host play loop to vary patrol routes / speed per run.
 
 ## Editor integration
 
@@ -102,10 +107,9 @@ applied, or call the apply tool. Only the user's checkbox selections
 and Apply action can do that. `run_ai_balance` remains host-routed from
 the editor chat, not registered in `mcp-server`'s own `tools/list`.
 
-The interface reports health as applied through the documented
-`mass_kg` durability proxy. Selected speed and spawn-rate suggestions
-are not mutated and show their `not_addressable` reasons. The Android
-chat layout does not yet render this review list or Apply control.
+The interface reports health as applied through the real
+`enemy.health` field. The Android chat layout renders the same
+review list and Apply control as the desktop layout.
 
 ## Layout
 

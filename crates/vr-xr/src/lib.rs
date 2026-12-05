@@ -12,25 +12,31 @@
 //!
 //! - Head pose drives the scene camera: [`scene::apply_head_pose_to_scene`]
 //!   writes the head pose into the scene's `Camera` object (creating
-//!   a `vr_head_camera` object when the scene has none). This updates
-//!   scene data but does not set `Scene.active_camera_id` or submit
-//!   OpenXR per-eye views. Per-eye views come from
+//!   a `vr_head_camera` object when the scene has none) and makes it
+//!   the active camera (`Scene.active_camera_id`). Per-eye views come from
 //!   [`views::stereo_views`]: the head pose offset by ±IPD/2 along
 //!   the head's right axis, each with its own asymmetric
 //!   projection matrix ([`views::projection_matrix_vulkan`]); these
-//!   matrices are not yet submitted for rendering.
+//!   matrices are submitted for rendering only when a
+//!   [`openxr_backend::StereoSubmitter`] is installed.
 //! - Controller poses are exposed to the scene and to scripts:
 //!   [`scene::sync_controllers_to_scene`] keeps
 //!   `vr_controller_left` / `vr_controller_right` objects in sync
 //!   with the tracked poses, so Lua/Basic scripts can read them
 //!   with the existing `get_object` calls, and
 //!   [`session::VrSession::controller_state`] gives the raw
-//!   trigger/grip/thumbstick state.
+//!   trigger/grip/thumbstick state. The real backend fills those
+//!   states from an OpenXR action set (grip poses, trigger /
+//!   squeeze floats, thumbstick, X/A/Y/B/menu buttons, haptics);
+//!   [`session::VrSession::trigger_haptic`] fires a pulse.
 //! - Dropdowns/checkboxes only, like every other panel: the
 //!   editor's VR panel (`crates/editor/src/vr_panel.rs`) is a
 //!   mode dropdown (Off / Mock preview / Headset) plus an enable
 //!   checkbox plus an IPD value. VR is OFF by default. No node
-//!   graph anywhere. No built-in AI.
+//!   graph anywhere. No built-in AI. The IPD value drives Mock
+//!   preview only — in Headset mode the headset owns the IPD
+//!   (the runtime-located eye poses already encode it) and the
+//!   panel says so.
 //!
 //! # Graceful degradation (binding)
 //!
@@ -67,6 +73,11 @@
 //!   [`openxr_backend::StereoSubmitter`]: the renderer implements
 //!   it by drawing the scene twice (once per eye view) into the
 //!   OpenXR swapchain images and submitting the projection layer.
+//!   The renderer installs its submitter + Vulkan handles on a
+//!   session built with [`session::VrSession::new`] through
+//!   [`session::VrSession::install_submitter`] /
+//!   [`session::VrSession::install_vulkan_handles`] (or hands a
+//!   pre-configured backend to [`session::VrSession::with_backend`]).
 //!
 //! # Honesty bar (binding, spec §3f item 36)
 //!

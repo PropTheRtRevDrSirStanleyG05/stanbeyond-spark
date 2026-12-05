@@ -58,6 +58,26 @@ maintainer = "PropTheRtRevDrSirStanleyG05 <StanleyG05@webname.com>"
 [package.metadata.android.application.activity]
 name = "android.app.NativeActivity"
 
+# wasm-pack: binaryen 130 (the version wasm-pack 0.15.1 downloads)
+# validates the wasm with bulk-memory / nontrapping-fptoint /
+# sign-ext / mutable-globals / multivalue / reference-types / SIMD
+# all DISABLED by default, but Rust 1.100 emits those instructions
+# (memory.copy/fill, i32.trunc_sat_f32_u, ...), so plain `wasm-opt -O`
+# fails with "Fatal: error validating input" — and wasm-pack 0.15.1
+# IGNORES the wasm-opt metadata here (verified 2026-12-05: cargo
+# metadata shows it present and parsed, wasm-pack still invokes
+# plain `-O`). The operative fix is the ~/.cargo/bin/wasm-opt
+# WRAPPER (a real file, not the old symlink — writing through the
+# symlink once overwrote the real binaryen binary; it was restored
+# from the binaryen 130 release tarball): it appends all seven
+# --enable-* flags to every invocation. packaging/html-wasm.sh also
+# runs wasm-opt manually with the same flags as belt-and-braces.
+# Verified flags turn a 4,778,565 B wasm into a valid 4,078,332 B
+# optimized one. If the wrapper is ever lost (VM replacement),
+# recreate it — the plain symlink breaks the build.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
+
 [dependencies]
 engine-core = { path = "../crates/engine-core" }
 physics = { path = "../crates/physics" }
@@ -68,6 +88,26 @@ byok = { path = "../crates/byok" }
 mcp-server = { path = "../crates/mcp-server" }
 glb-tab = { path = "../crates/glb-tab" }
 sfx = { path = "../crates/sfx" }
+# Phase 2b play seams (app/src/play_seams.rs): the runtime-hook crates
+# the per-tick seam drives. rich-text is intentionally absent — it has
+# no per-tick hook by design (layout is computed on demand).
+anim-state = { path = "../crates/anim-state" }
+destructible = { path = "../crates/destructible" }
+adaptive-music = { path = "../crates/adaptive-music" }
+touch-controls = { path = "../crates/touch-controls" }
+particles = { path = "../crates/particles" }
+postfx = { path = "../crates/postfx" }
+lod = { path = "../crates/lod" }
+environment = { path = "../crates/environment" }
+spatial-audio = { path = "../crates/spatial-audio" }
+spine = { path = "../crates/spine" }
+origin = { path = "../crates/origin" }
+terrain-stream = { path = "../crates/terrain-stream" }
+regions = { path = "../crates/regions" }
+world-streaming = { path = "../crates/world-streaming" }
+navmesh = { path = "../crates/navmesh" }
+video = { path = "../crates/video" }
+softbody = { path = "../crates/softbody" }
 serde_json = "1"
 anyhow = "1"
 # Target-specific tokio (see root Cargo.toml note): the wasm family
@@ -82,9 +122,11 @@ tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 # wasm-bindgen 0.2.130 (MIT OR Apache-2.0) + web-sys 0.3.107
 # (MIT OR Apache-2.0) — licences verified in the cached crates.io
 # metadata before adding. wgpu is the same 30 the renderer crate
-# uses; the web module needs it directly for the surface render
-# (the renderer itself is headless-only). Native builds never pay
-# for any of these.
+# uses; the web module needs it directly to create the canvas
+# surface and request the browser's adapter/device, which it
+# then hands to the renderer crate (Renderer::from_device +
+# create_presenter_from_surface). Native builds never pay for
+# any of these.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 # Required by #[wasm_bindgen] on async fns (init_render returns a

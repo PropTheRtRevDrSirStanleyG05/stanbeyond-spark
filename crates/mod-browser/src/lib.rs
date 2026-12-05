@@ -38,6 +38,7 @@
 
 pub mod browser;
 pub mod catalog;
+pub mod panel;
 
 pub use browser::{
     BrowserListing, EnableOutcome, ModBrowserState, TrustInfo, NATIVE_TRUST_WARNING,
@@ -46,3 +47,4 @@ pub use catalog::{
     CatalogEntry, CatalogSource, CommunityCatalog, CATALOG_VERSION, MAX_PACK_DOWNLOAD_BYTES,
     MAX_REMOTE_CATALOG_BYTES,
 };
+pub use panel::{render_panel, render_panel_text, PanelAction, PanelRow, PanelView};

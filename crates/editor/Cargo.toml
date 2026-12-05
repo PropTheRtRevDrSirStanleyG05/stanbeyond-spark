@@ -72,6 +72,46 @@ path = "../collab"
 # the OpenXR backend. VR is off by default.
 [dependencies.vr-xr]
 path = "../vr-xr"
+# Editor panels (Phase 2b core wiring, part 1 — see
+# src/panels/mod.rs): one panel module per round/core system, each
+# rendering real UI over the real crate state. The panel modules
+# own the UI state; the crates own the models.
+[dependencies.versioning]
+path = "../versioning"
+[dependencies.save-system]
+path = "../save-system"
+[dependencies.localization]
+path = "../localization"
+[dependencies.dialogue]
+path = "../dialogue"
+[dependencies.quest-runner]
+path = "../quest-runner"
+[dependencies.sprite-editor]
+path = "../sprite-editor"
+[dependencies.prefabs]
+path = "../prefabs"
+[dependencies.hud]
+path = "../hud"
+[dependencies.timeline]
+path = "../timeline"
+[dependencies.enemy-ai]
+path = "../enemy-ai"
+[dependencies.viewport-tools]
+path = "../viewport-tools"
+[dependencies.editor-layouts]
+path = "../editor-layouts"
+[dependencies.docs]
+path = "../docs"
+[dependencies.platform-services]
+path = "../platform-services"
+[dependencies.build-presets]
+path = "../build-presets"
+# Live asset reimport (G6): the `live-reimport` crate owns the
+# poll-mtime watcher + reimport through the importers crate. The
+# shell's `poll_live_changes` runs the reimport on every live
+# poll (see shell.rs) — this dependency is the wiring it uses.
+[dependencies.live-reimport]
+path = "../live-reimport"
 
 # Target-specific tokio (see root Cargo.toml): native gets the
 # multi-thread runtime; the wasm family gets current-thread only —
@@ -90,6 +130,11 @@ android-ui = ["dep:renderer"]
 # Native-only SFX preset preview in the desktop shell. Kept separate
 # from default/headless builds; no audio device is opened at startup.
 native-audio-preview = ["dep:sfx", "sfx/kira-output"]
+# Native audio sync for the video preview panel (see
+# video_preview.rs): enables `video/native-audio` (kira sink over
+# the sfx audio path, MIT OR Apache-2.0). Activates the
+# `#[cfg(feature = "native-audio")]` wiring in video_preview.rs.
+native-audio = ["video/native-audio"]
 
 # Gamepad detection (gilrs 0.11). Not default: gilrs has no Android
 # backend, so Android builds must not pull it in.
@@ -132,6 +177,12 @@ optional = true
 [dev-dependencies]
 # Tests build mod-pack fixtures with the same zip version engine-core uses.
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# GPUI test support for view-level shell tests (gpui 0.2.2's
+# `test-support` feature). Dev-only: never pulled into the editor
+# library or the shipped apps.
+[dev-dependencies.gpui]
+version = "=0.2.2"
+features = ["test-support"]
 
 [[example]]
 name = "gpui_probe"

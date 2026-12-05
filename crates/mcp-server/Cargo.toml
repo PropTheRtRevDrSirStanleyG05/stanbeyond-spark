@@ -12,6 +12,11 @@ anyhow = "1"
 base64 = "0.22"
 engine-core = { path = "../engine-core" }
 input = { path = "../input" }
+# Real mesh parsing for import_glb / import_model (item 7): the
+# importers crate parses GLB/glTF/OBJ geometry (vertex/triangle
+# counts, mesh analysis for auto-colliders) instead of the server
+# only validating file headers.
+importers = { path = "../importers" }
 # Lua/Basic execution (run_lua / run_basic / create_script validation):
 # the scripting crate owns the one Lua runtime (mlua) + the Basic
 # transpiler, so the MCP server uses it instead of a second runtime.

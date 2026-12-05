@@ -29,26 +29,31 @@
 //! [`BalanceSession::apply_accepted`] applies only accepted
 //! suggestions and leaves rejected ones untouched (proven by test).
 //!
-//! # What "apply" can and cannot do (honest v0.1 limits)
+//! # What "apply" does (real fields, no proxy)
 //!
-//! `engine-core` has NO health, speed, or spawn-rate fields, so the
-//! MCP server cannot set them directly. [`McpApplier`] maps:
+//! `engine-core` has real enemy fields now (`GameObject.enemy:
+//! EnemyComponent` — health / max_health / speed / spawn_rate /
+//! damage), and [`McpApplier`] writes them through `set_physics`:
 //!
-//! * Health → `set_physics` `mass_kg` (a durability proxy — heavier
-//!   enemies take more to move/kill in the physics sense; it is NOT
-//!   true health, and the suggestion says so in `mcp_mapping`).
-//! * Speed → NOT addressable via MCP (`set_property` rejects unknown
-//!   keys; there is no speed property). Applying returns
-//!   [`ApplyOutcome::NotAddressable`] and mutates nothing.
-//! * Spawn rate → NOT addressable via MCP (no spawner property in
-//!   the scene). Same outcome.
+//! * Health → `set_physics` `enemy_health`, guarded by
+//!   `expected_enemy_health` (compare-and-set on the REAL health
+//!   value, captured at run time; a suggestion whose `before` no
+//!   longer matches the scene is refused as stale).
+//! * Speed → `set_physics` `enemy_speed`.
+//! * Spawn rate → `set_physics` `enemy_spawn_rate`.
 //!
-//! The seam the shell / engine-core owner must close is an enemy
-//! component with real `health` / `speed` / `spawn_rate` fields
-//! (see README). Until then, tests prove application against an
-//! in-memory applier (all three kinds) and against the real MCP
-//! server (health applies via `mass_kg`; speed/spawn refuse without
-//! mutating).
+//! Physics `mass_kg` is never touched: a health suggestion changes
+//! health, not weight. The before-values come from the target's
+//! actual `EnemyComponent` in the scene (see [`mcp`]); a supplied
+//! health/speed/spawn_rate that disagrees with the scene is refused
+//! as a stale call.
+//!
+//! # Seeded runs
+//!
+//! Each run of a balance pass is SEEDED: the driver resets the
+//! player to a seed-derived start and the runner's movement policy
+//! is jittered by the seed (see [`session::PlaytestRunDriver`]), so
+//! N runs actually differ. Same seed → same run (reproducible).
 
 pub mod applier;
 pub mod mcp;

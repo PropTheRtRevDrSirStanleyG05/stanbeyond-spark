@@ -87,12 +87,20 @@ modified). Tools used: `read_scene`, `run_play_test`, `move_object`,
   `false` in the standalone server (reported on every report).
   Positions still change, because the runner moves the player with
   `move_object`.
-- The scene has **no health / death counters**, so `McpDriver` reports
-  `deaths = 0` and `damage_taken = 0.0` for every tick. Difficulty
-  verdicts from a live MCP session therefore rest on completion time
-  and stall/lost signals, not deaths — the report says so. Real
-  death/damage signals need a game-side counter the engine does not
-  have yet.
+- Deaths / damage are the play loop's `PlayStats` counters, read
+  **live** by `McpDriver` from `read_scene`. What counts as a death
+  (fall below the kill plane at `y < -10`, enemy attack or collision
+  damage reducing health to 0), damage (one hit's magnitude),
+  kill and fall — and where the host play loop calls `record_*` —
+  is specified in `src/driver.rs` (the `record_*` call-site spec).
+  Counters are 0 only when the play loop recorded nothing (e.g. the
+  standalone simulated play test). Difficulty verdicts from a live
+  session can therefore rest on real deaths, including `TooHard`.
+- Balance runs are **seeded**: each run resets the player to a
+  seed-derived start (`PlayDriver::begin_run`, ±2 units on x/z) and
+  jitters the movement step by ±20% (`run_for_balance_seeded`), so
+  N runs actually differ. Same seed → same run. The single playtest
+  session (`run`) stays unseeded legacy.
 - The player is the object named `Player` (case-insensitive). With no
   such object the runner observes without moving anything and the
   report notes it.
