@@ -20,12 +20,16 @@
 //!   `get_local` API, so the debug library is the only route.
 //!   They are read **inside the hook, while the coroutine is still
 //!   running**, just before the hook yields — never after the yield
-//!   returns to Rust. Measured in mlua 0.11.6 / Lua 5.4:
-//!   `debug.getlocal` sweeps on a coroutine suspended at a
-//!   hook-yield leave residue that accumulates across pauses —
-//!   sweeps 1-3 read true values, the 4th reads shifted ones
-//!   (`a` reads as `b`'s value, `c` as `4` — a value the script
-//!   never computed), while a script that is never swept reads
+//!   returns to Rust. Measured in mlua 0.11.6 / Lua 5.4 (6
+//!   consecutive yields of `local a = 1 local b = 2 local c = 3
+//!   for i = 1, 6 do local _ = i * 2 end print(a, b, c)`):
+//!   post-yield `debug.getlocal` sweeps corrupt the suspended
+//!   coroutine itself, not just the reads — the FIRST sweep reads
+//!   true and leaves the running values intact, but a SECOND
+//!   sweep shifts the first local by +1 (`a` reads 2, then 3,
+//!   4, 5 on later sweeps; the running code finally prints
+//!   `6 2 3` instead of `1 2 3`), and each further sweep shifts
+//!   it by another +1. A script that is never swept reads
 //!   correctly at any pause and execution itself is unaffected.
 //!   So the snapshot is taken in the hook (where the coroutine is
 //!   running and the reads are well-defined), stored in the
@@ -47,6 +51,64 @@
 //!   Approximation, stated honestly: an outer local the inner
 //!   function did NOT capture still resolves in a watch (the inner
 //!   function genuinely cannot see it).
+//! * **Conditional breakpoints.** A breakpoint may carry a
+//!   condition expression, evaluated in the debuggee in the paused
+//!   frame's scope (the same wrapper-function mechanism as a
+//!   watch, with the same execution budget). A false / nil /
+//!   erroring condition does NOT pause: the hook still yields at
+//!   the line, the session evaluates the condition against the
+//!   snapshot scope and immediately resumes, so the script keeps
+//!   running. Every encounter still counts as a hit (see below).
+//! * **Hit counts.** The hook counts every encounter of a
+//!   breakpoint line, condition or not. [`ScriptEngine::debug_hit_counts`]
+//!   reports the per-line counts; the panel displays them next to
+//!   the breakpoint gutter.
+//! * **Deferred pauses.** mlua only yields from a hook when the
+//!   thread is yieldable at that point, and silently ignores the
+//!   yield otherwise (mlua 0.11.6 `state.rs`: `lua_isyieldable`
+//!   check, "We can yield only at yieldable points, otherwise
+//!   ignore and continue"). A breakpoint inside a Lua function a
+//!   C function calls back into (e.g. a `table.sort` comparator)
+//!   therefore does not stop at its own line. The hook records
+//!   the pause it tried to take (`pending_pause`); the next hook
+//!   invocation proves the yield was ignored (a suspended
+//!   coroutine fires no more hooks), so the hook retries the
+//!   pause at that next line event — the first yieldable point
+//!   after the breakpoint line, still inside the same logical
+//!   step. The resulting pause is marked `deferred` in
+//!   [`PauseInfo`]: its line is the line where the pause finally
+//!   landed, not the breakpoint line. If the script finishes
+//!   before any later hook event, the deferred pause never lands
+//!   (the run simply finishes) — that is the honest limit of the
+//!   mechanism, and it is why the panel shows the deferred line.
+//! * **Pre-yield snapshots.** A script that yields by itself
+//!   (`coroutine.yield` in user code) pauses with no hook
+//!   snapshot — the fallback used to sweep the suspended
+//!   coroutine's locals, which reads true once or twice but
+//!   corrupts across repeated sweeps (see the module docs). The
+//!   hook now snapshots at the `coroutine.yield` *call* (a C
+//!   function named `yield`, detected in the Call event) —
+//!   before the yield happens, while the coroutine is running —
+//!   and the fallback uses that snapshot. As a backstop the
+//!   fallback is allowed exactly one post-yield sweep per
+//!   session (measured safe — a second sweep corrupts); after
+//!   that it reuses the last cached scope rather than sweeping
+//!   again, so repeated yields can never accumulate corruption. Honest scope note: the sandbox
+//!   deliberately excludes the coroutine library (engine.rs),
+//!   so user code cannot self-yield today — this whole path is
+//!   defense-in-depth for a yield with no hook pause, and the
+//!   repeated-yield test drives it with a synthetic yielding
+//!   hook rather than `coroutine.yield`.
+//! * **Tail calls are frame replacements.** A tail call
+//!   (`return f()`) does NOT count as `depth += 1`: the caller's
+//!   frame is replaced, so the single Ret event for the
+//!   tail-called function balances the original Call's `+1`.
+//!   Counting tail calls as calls made the depth read high on
+//!   long tail-call chains and made step-over wait past the
+//!   caller's next line (it never saw a line at or below the
+//!   pause depth until the whole chain returned). Step-out is
+//!   unaffected: the Ret still drops the depth by one, landing
+//!   the caller at the depth it had before the call.
 //! * **Line events follow the VM, not the source text.** Step-into
 //!   lands on the called function's first statement's line
 //!   (measured — an earlier doc note claiming single-statement
@@ -65,16 +127,16 @@
 //!   fires for lines that execute. The breakpoint stays set; it
 //!   simply never pauses (standard debugger behaviour for an
 //!   unbound breakpoint).
-//! * mlua only yields from a hook when the thread is yieldable at
-//!   that point. Pure-Lua scripts are yieldable at every line. A
-//!   breakpoint inside a Lua function that a C function calls back
-//!   into (e.g. a `table.sort` comparator) may be skipped — the
-//!   yield is silently ignored there and execution continues.
-//! * Step depth is tracked by counting call/return hook events.
-//!   Tail calls (`return f()`) count as a call, so a long tail-call
-//!   chain can make the depth read high; step-over then waits for
-//!   the whole chain to return. Basic scripts never emit tail
-//!   calls.
+//! * A breakpoint inside a Lua function that a C function calls
+//!   back into (e.g. a `table.sort` comparator) is DEFERRED, not
+//!   skipped: the pause lands at the next yieldable line event
+//!   after the breakpoint line (see "Deferred pauses" above) and
+//!   is marked `deferred` in [`PauseInfo`]. If the script ends
+//!   first, the pause never lands.
+//! * A condition expression that errors never pauses (the error
+//!   is kept in [`ScriptEngine::debug_last_condition_error`]);
+//!   a condition may not assign to locals (it is evaluated as an
+//!   expression in the paused scope, like a watch).
 //! * A watch expression runs Lua code on the main thread while the
 //!   script is paused. It can read (and, if it assigns to a
 //!   global, mutate) engine state — the same caveat every Lua
@@ -142,6 +204,12 @@ pub struct PauseInfo {
     /// the chunk's own call counts; a function called from the
     /// top level pauses at depth 2).
     pub depth: usize,
+    /// True when the pause was deferred: the hook's yield at the
+    /// breakpoint line was ignored (non-yieldable point, e.g.
+    /// inside a C-called-back Lua function) and the pause landed
+    /// at the next yieldable line event instead, so `line` is
+    /// that later line, not the breakpoint line.
+    pub deferred: bool,
     /// Locals (+ upvalues) of the top frame (temporaries filtered out).
     pub locals: Vec<LocalVar>,
     /// Call stack, top frame first.
@@ -183,11 +251,30 @@ enum DebugMode {
 /// Native only: absent on wasm32.
 #[cfg(not(target_family = "wasm"))]
 struct DebugControl {
-    breakpoints: BTreeSet<usize>,
+    /// Breakpoint lines -> condition expression (`None` =
+    /// unconditional). Evaluated in the debuggee after the pause
+    /// (see `debug_resume_checked`); a false condition resumes.
+    breakpoints: HashMap<usize, Option<String>>,
     mode: DebugMode,
     pause_depth: usize,
     depth: usize,
     paused: Option<(PauseReason, usize, usize)>,
+    /// A pause the hook tried to take whose yield was ignored
+    /// (non-yieldable point): (reason, breakpoint line, depth).
+    /// The next hook invocation proves the yield failed, so the
+    /// hook retries the pause there. Cleared when a resume starts
+    /// (the pause was consumed) and when the retry lands.
+    pending_pause: Option<(PauseReason, usize, usize)>,
+    /// Snapshot taken at a `coroutine.yield` call, before the
+    /// yield — the script-yield fallback uses this instead of
+    /// sweeping the suspended coroutine. Taken and consumed per
+    /// resume (cleared when a resume starts).
+    pre_yield_snapshot: Option<(PauseInfo, Vec<(String, Value)>)>,
+    /// Encounters per breakpoint line (condition or not).
+    hits: HashMap<usize, u64>,
+    /// The latest condition-evaluation error, if any (a
+    /// condition that errors never pauses).
+    last_condition_error: Option<String>,
     /// True while the hook is reading the snapshot (nested debug
     /// calls fire the hook again — they must return at once).
     busy: bool,
@@ -197,13 +284,17 @@ struct DebugControl {
 
 #[cfg(not(target_family = "wasm"))]
 impl DebugControl {
-    fn new(breakpoints: BTreeSet<usize>) -> Self {
+    fn new(breakpoints: HashMap<usize, Option<String>>) -> Self {
         Self {
             breakpoints,
             mode: DebugMode::Run,
             pause_depth: 0,
             depth: 0,
             paused: None,
+            pending_pause: None,
+            pre_yield_snapshot: None,
+            hits: HashMap::new(),
+            last_condition_error: None,
             busy: false,
             snapshot: None,
         }
@@ -222,6 +313,11 @@ pub(crate) struct ActiveDebug {
     /// docs) and cached for watches. Empty while running / before
     /// the first pause.
     cached_scope: Vec<(String, Value)>,
+    /// Post-yield snapshot sweeps taken so far this session
+    /// (the script-yield fallback). Capped — after the cap the
+    /// fallback reuses the cached scope instead of sweeping
+    /// again, so repeated yields cannot accumulate corruption.
+    yield_sweeps: usize,
 }
 
 /// wasm32 stub: no debug session can ever exist (no Lua VM).
@@ -243,6 +339,25 @@ impl ScriptEngine {
         language: ScriptLanguage,
         source: &str,
         breakpoints: &BTreeSet<usize>,
+    ) -> Result<DebugOutcome, ScriptError> {
+        let conditional: HashMap<usize, Option<String>> =
+            breakpoints.iter().map(|line| (*line, None)).collect();
+        self.debug_start_with_conditions(name, language, source, &conditional)
+    }
+
+    /// Like [`debug_start`](Self::debug_start), but each
+    /// breakpoint line may carry a condition expression
+    /// (`None` = unconditional). A condition is evaluated in the
+    /// debuggee in the paused frame's scope after the hook
+    /// pauses; a false / nil / erroring condition resumes
+    /// immediately, so the script does not stop there — but the
+    /// encounter still counts as a hit.
+    pub fn debug_start_with_conditions(
+        &self,
+        name: &str,
+        language: ScriptLanguage,
+        source: &str,
+        breakpoints: &HashMap<usize, Option<String>>,
     ) -> Result<DebugOutcome, ScriptError> {
         if self.debug.borrow().is_some() {
             return Err(ScriptError::Debug(
@@ -281,6 +396,35 @@ impl ScriptEngine {
                 if ctrl.lock().unwrap().busy {
                     return Ok(VmState::Continue);
                 }
+                // Deferred pause retry: a pending pause means the
+                // hook tried to yield at an earlier event and the
+                // yield was silently ignored (non-yieldable point)
+                // — otherwise this hook would not be firing at all.
+                // Retry the pause at this event (Line / Count
+                // only, so the depth accounting below stays clean).
+                // If the yield is ignored again, the pending pause
+                // stays set and the next event retries once more.
+                if matches!(debug.event(), DebugEvent::Line | DebugEvent::Count) {
+                    let pending = ctrl.lock().unwrap().pending_pause;
+                    if let Some((reason, bp_line, _bp_depth)) = pending {
+                        let line = debug.current_line().unwrap_or(bp_line);
+                        // The pause lands at this line, at the
+                        // depth the coroutine is at NOW (the
+                        // breakpoint's depth is stale — the
+                        // comparator frame is gone by the time a
+                        // yieldable point arrives).
+                        let depth = ctrl.lock().unwrap().depth;
+                        return take_pause(
+                            lua,
+                            &thread_for_hook,
+                            &ctrl,
+                            reason,
+                            line,
+                            depth,
+                            true,
+                        );
+                    }
+                }
                 if debug.event() == DebugEvent::Count {
                     if hook_budget.fetch_sub(LUA_HOOK_INTERVAL as usize, Ordering::Relaxed)
                         <= LUA_HOOK_INTERVAL as usize
@@ -292,12 +436,50 @@ impl ScriptEngine {
                     return Ok(VmState::Continue);
                 }
                 match debug.event() {
-                    DebugEvent::Call | DebugEvent::TailCall => {
-                        // Tail calls replace the frame, but counting
-                        // them as +1 keeps the depth from ever
-                        // reading too LOW (which would make step-out
-                        // pause early); see the module docs.
+                    DebugEvent::Call => {
+                        // A `coroutine.yield` call in user code:
+                        // snapshot NOW, before the yield, while
+                        // the coroutine is running — the resume
+                        // fallback uses this instead of sweeping
+                        // the suspended coroutine (see the module
+                        // docs). The called function is a C
+                        // function named `yield`; a Lua function
+                        // the user happened to name `yield` is
+                        // not one. At a Call event the callee's
+                        // frame is on top, so the caller's frame
+                        // is level 2 (the nested debug call
+                        // itself is level 0, the callee level 1).
+                        let is_yield = debug.names().name.as_deref() == Some("yield")
+                            && debug.source().what == "C";
+                        let depth = ctrl.lock().unwrap().depth;
+                        if is_yield {
+                            let line = debug.current_line().unwrap_or(0);
+                            ctrl.lock().unwrap().busy = true;
+                            let snapshot = read_pause_snapshot(
+                                lua,
+                                &thread_for_hook,
+                                PauseReason::Step,
+                                line,
+                                depth,
+                                2,
+                            );
+                            let mut c = ctrl.lock().unwrap();
+                            c.busy = false;
+                            if let Ok(s) = snapshot {
+                                c.pre_yield_snapshot = Some(s);
+                            }
+                        }
                         ctrl.lock().unwrap().depth += 1;
+                        Ok(VmState::Continue)
+                    }
+                    DebugEvent::TailCall => {
+                        // A tail call REPLACES the caller's frame:
+                        // the one Ret event for the tail-called
+                        // function balances the original Call's
+                        // +1, so the depth must not move here.
+                        // Counting it (+1) made long tail-call
+                        // chains read high and broke step-over
+                        // across them; see the module docs.
                         Ok(VmState::Continue)
                     }
                     DebugEvent::Ret => {
@@ -309,17 +491,18 @@ impl ScriptEngine {
                         let Some(line) = debug.current_line() else {
                             return Ok(VmState::Continue);
                         };
-                        let (mode, pause_depth, depth, hit) = {
-                            let c = ctrl.lock().unwrap();
-                            (
-                                c.mode,
-                                c.pause_depth,
-                                c.depth,
-                                c.breakpoints.contains(&line),
-                            )
+                        let (mode, pause_depth, depth, is_bp) = {
+                            let mut c = ctrl.lock().unwrap();
+                            let is_bp = c.breakpoints.contains_key(&line);
+                            if is_bp {
+                                // Every encounter counts as a hit,
+                                // condition or not.
+                                *c.hits.entry(line).or_insert(0) += 1;
+                            }
+                            (c.mode, c.pause_depth, c.depth, is_bp)
                         };
                         let should_pause = match mode {
-                            DebugMode::Run => hit,
+                            DebugMode::Run => is_bp,
                             DebugMode::StepInto => true,
                             DebugMode::StepOver => depth <= pause_depth,
                             DebugMode::StepOut => depth < pause_depth,
@@ -332,36 +515,7 @@ impl ScriptEngine {
                         } else {
                             PauseReason::Step
                         };
-                        // Read the snapshot NOW, while the
-                        // coroutine is running (see the module
-                        // docs — a post-yield read corrupts after
-                        // a few pauses). The lock is dropped
-                        // across the read: the nested debug calls
-                        // re-enter this hook, and they must be
-                        // able to take the lock to see `busy`.
-                        ctrl.lock().unwrap().busy = true;
-                        let snapshot =
-                            read_pause_snapshot(lua, &thread_for_hook, reason, line, depth, 1);
-                        let mut c = ctrl.lock().unwrap();
-                        c.busy = false;
-                        // Pause even if the snapshot read failed —
-                        // the breakpoint must stop execution; the
-                        // panel then shows an empty inspection.
-                        c.snapshot = Some(match snapshot {
-                            Ok(s) => s,
-                            Err(_) => (
-                                PauseInfo {
-                                    reason,
-                                    line,
-                                    depth,
-                                    locals: Vec::new(),
-                                    stack: Vec::new(),
-                                },
-                                Vec::new(),
-                            ),
-                        });
-                        c.paused = Some((reason, line, depth));
-                        Ok(VmState::Yield)
+                        take_pause(lua, &thread_for_hook, &ctrl, reason, line, depth, false)
                     }
                     _ => Ok(VmState::Continue),
                 }
@@ -372,14 +526,34 @@ impl ScriptEngine {
             control,
             last_pause: None,
             cached_scope: Vec::new(),
+            yield_sweeps: 0,
         };
-        let outcome = self.debug_resume_inner(&mut active, DebugMode::Run)?;
+        let outcome = self.debug_resume_checked(&mut active, DebugMode::Run)?;
         // Keep the session alive while paused; a finished / failed
         // run has no coroutine left to resume.
         if matches!(outcome, DebugOutcome::Paused(_)) {
             *self.debug.borrow_mut() = Some(active);
         }
         Ok(outcome)
+    }
+
+    /// Per-line breakpoint hit counts for the live session
+    /// (empty when no session is running).
+    pub fn debug_hit_counts(&self) -> HashMap<usize, u64> {
+        self.debug
+            .borrow()
+            .as_ref()
+            .map(|a| a.control.lock().unwrap().hits.clone())
+            .unwrap_or_default()
+    }
+
+    /// The latest conditional-breakpoint evaluation error, if
+    /// any (a condition that errors never pauses).
+    pub fn debug_last_condition_error(&self) -> Option<String> {
+        self.debug
+            .borrow()
+            .as_ref()
+            .and_then(|a| a.control.lock().unwrap().last_condition_error.clone())
     }
 
     /// True while a debug session is paused (a coroutine waiting
@@ -460,11 +634,60 @@ impl ScriptEngine {
                 ));
             }
         };
-        let outcome = self.debug_resume_inner(&mut active, mode)?;
+        let outcome = self.debug_resume_checked(&mut active, mode)?;
         if matches!(outcome, DebugOutcome::Paused(_)) {
             *self.debug.borrow_mut() = Some(active);
         }
         Ok(outcome)
+    }
+
+    /// Resume, then apply conditional breakpoints: a pause at a
+    /// breakpoint line whose condition evaluates false in the
+    /// paused scope is NOT a stop — resume again (in Run mode)
+    /// until a pause with a true / unconditional breakpoint, a
+    /// step pause, completion, or an error. The hook already
+    /// counted the encounter as a hit. Evaluation runs on the
+    /// snapshot scope with the watch execution budget, never by
+    /// re-reading the coroutine.
+    fn debug_resume_checked(
+        &self,
+        active: &mut ActiveDebug,
+        mode: DebugMode,
+    ) -> Result<DebugOutcome, ScriptError> {
+        let mut outcome = self.debug_resume_inner(active, mode)?;
+        loop {
+            let DebugOutcome::Paused(pause) = &outcome else {
+                return Ok(outcome);
+            };
+            if pause.reason != PauseReason::Breakpoint {
+                return Ok(outcome);
+            }
+            let condition = {
+                let c = active.control.lock().unwrap();
+                c.breakpoints.get(&pause.line).cloned().flatten()
+            };
+            let Some(expr) = condition else {
+                return Ok(outcome);
+            };
+            // Evaluate in the paused frame's scope (the snapshot
+            // the hook took). `eval_in_scope` returns the raw
+            // value so Lua truthiness is exact (only nil/false
+            // are false — the number 0 and the string "false"
+            // are true).
+            let scope = active.cached_scope.clone();
+            match self.eval_in_scope(&scope, &expr) {
+                Ok(Value::Nil) | Ok(Value::Boolean(false)) => {
+                    // Condition false: keep running.
+                }
+                Ok(_) => return Ok(outcome),
+                Err(e) => {
+                    active.control.lock().unwrap().last_condition_error =
+                        Some(e.to_string());
+                    // An erroring condition never pauses.
+                }
+            }
+            outcome = self.debug_resume_inner(active, DebugMode::Run)?;
+        }
     }
 
     /// Resume the coroutine with `mode` set, then translate the
@@ -480,6 +703,12 @@ impl ScriptEngine {
             c.mode = mode;
             c.pause_depth = active.last_pause.as_ref().map(|p| p.depth).unwrap_or(0);
             c.paused = None;
+            // A pause recorded before this resume was consumed
+            // (or never landed); a snapshot taken at a yield call
+            // in an earlier resume belongs to that resume, not
+            // this one.
+            c.pending_pause = None;
+            c.pre_yield_snapshot = None;
         }
         match active.thread.resume::<MultiValue>(()) {
             Ok(_) => {
@@ -507,13 +736,56 @@ impl ScriptEngine {
                     };
                     let (pause, scope) = match snapshot {
                         Some(s) => s,
-                        // Script-yield fallback: no hook snapshot
-                        // exists, so take a best-effort post-yield
-                        // one (a single sweep reads true — the
-                        // corruption only accumulates across
-                        // repeated sweeps, and a script yield is a
-                        // one-off; see the module docs).
-                        None => self.debug_snapshot(&active.thread, reason, line, depth)?,
+                        None => {
+                            // Script-yield fallback, in preference
+                            // order (see the module docs):
+                            // 1. the snapshot the hook took at the
+                            //    `coroutine.yield` call, before
+                            //    the yield — running-coroutine
+                            //    reads, always true;
+                            // 2. one post-yield sweep, while the
+                            //    session is still under the sweep
+                            //    cap (a single sweep reads true);
+                            // 3. the last cached scope, refreshed
+                            //    with the current line/depth —
+                            //    stale, but never corrupt, and it
+                            //    keeps repeated yields from
+                            //    accumulating bad reads.
+                            if let Some(s) = {
+                                let mut c = active.control.lock().unwrap();
+                                c.pre_yield_snapshot.take()
+                            } {
+                                s
+                            } else if active.yield_sweeps < MAX_POST_YIELD_SWEEPS {
+                                active.yield_sweeps += 1;
+                                self.debug_snapshot(&active.thread, reason, line, depth)?
+                            } else {
+                                let locals = active
+                                    .cached_scope
+                                    .iter()
+                                    .map(|(name, value)| LocalVar {
+                                        name: name.clone(),
+                                        value: value_to_string(value),
+                                    })
+                                    .collect();
+                                let stack = active
+                                    .last_pause
+                                    .as_ref()
+                                    .map(|p| p.stack.clone())
+                                    .unwrap_or_default();
+                                (
+                                    PauseInfo {
+                                        reason,
+                                        line,
+                                        depth,
+                                        deferred: false,
+                                        locals,
+                                        stack,
+                                    },
+                                    active.cached_scope.clone(),
+                                )
+                            }
+                        }
                     };
                     active.cached_scope = scope;
                     active.last_pause = Some(pause.clone());
@@ -567,21 +839,96 @@ impl ScriptEngine {
         scope: &[(String, Value)],
         expr: &str,
     ) -> Result<String, ScriptError> {
+        match self.eval_in_scope(scope, expr) {
+            Ok(value) => Ok(value_to_string(&value)),
+            Err(e) => Ok(format!("error: {e}")),
+        }
+    }
+
+    /// The raw-value form of [`eval_watch_in_scope`](Self::eval_watch_in_scope):
+    /// returns the Lua value itself (so callers can test Lua
+    /// truthiness exactly) and the error as an `Err` instead of
+    /// an `"error: ..."` string. Same scope binding, same
+    /// execution budget.
+    fn eval_in_scope(
+        &self,
+        scope: &[(String, Value)],
+        expr: &str,
+    ) -> Result<Value, ScriptError> {
         let params = scope
             .iter()
             .map(|(n, _)| n.as_str())
             .collect::<Vec<_>>()
             .join(", ");
         let chunk = format!("return function({params}) return ({expr}) end");
-        match self.with_execution_budget(|| {
+        self.with_execution_budget(|| {
             let func: Function = self.lua.load(&chunk).eval()?;
             let args: Vec<Value> = scope.iter().map(|(_, v)| v.clone()).collect();
             func.call::<Value>(MultiValue::from_vec(args))
-        }) {
-            Ok(value) => Ok(value_to_string(&value)),
-            Err(e) => Ok(format!("error: {e}")),
-        }
+        })
+        .map_err(ScriptError::from)
     }
+}
+
+/// Post-yield snapshot sweeps allowed per debug session before
+/// the script-yield fallback stops sweeping the suspended
+/// coroutine and reuses the last cached scope instead. Measured
+/// (see the module docs): exactly ONE sweep reads true and
+/// leaves the running values intact; a second sweep shifts the
+/// first local by +1, and each further sweep by another +1.
+/// The cap is 1, not 0, so the first fallback yield still gets
+/// a true snapshot (the aliased-yield case, where the Call-event
+/// detector misses `coroutine.yield` and no pre-yield snapshot
+/// exists); later yields reuse the cached scope, so repeated
+/// yields can never accumulate corruption.
+#[cfg(not(target_family = "wasm"))]
+const MAX_POST_YIELD_SWEEPS: usize = 1;
+
+/// Take a pause from inside the hook: read the snapshot NOW,
+/// while the coroutine is running (see the module docs — a
+/// post-yield read corrupts after a few pauses), record where the
+/// pause was taken, mark the pause as pending (the yield below
+/// may be silently ignored at a non-yieldable point, in which
+/// case the next hook invocation retries it), and return
+/// [`VmState::Yield`]. The lock is dropped across the snapshot
+/// read: the nested debug calls re-enter the hook, and they must
+/// be able to take the lock to see `busy`.
+/// Pause even if the snapshot read failed — the breakpoint must
+/// stop execution; the panel then shows an empty inspection.
+#[cfg(not(target_family = "wasm"))]
+fn take_pause(
+    lua: &mlua::Lua,
+    thread: &Thread,
+    ctrl: &Arc<Mutex<DebugControl>>,
+    reason: PauseReason,
+    line: usize,
+    depth: usize,
+    deferred: bool,
+) -> mlua::Result<VmState> {
+    ctrl.lock().unwrap().busy = true;
+    let snapshot = read_pause_snapshot(lua, thread, reason, line, depth, 1);
+    let mut c = ctrl.lock().unwrap();
+    c.busy = false;
+    c.snapshot = Some(match snapshot {
+        Ok((mut pause, scope)) => {
+            pause.deferred = deferred;
+            (pause, scope)
+        }
+        Err(_) => (
+            PauseInfo {
+                reason,
+                line,
+                depth,
+                deferred,
+                locals: Vec::new(),
+                stack: Vec::new(),
+            },
+            Vec::new(),
+        ),
+    });
+    c.paused = Some((reason, line, depth));
+    c.pending_pause = Some((reason, line, depth));
+    Ok(VmState::Yield)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -603,6 +950,24 @@ impl ScriptEngine {
         _breakpoints: &BTreeSet<usize>,
     ) -> Result<DebugOutcome, ScriptError> {
         Err(ScriptError::LuaUnavailable)
+    }
+
+    pub fn debug_start_with_conditions(
+        &self,
+        _name: &str,
+        _language: ScriptLanguage,
+        _source: &str,
+        _breakpoints: &HashMap<usize, Option<String>>,
+    ) -> Result<DebugOutcome, ScriptError> {
+        Err(ScriptError::LuaUnavailable)
+    }
+
+    pub fn debug_hit_counts(&self) -> HashMap<usize, u64> {
+        HashMap::new()
+    }
+
+    pub fn debug_last_condition_error(&self) -> Option<String> {
+        None
     }
 
     pub fn debug_active(&self) -> bool {
@@ -688,6 +1053,7 @@ fn read_pause_snapshot(
             reason,
             line,
             depth,
+            deferred: false,
             locals,
             stack,
         },
@@ -1113,7 +1479,239 @@ mod tests {
     }
 
     #[test]
-    fn debug_second_start_while_running_is_an_error() {
+    fn debug_conditional_breakpoint_false_never_stops() {
+        let eng = engine();
+        let src = "local x = 1\nx = 2\nprint(x)\n";
+        let mut cond = HashMap::new();
+        cond.insert(2usize, Some("x > 5".to_string()));
+        let outcome = eng
+            .debug_start_with_conditions("cond-false.lua", ScriptLanguage::Lua, src, &cond)
+            .expect("start");
+        assert!(
+            matches!(outcome, DebugOutcome::Finished),
+            "false condition must not stop: {outcome:?}"
+        );
+        assert!(eng.logs().iter().any(|l| l.contains('2')));
+        assert!(!eng.debug_active());
+    }
+
+    #[test]
+    fn debug_conditional_breakpoint_true_stops_and_counts_hits() {
+        let eng = engine();
+        let src = "local x = 0\nfor i = 1, 3 do\n  x = x + i\nend\nprint(x)\n";
+        let mut cond = HashMap::new();
+        cond.insert(3usize, Some("x >= 3".to_string()));
+        let outcome = eng
+            .debug_start_with_conditions("cond-true.lua", ScriptLanguage::Lua, src, &cond)
+            .expect("start");
+        // Iterations 1-2 hit line 3 with x == 0, 1 (condition
+        // false, no stop); iteration 3 hits it with x == 3.
+        let DebugOutcome::Paused(pause) = outcome else {
+            panic!("expected a pause once x >= 3, got {outcome:?}");
+        };
+        assert_eq!(pause.reason, PauseReason::Breakpoint);
+        assert_eq!(pause.line, 3);
+        assert!(!pause.deferred);
+        assert_eq!(eng.debug_eval_watch("x").unwrap(), "3");
+        assert_eq!(eng.debug_hit_counts().get(&3), Some(&3));
+        assert!(matches!(
+            eng.debug_continue().expect("continue"),
+            DebugOutcome::Finished
+        ));
+        assert!(eng.logs().iter().any(|l| l.contains('6')));
+    }
+
+    #[test]
+    fn debug_conditional_breakpoint_hit_counts_grow_across_pauses() {
+        let eng = engine();
+        let src = "local total = 0\nfor i = 1, 3 do\n  total = total + i\nend\nprint(total)\n";
+        let mut outcome = eng
+            .debug_start("hits.lua", ScriptLanguage::Lua, src, &bp(&[3]))
+            .expect("start");
+        for expected_hits in [1u64, 2, 3] {
+            let DebugOutcome::Paused(pause) = outcome else {
+                panic!("expected pause #{expected_hits}, got {outcome:?}");
+            };
+            assert_eq!(pause.line, 3);
+            assert_eq!(eng.debug_hit_counts().get(&3), Some(&expected_hits));
+            outcome = eng.debug_continue().expect("continue");
+        }
+        assert!(matches!(outcome, DebugOutcome::Finished));
+        assert!(eng.logs().iter().any(|l| l.contains('6')));
+    }
+
+    #[test]
+    fn debug_erroring_condition_never_pauses_and_reports_the_error() {
+        let eng = engine();
+        let src = "local x = 1\nx = 2\nx = 3\n";
+        let mut cond = HashMap::new();
+        cond.insert(2usize, Some("1 +".to_string()));
+        cond.insert(3usize, None);
+        let outcome = eng
+            .debug_start_with_conditions("cond-err.lua", ScriptLanguage::Lua, src, &cond)
+            .expect("start");
+        // Line 2's condition errors (no stop); line 3's plain
+        // breakpoint stops, and the error is still recorded.
+        let DebugOutcome::Paused(pause) = outcome else {
+            panic!("expected a pause at line 3, got {outcome:?}");
+        };
+        assert_eq!(pause.line, 3);
+        assert!(
+            eng.debug_last_condition_error()
+                .is_some_and(|e| !e.is_empty()),
+            "the condition error must be recorded"
+        );
+        assert!(matches!(
+            eng.debug_continue().expect("continue"),
+            DebugOutcome::Finished
+        ));
+    }
+
+    #[test]
+    fn debug_tail_call_chain_keeps_depth_flat_and_step_over_works() {
+        let eng = engine();
+        let src = "local function count(n)\n  if n == 0 then return 0 end\n  return count(n - 1)\nend\nlocal r = count(50)\nprint(r)\n";
+        let outcome = eng
+            .debug_start("tail.lua", ScriptLanguage::Lua, src, &bp(&[2]))
+            .expect("start");
+        let DebugOutcome::Paused(p) = outcome else {
+            panic!("expected pause at line 2, got {outcome:?}");
+        };
+        // First entry: chunk (1) + count (1) = depth 2.
+        assert_eq!(p.line, 2);
+        assert_eq!(p.depth, 2);
+        // Step over the `if` line: lands on the tail-call line,
+        // still depth 2.
+        let outcome = eng.debug_step_over().expect("step over");
+        let DebugOutcome::Paused(p) = outcome else {
+            panic!("expected pause at line 3, got {outcome:?}");
+        };
+        assert_eq!(p.line, 3);
+        assert_eq!(p.depth, 2);
+        // Step over the tail call itself: the next line event is
+        // the next iteration's line 2 — depth must STILL be 2
+        // (old code read 3 here and step-over waited for the
+        // whole 50-deep chain to return).
+        let outcome = eng.debug_step_over().expect("step over tail call");
+        let DebugOutcome::Paused(p) = outcome else {
+            panic!("expected pause at the next iteration, got {outcome:?}");
+        };
+        assert_eq!(p.line, 2);
+        assert_eq!(p.depth, 2, "tail calls must not inflate depth");
+        eng.debug_stop();
+    }
+
+    #[test]
+    fn debug_repeated_script_yields_keep_true_locals() {
+        // The sandbox deliberately excludes the coroutine library
+        // (engine.rs: scripts cannot yield by themselves — the
+        // library would let threads bypass the per-thread
+        // instruction hooks), so a self-yield cannot come from
+        // user code today. The script-yield fallback in
+        // `debug_resume_inner` is defense-in-depth for a yield
+        // with no hook pause, and this test drives it directly:
+        // a synthetic hook yields at line 5 WITHOUT recording a
+        // pause — exactly what a `coroutine.yield()` in user code
+        // would look like to the resume layer — six times in a
+        // row. Every pause must read the true locals (a=1, b=2,
+        // c=3): the first resume may sweep the suspended
+        // coroutine once (cap 1 — measured safe), later ones
+        // must reuse the cached scope instead of sweeping again,
+        // so the reads cannot accumulate the shift the old
+        // unbounded sweep showed (second sweep onward). The
+        // final print proves the running values stayed true.
+        let eng = engine();
+        let src = "local a = 1\nlocal b = 2\nlocal c = 3\nfor i = 1, 6 do\n  local _ = i * 2\nend\nprint(a, b, c)\n";
+        let func: mlua::Function = eng.lua.load(src).set_name("yield.lua").into_function().unwrap();
+        let thread = eng.lua.create_thread(func).unwrap();
+        thread
+            .set_hook(
+                mlua::HookTriggers::new().every_line(),
+                |_, debug| {
+                    if debug.current_line() == Some(5) {
+                        Ok(mlua::VmState::Yield)
+                    } else {
+                        Ok(mlua::VmState::Continue)
+                    }
+                },
+            )
+            .unwrap();
+        let mut active = ActiveDebug {
+            thread,
+            control: Arc::new(Mutex::new(DebugControl::new(HashMap::new()))),
+            last_pause: None,
+            cached_scope: Vec::new(),
+            yield_sweeps: 0,
+        };
+        for yield_no in 1..=6 {
+            let outcome = eng
+                .debug_resume_inner(&mut active, DebugMode::Run)
+                .expect("resume");
+            let DebugOutcome::Paused(pause) = outcome else {
+                panic!("expected yield pause #{yield_no}, got {outcome:?}");
+            };
+            assert_eq!(pause.line, 5, "yield pause #{yield_no} line");
+            assert!(pause
+                .locals
+                .iter()
+                .any(|l| l.name == "a" && l.value == "1"));
+            assert!(pause
+                .locals
+                .iter()
+                .any(|l| l.name == "b" && l.value == "2"));
+            assert!(pause
+                .locals
+                .iter()
+                .any(|l| l.name == "c" && l.value == "3"));
+        }
+        assert_eq!(active.yield_sweeps, 1, "the sweep cap must bind");
+        let outcome = eng
+            .debug_resume_inner(&mut active, DebugMode::Run)
+            .expect("resume");
+        assert!(matches!(outcome, DebugOutcome::Finished));
+        assert!(eng.logs().iter().any(|l| l.contains("1\t2\t3")));
+    }
+
+
+
+
+
+
+
+
+
+
+    #[test]
+    fn debug_breakpoint_inside_sort_comparator_is_deferred_not_skipped() {
+        let eng = engine();
+        let src = "local t = {3, 1, 2}\nlocal function cmp(a, b)\n  return a < b\nend\ntable.sort(t, cmp)\nprint(t[1], t[2], t[3])\n";
+        let outcome = eng
+            .debug_start("sort.lua", ScriptLanguage::Lua, src, &bp(&[3]))
+            .expect("start");
+        // Either the hook yields directly inside the comparator
+        // (line 3, not deferred) or the yield is ignored there
+        // and the pause is deferred to the next yieldable line
+        // (line 6, deferred). What must NOT happen is the
+        // breakpoint being silently skipped: the run must pause.
+        let DebugOutcome::Paused(pause) = outcome else {
+            panic!("comparator breakpoint must pause (directly or deferred), got {outcome:?}");
+        };
+        assert!(
+            (pause.line == 3 && !pause.deferred) || (pause.line == 6 && pause.deferred),
+            "unexpected deferred pause: line {} deferred {}",
+            pause.line,
+            pause.deferred
+        );
+        assert!(matches!(
+            eng.debug_continue().expect("continue"),
+            DebugOutcome::Finished
+        ));
+        // `print` joins its args with tabs (engine.rs).
+        assert!(eng.logs().iter().any(|l| l.contains("1\t2\t3")));
+    }
+
+    #[test]
+    fn debug_start_while_a_session_runs_is_an_error() {
         let eng = engine();
         let src = "local x = 1\nlocal y = 2\n";
         let outcome = eng

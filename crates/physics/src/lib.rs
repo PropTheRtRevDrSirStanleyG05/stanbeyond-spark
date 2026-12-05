@@ -530,6 +530,11 @@ struct PhysicsSnapshotRef<'a> {
     world3d: &'a r3::PhysicsWorld,
     soft_bodies: &'a BTreeMap<String, TetrahedralBody>,
     soft_body_proxies: &'a BTreeMap<String, r3::SoftBodyHandle>,
+    /// Last controller force per body (see `PhysicsWorld::
+    /// controller_forces`): restored with the worlds so a
+    /// resimulated frame subtracts the force the snapshotted
+    /// timeline actually had.
+    controller_forces: &'a HashMap<String, Vec3>,
 }
 
 #[derive(Deserialize)]
@@ -542,6 +547,8 @@ struct PhysicsSnapshotOwned {
     soft_bodies: BTreeMap<String, TetrahedralBody>,
     #[serde(default)]
     soft_body_proxies: BTreeMap<String, r3::SoftBodyHandle>,
+    #[serde(default)]
+    controller_forces: HashMap<String, Vec3>,
 }
 
 fn snapshot_body_identity(
@@ -583,6 +590,21 @@ fn snapshot_body_identity(
     }
 }
 
+/// One ray hit in the 3D world, from [`PhysicsWorld::cast_ray_3d`].
+/// (`Clone`, not `Copy`: `object_id` is a `String`.)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RayHit {
+    /// Distance from the ray origin to the hit, in metres.
+    pub distance: f32,
+    /// World-space hit point.
+    pub point: Vec3,
+    /// World-space surface normal at the hit (unit, pointing out of
+    /// the hit surface, toward the ray's origin side).
+    pub normal: Vec3,
+    /// Id of the object hit, if the collider belongs to a body.
+    pub object_id: Option<String>,
+}
+
 /// The physics simulation: a Rapier 2D world and a Rapier 3D world driven
 /// from an [`engine_core::Scene`].
 ///
@@ -617,6 +639,17 @@ pub struct PhysicsWorld {
     soft_body_proxies: BTreeMap<String, r3::SoftBodyHandle>,
     /// Last transactional-step failure for each FEM body, cleared on success.
     soft_body_errors: HashMap<String, String>,
+    /// Last controller force applied to each body, by object id (see
+    /// [`apply_controller_force`](Self::apply_controller_force)).
+    /// The controller sink is built fresh every frame, so the
+    /// bookkeeping has to live in the world, not in the sink — a
+    /// per-sink map would forget the last force at the end of the
+    /// frame and the next frame would stack a new force on top of
+    /// the old one. Part of the rollback snapshot (see
+    /// `snapshot_worlds_json`): restoring a snapshot restores the
+    /// map with it, so a resimulated frame subtracts the force the
+    /// snapshotted timeline actually had.
+    controller_forces: HashMap<String, Vec3>,
     accumulator: f32,
     collision_events: Vec<CollisionEventInfo>,
     dispatch: DispatchRegistry<String>,
@@ -630,6 +663,18 @@ impl Default for PhysicsWorld {
 
 fn finite_vec3(value: Vec3) -> bool {
     value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+}
+
+/// "Up" for a gravity vector: the direction opposite the pull, i.e.
+/// the direction things fall away from. At zero (or non-finite)
+/// gravity there is no down, so it falls back to +Y.
+fn up_from_gravity(gravity: Vec3) -> Vec3 {
+    let len = (gravity.x * gravity.x + gravity.y * gravity.y + gravity.z * gravity.z).sqrt();
+    if !len.is_finite() || len < 1e-9 {
+        Vec3::new(0.0, 1.0, 0.0)
+    } else {
+        Vec3::new(-gravity.x / len, -gravity.y / len, -gravity.z / len)
+    }
 }
 
 /// Pending impulses and their predicted velocity change while a batch of
@@ -750,6 +795,7 @@ impl PhysicsWorld {
             soft_bodies: BTreeMap::new(),
             soft_body_proxies: BTreeMap::new(),
             soft_body_errors: HashMap::new(),
+            controller_forces: HashMap::new(),
             accumulator: 0.0,
             collision_events: Vec::new(),
             dispatch: default_collision_registry(),
@@ -1343,6 +1389,103 @@ impl PhysicsWorld {
         true
     }
 
+    /// Remove a rigid body and its collider from the world, by scene
+    /// object id. This is the counterpart of [`add_object`](Self::add_object):
+    /// the play loop calls it when an event destroys an object, so
+    /// no ghost collider survives the scene object (a destroyed
+    /// crate must stop blocking the player). Rapier's own
+    /// `remove_body` drops the body together with its attached
+    /// collider(s); the record and its id index are removed here
+    /// too, so the id can be reused by a later `add_object`.
+    ///
+    /// Returns `true` when a body was removed, `false` — and changes
+    /// nothing — when the id has no rigid body. That includes
+    /// unknown ids and FEM-only ids (tetrahedral bodies live in
+    /// `soft_bodies`, not here; remove those with
+    /// [`remove_tetrahedral_body`](Self::remove_tetrahedral_body)),
+    /// so callers can invoke it for every destroyed id without
+    /// checking first.
+    pub fn remove_body(&mut self, id: &str) -> bool {
+        let Some(&idx) = self.by_id.get(id) else {
+            return false;
+        };
+        let Some(rec) = self.bodies.get(idx) else {
+            return false;
+        };
+        // Copy the handles out first: removing from the Rapier
+        // world borrows `self` mutably, which a live borrow of
+        // `self.bodies` would forbid.
+        let (is_2d, body2d, body3d) = (rec.is_2d, rec.body2d, rec.body3d);
+        if is_2d {
+            if let Some(handle) = body2d {
+                self.world2d.remove_body(handle);
+            }
+        } else if let Some(handle) = body3d {
+            self.world3d.remove_body(handle);
+        }
+        // Forget any remembered controller force: a later object
+        // reusing this id must not inherit a force subtracted from
+        // a body that no longer exists.
+        self.controller_forces.remove(id);
+        self.by_id.remove(id);
+        // `swap_remove` moves the last record into `idx`; fix its
+        // index so later lookups still find it.
+        let removed = self.bodies.swap_remove(idx);
+        debug_assert_eq!(removed.object_id, id);
+        if idx < self.bodies.len() {
+            let moved_id = self.bodies[idx].object_id.clone();
+            self.by_id.insert(moved_id, idx);
+        }
+        true
+    }
+
+    /// Teleport a dynamic body to a new position, waking it if it
+    /// was sleeping. The write half of [`position_of`](Self::position_of)
+    /// for moves the simulation must keep: the play loop uses it
+    /// for `MoveObject` event actions (a scene-only move would be
+    /// overwritten by the next sync) and for fall respawns. Linear
+    /// velocity is zeroed — a teleported body keeps no momentum
+    /// from where it was, so a respawned player does not keep
+    /// falling and a moved crate does not keep sliding. Rotation
+    /// is untouched. For 2D bodies only `x`/`y` are used (`z` is
+    /// always 0 in the 2D world, matching `position_of`).
+    ///
+    /// Returns `false` — and changes nothing — when the id has no
+    /// body, the body is static, or the position contains a
+    /// non-finite component. Static bodies are refused like the
+    /// other mutators (`set_linear_velocity` et al.): moving a
+    /// static platform is a scene edit, not a teleport.
+    pub fn set_body_position(&mut self, id: &str, position: Vec3) -> bool {
+        if !finite_vec3(position) {
+            return false;
+        }
+        let Some(rec) = self.record_for(id) else {
+            return false;
+        };
+        if rec.is_static {
+            return false;
+        }
+        if rec.is_2d {
+            let Some(handle) = rec.body2d else {
+                return false;
+            };
+            let body = &mut self.world2d.bodies[handle];
+            body.set_translation(r2::Vector::new(position.x, position.y), true);
+            body.set_linvel(r2::Vector::ZERO, true);
+        } else {
+            let Some(handle) = rec.body3d else {
+                return false;
+            };
+            let body = &mut self.world3d.bodies[handle];
+            body.set_translation(
+                r3::Vector::new(position.x, position.y, position.z),
+                true,
+            );
+            body.set_linvel(r3::Vector::ZERO, true);
+        }
+        true
+    }
+
     /// Add a continuous force (N) to a dynamic body, waking it up.
     /// Rapier semantics, documented because they surprise: the force
     /// is **added** to the body's persistent user force and is applied
@@ -1431,19 +1574,78 @@ impl PhysicsWorld {
         true
     }
 
+    /// Set the controller's force on a dynamic body, per-frame **set**
+    /// semantics for the controller's own force only: the world
+    /// remembers the last force applied through this method for each
+    /// body and subtracts just that one before applying the new one,
+    /// because Rapier user forces persist until reset — adding a
+    /// controller's per-frame force on top of last frame's would
+    /// accumulate without bound. Forces from other sources (an
+    /// explosion applied with [`apply_force`](Self::apply_force), a
+    /// script, another system) are left intact: this method never
+    /// calls `reset_forces`. This is the method the controllers
+    /// crate's `PhysicsWorldSink` calls; the sink itself is built
+    /// fresh every frame, so the bookkeeping lives here, in the
+    /// world, where it survives across sink instances.
+    ///
+    /// Two assumptions, both documented, not hidden. (1) One
+    /// controller per body: the record is per body id, not per sink,
+    /// so two controllers driving the same body fight over the slot
+    /// (each subtracts the other's last force). (2) Nothing else
+    /// calls `reset_forces` on a driven body between controller
+    /// frames: if it does, the recorded last force is already gone
+    /// from the world, and the next call subtracts a force that is
+    /// not there — the body briefly feels the negative of the old
+    /// controller force for one frame, until the following call
+    /// corrects it.
+    ///
+    /// Returns `false` — and changes nothing — when the id has no
+    /// body, the body is static, or the force contains a non-finite
+    /// component. On a failed apply the previously subtracted force
+    /// is restored, so the body is left exactly as it was.
+    pub fn apply_controller_force(&mut self, id: &str, force: Vec3) -> bool {
+        let last = self
+            .controller_forces
+            .get(id)
+            .copied()
+            .unwrap_or(Vec3::zero());
+        if last != Vec3::zero() {
+            // `apply_force` adds to the persistent user force, so a
+            // negated last force subtracts it. A failure here (the
+            // body vanished or is static) means there is no live
+            // force to subtract; fall through and let the new apply
+            // fail the same way.
+            let _ = self.apply_force(id, Vec3::new(-last.x, -last.y, -last.z));
+        }
+        if self.apply_force(id, force) {
+            if force == Vec3::zero() {
+                self.controller_forces.remove(id);
+            } else {
+                self.controller_forces.insert(id.to_string(), force);
+            }
+            true
+        } else if last != Vec3::zero() {
+            let _ = self.apply_force(id, last);
+            false
+        } else {
+            false
+        }
+    }
+
     /// Simulated mass of a body in kg, as computed by Rapier from its
     /// colliders' density × volume — approximately the configured
     /// `PhysicsProps::mass_kg` (the collider density is derived from
-    /// it at insertion). Fixed bodies report the same collider-derived
-    /// number they would have were they dynamic — Rapier 0.36.1's
-    /// `RigidBody::mass()` reads the local mass props, and the "zero
-    /// for fixed bodies" line in its doc comment does not hold in
-    /// practice (a fixed ground with default `mass_kg` 1.0 reports
-    /// 1.0). Only the solver treats a fixed body as infinitely heavy
-    /// (effective inverse mass zero), so do not read this as "how
-    /// heavy it acts". Unknown ids return `None`.
+    /// it at insertion). Fixed bodies report `f32::INFINITY`: the
+    /// solver treats them as infinitely heavy (effective inverse mass
+    /// zero), so this reports how heavy they act, not the
+    /// collider-derived number Rapier 0.36.1's `RigidBody::mass()`
+    /// returns for them (which is positive and meaningless for a
+    /// body that can never move). Unknown ids return `None`.
     pub fn mass(&self, id: &str) -> Option<f32> {
         let rec = self.bodies.get(*self.by_id.get(id)?)?;
+        if rec.is_static {
+            return Some(f32::INFINITY);
+        }
         if rec.is_2d {
             Some(self.world2d.bodies[rec.body2d?].mass())
         } else {
@@ -1452,37 +1654,45 @@ impl PhysicsWorld {
     }
 
     /// Whether a dynamic body is currently resting on something below
-    /// it. True when the body has an active narrow-phase contact whose
-    /// world-space normal points upward within 45° of +Y — i.e. the
-    /// other body is underneath it. False in mid-air, and false for
-    /// side-only (wall) contacts, which have a near-horizontal normal.
-    /// The check reads the live narrow phase, so it reflects the
-    /// contacts of the last step (before any step, nothing is in
-    /// contact and this is `false`). Static bodies are never grounded
-    /// (`Some(false)`); unknown ids return `None`.
+    /// it — "below" meaning opposite the world's gravity. True when
+    /// the body has an active narrow-phase contact whose world-space
+    /// normal points along "up" within 45° of it, i.e. the other body
+    /// is underneath it relative to gravity. False in mid-air, and
+    /// false for side-only (wall) contacts, which have a
+    /// near-horizontal normal. The check reads the live narrow phase,
+    /// so it reflects the contacts of the last step (before any step,
+    /// nothing is in contact and this is `false`). Static bodies are
+    /// never grounded (`Some(false)`); unknown ids return `None`.
     ///
-    /// "Up" here is +Y, the world's up axis — not the gravity
-    /// direction, so with a custom gravity (e.g. zero-gravity
-    /// top-down) this still answers "is something below me", which is
-    /// what the platformer jump gate needs.
+    /// "Up" is `-gravity.normalized()` — the direction things fall
+    /// away from. With default Earth gravity that is +Y, so the
+    /// platformer jump gate works exactly as before; with sideways
+    /// gravity (a wall is "down") or upside-down gravity (a ceiling
+    /// is "down") the answer follows the gravity, not the world
+    /// axis. At zero gravity there is no down, so it falls back to
+    /// +Y: the check answers "is something below me" in world terms,
+    /// which is what the platformer jump gate needs in a
+    /// zero-gravity top-down scene.
     pub fn is_grounded(&self, id: &str) -> Option<bool> {
         let rec = self.bodies.get(*self.by_id.get(id)?)?;
         if rec.is_static {
             return Some(false);
         }
+        let up = up_from_gravity(self.gravity);
         if rec.is_2d {
             let collider = rec.collider2d?;
-            Some(self.is_grounded_2d(collider))
+            Some(self.is_grounded_2d(collider, [up.x, up.y]))
         } else {
             let collider = rec.collider3d?;
-            Some(self.is_grounded_3d(collider))
+            Some(self.is_grounded_3d(collider, [up.x, up.y, up.z]))
         }
     }
 
     /// Grounded check for a 2D collider: any active contact pair whose
     /// manifold normal points from the other collider toward this one
-    /// with an upward component above cos(45°).
-    fn is_grounded_2d(&self, collider: r2::ColliderHandle) -> bool {
+    /// with an upward component above cos(45°), where "up" is the
+    /// `up` vector (opposite gravity, or +Y at zero gravity).
+    fn is_grounded_2d(&self, collider: r2::ColliderHandle, up: [f32; 2]) -> bool {
         // Rapier's contact normal (`local_n1`) points from collider1
         // toward collider2, in collider1's local space.
         const UP_COS: f32 = std::f32::consts::FRAC_1_SQRT_2; // cos(45°)
@@ -1499,8 +1709,12 @@ impl PhysicsWorld {
                 // (grounded when it points up); if we are collider1
                 // it points from us toward the other body (grounded
                 // when it points down).
-                let up = if ours_is_first { -n.y } else { n.y };
-                if up > UP_COS {
+                let along = if ours_is_first {
+                    -(n.x * up[0] + n.y * up[1])
+                } else {
+                    n.x * up[0] + n.y * up[1]
+                };
+                if along > UP_COS {
                     return true;
                 }
             }
@@ -1510,7 +1724,7 @@ impl PhysicsWorld {
 
     /// Grounded check for a 3D collider, same rule as
     /// [`is_grounded_2d`](Self::is_grounded_2d).
-    fn is_grounded_3d(&self, collider: r3::ColliderHandle) -> bool {
+    fn is_grounded_3d(&self, collider: r3::ColliderHandle, up: [f32; 3]) -> bool {
         const UP_COS: f32 = std::f32::consts::FRAC_1_SQRT_2; // cos(45°)
         for pair in self.world3d.narrow_phase.contact_pairs_with(collider) {
             if !pair.has_any_active_contact() {
@@ -1520,13 +1734,112 @@ impl PhysicsWorld {
             let iso = self.world3d.colliders[pair.collider1].position();
             for manifold in pair.solver_manifolds() {
                 let n = iso.transform_vector(manifold.local_n1);
-                let up = if ours_is_first { -n.y } else { n.y };
-                if up > UP_COS {
+                let along = if ours_is_first {
+                    -(n.x * up[0] + n.y * up[1] + n.z * up[2])
+                } else {
+                    n.x * up[0] + n.y * up[1] + n.z * up[2]
+                };
+                if along > UP_COS {
                     return true;
                 }
             }
         }
         false
+    }
+
+    /// Cast a ray through the 3D world and return the closest hit, if
+    /// any. `origin` + `direction` (normalised here), up to
+    /// `max_distance` metres. Sensors are excluded; static and dynamic
+    /// colliders both count. When `exclude_id` names a body, that
+    /// body's collider is skipped (so a rider's own body never blocks
+    /// its own ground/look ray).
+    ///
+    /// This is the traversal crate's ground-following / collision
+    /// query: it reads the query pipeline built from the current
+    /// broad phase. The broad-phase BVH is built by the pipeline
+    /// step, so rays only see colliders after at least one `step()`
+    /// since the world was built or bodies were added/removed — on a
+    /// fresh world they return `None` until then. Between steps the
+    /// BVH reflects the last step's positions. A 2D-only world has
+    /// no 3D colliders and always returns `None`. Returns `None`
+    /// for non-finite inputs, a near-zero direction, or a
+    /// non-positive `max_distance`.
+    pub fn cast_ray_3d(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        exclude_id: Option<&str>,
+    ) -> Option<RayHit> {
+        if !finite_vec3(origin) || !finite_vec3(direction) {
+            return None;
+        }
+        if !max_distance.is_finite() || max_distance <= 0.0 {
+            return None;
+        }
+        let dir_len =
+            (direction.x * direction.x + direction.y * direction.y + direction.z * direction.z)
+                .sqrt();
+        if dir_len < 1e-9 {
+            return None;
+        }
+        let mut filter = r3::QueryFilter::default().exclude_sensors();
+        if let Some(exclude) = exclude_id {
+            if let Some(&index) = self.by_id.get(exclude) {
+                if let Some(handle) = self.bodies.get(index).and_then(|r| r.collider3d) {
+                    filter = filter.exclude_collider(handle);
+                }
+            }
+        }
+        let query = self.world3d.broad_phase.as_query_pipeline(
+            self.world3d.narrow_phase.query_dispatcher(),
+            &self.world3d.bodies,
+            &self.world3d.colliders,
+            filter,
+        );
+        let ray = r3::Ray::new(
+            r3::Vector::new(origin.x, origin.y, origin.z),
+            r3::Vector::new(
+                direction.x / dir_len,
+                direction.y / dir_len,
+                direction.z / dir_len,
+            ),
+        );
+        let (handle, hit) = query.cast_ray_and_get_normal(&ray, max_distance, true)?;
+        let point = ray.point_at(hit.time_of_impact);
+        let object_id = self
+            .bodies
+            .iter()
+            .find(|rec| rec.collider3d == Some(handle))
+            .map(|rec| rec.object_id.clone());
+        Some(RayHit {
+            distance: hit.time_of_impact,
+            point: Vec3::new(point.x, point.y, point.z),
+            normal: Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z),
+            object_id,
+        })
+    }
+
+    /// Height of the ground under (`x`, `z`): casts a ray straight
+    /// down from (`x`, `from_y`, `z`) and returns the first hit's y,
+    /// if any. `None` means open sky below (or no 3D colliders at
+    /// all). Ground above `from_y` is invisible to the ray — pass a
+    /// `from_y` safely above the rider (e.g. current y + 2 m).
+    /// `exclude_id` is forwarded to [`cast_ray_3d`](Self::cast_ray_3d).
+    pub fn ground_height_at(
+        &self,
+        x: f32,
+        z: f32,
+        from_y: f32,
+        exclude_id: Option<&str>,
+    ) -> Option<f32> {
+        let hit = self.cast_ray_3d(
+            Vec3::new(x, from_y, z),
+            Vec3::new(0.0, -1.0, 0.0),
+            f32::MAX,
+            exclude_id,
+        )?;
+        Some(hit.point.y)
     }
 
     /// Copy of a body's record fields (handle-sized only, no id
@@ -2192,6 +2505,7 @@ impl PhysicsWorld {
             world3d: &self.world3d,
             soft_bodies: &self.soft_bodies,
             soft_body_proxies: &self.soft_body_proxies,
+            controller_forces: &self.controller_forces,
         };
         serde_json::to_string(&snapshot).map_err(|e| e.to_string())
     }
@@ -2201,7 +2515,9 @@ impl PhysicsWorld {
     /// they are — handles survive the round-trip — but the transient
     /// collision-event queue is cleared (its events belong to the
     /// discarded timeline) and `gravity` is re-read from the restored
-    /// 3D world. The snapshot's version, body identities, collider choices,
+    /// 3D world. The last-controller-force map is restored with the
+    /// worlds, so the next controller frame subtracts the force the
+    /// snapshotted timeline actually had. The snapshot's version, body identities, collider choices,
     /// and authored physics settings must match this world; mismatch is
     /// rejected before any state is changed. The accumulator is untouched
     /// (the rollback adapter steps with `step_tick`, never the accumulator
@@ -2233,11 +2549,13 @@ impl PhysicsWorld {
         let world3d = snapshot.world3d;
         let soft_bodies = snapshot.soft_bodies;
         let soft_body_proxies = snapshot.soft_body_proxies;
+        let controller_forces = snapshot.controller_forces;
         let g = world3d.gravity;
         self.world2d = world2d;
         self.world3d = world3d;
         self.soft_bodies = soft_bodies;
         self.soft_body_proxies = soft_body_proxies;
+        self.controller_forces = controller_forces;
         self.soft_body_errors.clear();
         self.gravity = Vec3::new(g.x, g.y, g.z);
         self.collision_events.clear();
@@ -2427,6 +2745,7 @@ mod tests {
             background: [0.0, 0.0, 0.0],
             lighting_quality: QualityMode::Auto,
             frame_gen: FrameGenMode::Auto,
+            respawn_point: None,
         }
     }
 
@@ -3430,6 +3749,108 @@ mod tests {
     }
 
     #[test]
+    fn remove_body_drops_body_and_collider_no_ghost_collision() {
+        // A box rests on the ground; removing it must drop the body
+        // AND the collider, so a second box dropped through the same
+        // spot falls all the way to the ground instead of landing on
+        // the ghost of the first box.
+        let scene = scene_with(vec![ground_3d(), falling_box_3d()]);
+        let mut w = PhysicsWorld::from_scene(&scene);
+        step_seconds(&mut w, 1.5);
+        let rest_y = w.position_of("box").expect("box body").y;
+        assert!(
+            (rest_y - 0.5).abs() < 0.1,
+            "box rests on the ground at y={rest_y} (expected ~0.5)"
+        );
+        assert_eq!(w.body_count(), 2);
+        assert!(w.remove_body("box"));
+        assert_eq!(w.body_count(), 1, "body count drops with the body");
+        assert_eq!(w.position_of("box"), None, "removed body is gone");
+        assert_eq!(w.velocity_of("box"), None);
+        // Removing again, or an unknown id, is a safe no-op.
+        assert!(!w.remove_body("box"));
+        assert!(!w.remove_body("nope"));
+        // Drop a fresh box through the removed box's old spot: it
+        // must land on the ground (y ~= 0.5), not on a ghost
+        // (y ~= 1.5, the old box's top).
+        let mut second = falling_box_3d();
+        second.id = "box2".to_string();
+        assert!(w.add_object(&second));
+        step_seconds(&mut w, 1.5);
+        let y2 = w.position_of("box2").expect("box2 body").y;
+        assert!(
+            (y2 - 0.5).abs() < 0.1,
+            "second box fell through the removed box: y={y2} (ghost would hold it at ~1.5)"
+        );
+        // The removed id can be reused: removal cleared the index.
+        let mut again = falling_box_3d();
+        again.position = Vec3::new(2.0, 5.0, 0.0);
+        assert!(w.add_object(&again), "removed id is reusable");
+        assert_eq!(w.body_count(), 3);
+    }
+
+    #[test]
+    fn remove_body_middle_entry_keeps_other_bodies_addressable() {
+        // `bodies` is a Vec indexed by `by_id`; removing a middle
+        // entry swap-removes the last record into its slot, so the
+        // moved record's index must be fixed or later lookups miss.
+        let scene = scene_with(vec![ground_3d(), falling_box_3d(), falling_box_2d()]);
+        let mut w = PhysicsWorld::from_scene(&scene);
+        assert_eq!(w.body_count(), 3);
+        assert!(w.remove_body("box"));
+        assert_eq!(w.body_count(), 2);
+        assert!(w.position_of("box2d").is_some(), "last record survived the swap");
+        assert!(w.position_of("ground").is_some(), "first record survived the swap");
+        assert!(w.remove_body("box2d"));
+        assert_eq!(w.body_count(), 1);
+        assert!(w.set_linear_velocity("ground", Vec3::zero()) == false);
+    }
+
+    #[test]
+    fn set_body_position_teleports_zeroes_velocity_and_wakes() {
+        let scene = scene_with(vec![ground_3d(), falling_box_3d(), falling_box_2d()]);
+        let mut w = PhysicsWorld::from_scene(&scene);
+        step_seconds(&mut w, 2.0); // 3D box rests (and sleeps) on the ground
+        let rest_y = w.position_of("box").expect("box body").y;
+        assert!((rest_y - 0.5).abs() < 0.1, "box rests first: y={rest_y}");
+        // Give it momentum, then teleport: the position jumps and
+        // the velocity is zeroed, so it does not keep sliding.
+        assert!(w.set_linear_velocity("box", Vec3::new(2.0, 0.0, 0.0)));
+        assert!(w.set_body_position("box", Vec3::new(5.0, 3.0, 0.0)));
+        let p = w.position_of("box").expect("box body");
+        assert!(
+            (p.x - 5.0).abs() < 0.001 && (p.y - 3.0).abs() < 0.001,
+            "teleported to (5, 3): {p:?}"
+        );
+        assert_eq!(
+            w.velocity_of("box").expect("box velocity"),
+            Vec3::zero(),
+            "teleport zeroes momentum"
+        );
+        // The teleported body is awake: it falls under gravity
+        // again, whether or not it had slept on the ground.
+        step_seconds(&mut w, 0.5);
+        let p2 = w.position_of("box").expect("box body");
+        assert!(p2.y < 3.0, "teleported body fell again: y={}", p2.y);
+        // 2D teleport uses x/y only; z is ignored (always 0 in 2D).
+        assert!(w.set_body_position("box2d", Vec3::new(1.0, 2.0, 7.0)));
+        let p2d = w.position_of("box2d").expect("box2d body");
+        assert!(
+            (p2d.x - 1.0).abs() < 0.001 && (p2d.y - 2.0).abs() < 0.001 && p2d.z == 0.0,
+            "2D teleport: {p2d:?}"
+        );
+        // Refusals: static, unknown, non-finite — nothing changes.
+        assert!(!w.set_body_position("ground", Vec3::new(0.0, 5.0, 0.0)));
+        assert!(!w.set_body_position("nope", Vec3::zero()));
+        assert!(!w.set_body_position("box", Vec3::new(f32::NAN, 0.0, 0.0)));
+        let p3 = w.position_of("box").expect("box body");
+        assert!(
+            p3.x.is_finite() && p3.y.is_finite() && p3.z.is_finite(),
+            "failed teleport left the body untouched: {p3:?}"
+        );
+    }
+
+    #[test]
     fn apply_force_accelerates_after_a_step_and_reset_stops_it() {
         // 3D box, mass 2 kg, zero gravity: F=20 N -> a=10 m/s^2.
         let scene = scene_with(vec![falling_box_3d()]);
@@ -3481,7 +3902,7 @@ mod tests {
     }
 
     #[test]
-    fn mass_returns_configured_mass_and_collider_derived_mass_for_fixed() {
+    fn mass_returns_configured_mass_and_infinity_for_fixed() {
         let scene = scene_with(vec![ground_3d(), falling_box_3d(), falling_box_2d()]);
         let w = PhysicsWorld::from_scene(&scene);
         // Both dynamic boxes were configured with mass_kg = 2.0.
@@ -3489,15 +3910,62 @@ mod tests {
         assert!((m3 - 2.0).abs() < 0.01, "3D mass={m3} (expected ~2.0)");
         let m2 = w.mass("box2d").expect("box2d mass");
         assert!((m2 - 2.0).abs() < 0.01, "2D mass={m2} (expected ~2.0)");
-        // Fixed bodies report their collider-derived mass (see the
-        // `mass()` docs: Rapier 0.36.1 does not zero it) — the ground
-        // was built with the default mass_kg, so it is positive, not 0.
+        // Fixed bodies are infinitely heavy to the solver, so they
+        // report INFINITY — not the collider-derived number Rapier's
+        // `mass()` returns for them.
         let mg = w.mass("ground").expect("ground mass");
         assert!(
-            mg > 0.0,
-            "fixed ground mass={mg} (expected collider-derived > 0)"
+            mg.is_infinite() && mg > 0.0,
+            "fixed ground mass={mg} (expected +INFINITY)"
         );
         assert_eq!(w.mass("nope"), None);
+    }
+
+    #[test]
+    fn apply_controller_force_sets_only_the_controllers_own_force() {
+        // 3D box, mass 2 kg, zero gravity. An external 20 N force
+        // (an explosion) plus a controller force of 10 N: after 1 s
+        // v = 15 m/s. Changing the controller force to 0 the next
+        // second leaves the explosion alone: v = 15 + 10 = 25 m/s
+        // (not 15, and not 5 — the controller's 10 N was removed,
+        // the explosion's 20 N was not).
+        let scene = scene_with(vec![falling_box_3d()]);
+        let mut w = PhysicsWorld::from_scene(&scene);
+        w.set_gravity(Vec3::zero());
+        assert!(w.apply_force("box", Vec3::new(20.0, 0.0, 0.0)));
+        assert!(w.apply_controller_force("box", Vec3::new(10.0, 0.0, 0.0)));
+        step_seconds(&mut w, 1.0);
+        let v1 = w.velocity_of("box").expect("box velocity");
+        assert!(
+            (v1.x - 15.0).abs() < 0.5,
+            "controller + external for 1 s: v={v1:?} (expected ~15)"
+        );
+        // Re-applying the same controller force is a no-op in effect
+        // (set, not add): another second at 10 N controller + 20 N
+        // external gives +15 m/s, not +20 (old 10) + 10 (new 10).
+        assert!(w.apply_controller_force("box", Vec3::new(10.0, 0.0, 0.0)));
+        step_seconds(&mut w, 1.0);
+        let v2 = w.velocity_of("box").expect("box velocity");
+        assert!(
+            (v2.x - 30.0).abs() < 0.5,
+            "re-applying the same controller force must not stack: v={v2:?} (expected ~30)"
+        );
+        // Zero controller force clears only the controller's 10 N.
+        assert!(w.apply_controller_force("box", Vec3::zero()));
+        step_seconds(&mut w, 1.0);
+        let v3 = w.velocity_of("box").expect("box velocity");
+        assert!(
+            (v3.x - 40.0).abs() < 0.5,
+            "zero controller force leaves the explosion: v={v3:?} (expected ~40)"
+        );
+        // Failures change nothing: unknown id / static body / NaN.
+        assert!(!w.apply_controller_force("nope", Vec3::new(1.0, 0.0, 0.0)));
+        assert!(!w.apply_controller_force("box", Vec3::new(f32::NAN, 0.0, 0.0)));
+        let v4 = w.velocity_of("box").expect("box velocity");
+        assert!(
+            (v4.x - 40.0).abs() < 0.01,
+            "failed applies must not disturb the body: v={v4:?}"
+        );
     }
 
     #[test]
@@ -3631,6 +4099,141 @@ mod tests {
             Some(false),
             "a wall contact is not ground"
         );
+    }
+
+    #[test]
+    fn is_grounded_follows_gravity_upside_down_and_sideways() {
+        // Upside-down gravity: the ceiling is "down", so a box
+        // resting against it is grounded.
+        let mut ceiling = ground_3d();
+        ceiling.id = "ceiling".to_string();
+        ceiling.position = Vec3::new(0.0, 5.5, 0.0);
+        let mut box_up = falling_box_3d();
+        box_up.position = Vec3::new(0.0, 0.0, 0.0);
+        let scene = scene_with(vec![ceiling, box_up]);
+        let mut w = PhysicsWorld::from_scene(&scene);
+        w.set_gravity(Vec3::new(0.0, 9.81, 0.0));
+        step_seconds(&mut w, 3.0);
+        let pos = w.position_of("box").expect("box body");
+        assert!(
+            pos.y > 3.5 && pos.y < 5.0,
+            "box rose to the ceiling at y={} (expected near 4.5)",
+            pos.y
+        );
+        assert_eq!(
+            w.is_grounded("box"),
+            Some(true),
+            "a box resting on the ceiling under upside-down gravity is grounded"
+        );
+
+        // Sideways gravity: the -x wall is "down".
+        let mut wall = ground_3d();
+        wall.id = "wall".to_string();
+        wall.position = Vec3::new(-2.0, 0.0, 0.0);
+        wall.scale = Vec3::new(1.0, 10.0, 10.0);
+        let mut box_side = falling_box_3d();
+        box_side.position = Vec3::new(0.0, 0.0, 0.0);
+        let scene2 = scene_with(vec![wall, box_side]);
+        let mut w2 = PhysicsWorld::from_scene(&scene2);
+        w2.set_gravity(Vec3::new(-9.81, 0.0, 0.0));
+        step_seconds(&mut w2, 3.0);
+        let pos2 = w2.position_of("box").expect("box body");
+        assert!(
+            pos2.x > -1.5 && pos2.x < -0.5,
+            "box fell to the -x wall at x={} (expected near -1.0)",
+            pos2.x
+        );
+        assert_eq!(
+            w2.is_grounded("box"),
+            Some(true),
+            "a box resting against the -x wall under sideways gravity is grounded"
+        );
+    }
+
+    #[test]
+    fn is_grounded_falls_back_to_plus_y_at_zero_gravity() {
+        // Zero gravity: no down, so +Y is "up" again — a box resting
+        // on the floor (placed touching, no fall) is grounded.
+        let mut box_rest = falling_box_3d();
+        box_rest.position = Vec3::new(0.0, 0.5, 0.0);
+        let scene = scene_with(vec![ground_3d(), box_rest]);
+        let mut w = PhysicsWorld::from_scene(&scene);
+        w.set_gravity(Vec3::zero());
+        step_seconds(&mut w, 0.5);
+        assert_eq!(
+            w.is_grounded("box"),
+            Some(true),
+            "at zero gravity the +Y fallback makes a floor contact ground"
+        );
+    }
+
+    #[test]
+    fn cast_ray_3d_and_ground_height_at_report_the_world() {
+        let scene = scene_with(vec![ground_3d(), falling_box_3d()]);
+        let mut w = PhysicsWorld::from_scene(&scene);
+        // Rays read the broad-phase BVH, which the pipeline step
+        // builds: a fresh world has an empty BVH, so step once first
+        // (zero gravity, so nothing moves and the exact heights
+        // below still hold).
+        w.set_gravity(Vec3::zero());
+        w.step(w.timestep);
+        // Ground top is y=0 (box at y=-0.5, 1 m thick). At x=0 the
+        // falling box (1 m cube at y=5) is in the way first: its top
+        // is y=5.5. Excluding the box, the ray reaches the ground.
+        assert_eq!(w.ground_height_at(0.0, 0.0, 10.0, None), Some(5.5));
+        // The falling box sits at y=5 (1 m cube): its top is y=5.5,
+        // so a ray from above hits the box before the ground.
+        assert_eq!(w.ground_height_at(0.0, 0.0, 10.0, Some("box")), Some(0.0));
+        let hit = w
+            .cast_ray_3d(
+                Vec3::new(0.0, 10.0, 0.0),
+                Vec3::new(0.0, -1.0, 0.0),
+                100.0,
+                None,
+            )
+            .expect("downward ray hits the box");
+        assert!((hit.distance - 4.5).abs() < 0.01, "hit distance={}", hit.distance);
+        assert!((hit.point.y - 5.5).abs() < 0.01, "hit point={:?}", hit.point);
+        assert!(
+            hit.normal.y > 0.9,
+            "hit normal points up: {:?}",
+            hit.normal
+        );
+        assert_eq!(hit.object_id.as_deref(), Some("box"));
+        // Excluding the box, the same ray reaches the ground.
+        let hit2 = w
+            .cast_ray_3d(
+                Vec3::new(0.0, 10.0, 0.0),
+                Vec3::new(0.0, -1.0, 0.0),
+                100.0,
+                Some("box"),
+            )
+            .expect("ray excluding the box hits the ground");
+        assert!((hit2.distance - 10.0).abs() < 0.01, "hit2 distance={}", hit2.distance);
+        assert_eq!(hit2.object_id.as_deref(), Some("ground"));
+        // Open sky beside the box: the ground is still there (20 m
+        // wide), so a ray at x=9 hits it; a ray from below the ground
+        // pointing down finds nothing.
+        assert_eq!(w.ground_height_at(9.0, 0.0, 10.0, None), Some(0.0));
+        assert_eq!(
+            w.cast_ray_3d(Vec3::new(0.0, -5.0, 0.0), Vec3::new(0.0, -1.0, 0.0), 10.0, None),
+            None
+        );
+        // Bad inputs return None, never panic.
+        assert_eq!(
+            w.cast_ray_3d(Vec3::new(0.0, 10.0, 0.0), Vec3::zero(), 10.0, None),
+            None
+        );
+        assert_eq!(
+            w.cast_ray_3d(
+                Vec3::new(0.0, 10.0, 0.0),
+                Vec3::new(0.0, -1.0, 0.0),
+                0.0,
+                None
+            ),
+            None
+        );
+        assert_eq!(w.ground_height_at(f32::NAN, 0.0, 10.0, None), None);
     }
 
     // --- Whole-world snapshots (netcode rollback restores) ---

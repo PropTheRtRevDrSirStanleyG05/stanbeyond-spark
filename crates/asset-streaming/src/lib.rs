@@ -24,16 +24,26 @@
 //!   `Failed`. The frame never waits: [`ShaderCompiler::shader`]
 //!   is a poll that returns the ready shader or the fallback
 //!   placeholder immediately. A failed compile falls back to
-//!   the placeholder and stays failed (no retry storm).
+//!   the placeholder and stays failed (no retry storm). Jobs
+//!   queued with WGSL source
+//!   ([`ShaderCompiler::queue_with_source`]) compile **for
+//!   real** on a background worker thread
+//!   ([`ShaderCompiler::start_background_worker`]): the worker
+//!   owns a headless wgpu device and creates a real shader
+//!   module + render pipeline per job; [`ShaderCompiler::poll`]
+//!   harvests the results. Jobs without source keep the
+//!   scripted step path (deterministic, headless, no GPU).
 //!
-//! No GPU work here: the renderer owns the real texture upload
-//! and the real shader compile; this crate owns the decisions
-//! (what to load next, what to draw meanwhile). See `README.md`
-//! for the seam.
+//! No GPU work here on the frame thread: the renderer owns the
+//! real texture upload; this crate owns the decisions (what to
+//! load next, what to draw meanwhile) plus the background
+//! compile worker. See `README.md` for the seam.
 
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Errors from the streaming models.
@@ -458,10 +468,98 @@ impl StreamingScheduler {
     /// the renderer: a frame budget of e.g. 2 ms at a measured
     /// `units_per_ms` throughput. Pure conversion, no timing
     /// inside the scheduler — the headless budget above is
-    /// what tests enforce.
+    /// what tests enforce. For a throughput measured from real
+    /// loads instead of a guessed constant, see
+    /// [`BudgetCalibrator::budget_units_for`].
     pub fn budget_units_for(duration: Duration, units_per_ms: u32) -> u32 {
         let ms = duration.as_secs_f64() * 1000.0;
         (ms * units_per_ms as f64).max(1.0) as u32
+    }
+
+    /// Drain one frame like [`run_frame_with_request`](Self::run_frame_with_request),
+    /// timing each real loader call into `calibrator` so the next
+    /// frame's budget can be calibrated from measured throughput
+    /// (see [`BudgetCalibrator`]). Timing never changes
+    /// scheduling: the loader still decides success, the budget
+    /// still gates starts, and a failed load is still retried
+    /// next frame.
+    pub fn run_frame_measured(
+        &mut self,
+        budget_units: u32,
+        loader: &mut dyn FnMut(&LoadRequest) -> bool,
+        calibrator: &mut BudgetCalibrator,
+    ) -> Result<Vec<LoadRequest>, StreamingError> {
+        let mut timed =
+            |request: &LoadRequest| calibrator.measure(request.cost, || loader(request));
+        self.run_frame_with_request(budget_units, &mut timed)
+    }
+}
+
+/// Measured page-load throughput, for calibrating the per-frame
+/// budget from real loads instead of a guessed `units_per_ms`
+/// constant.
+///
+/// `budget_units_for` used to take `units_per_ms` as an unmeasured
+/// input parameter — nothing in the workspace ever measured it. A
+/// `BudgetCalibrator` times actual loader calls (disk read, decode,
+/// upload — whatever the caller's loader really does) and reports
+/// total work units over total wall time. Feed it through
+/// [`StreamingScheduler::run_frame_measured`] every frame and the
+/// budget tracks the machine it runs on: fast storage streams
+/// more per frame, slow storage less, with no hand-tuned constant.
+#[derive(Debug, Default)]
+pub struct BudgetCalibrator {
+    total_units: u64,
+    total_elapsed: Duration,
+    samples: u64,
+}
+
+impl BudgetCalibrator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Time one load of `units` work units and record it. Returns
+    /// the loader's result. The loader should be the real load — a
+    /// fake loader measures the fake, and the budget follows it.
+    pub fn measure<R>(&mut self, units: u32, load: impl FnOnce() -> R) -> R {
+        let start = Instant::now();
+        let out = load();
+        self.record(units, start.elapsed());
+        out
+    }
+
+    /// Record one timed load directly (when the caller timed it).
+    pub fn record(&mut self, units: u32, elapsed: Duration) {
+        self.total_units += u64::from(units);
+        self.total_elapsed += elapsed;
+        self.samples += 1;
+    }
+
+    /// How many loads have been timed.
+    pub fn samples(&self) -> u64 {
+        self.samples
+    }
+
+    /// Measured throughput in work units per millisecond (total
+    /// units / total wall time, so one slow load counts exactly as
+    /// much as it cost). 0.0 until the first sample lands.
+    pub fn units_per_ms(&self) -> f64 {
+        if self.total_elapsed.is_zero() || self.total_units == 0 {
+            0.0
+        } else {
+            self.total_units as f64 / self.total_elapsed.as_secs_f64() / 1000.0
+        }
+    }
+
+    /// Per-frame budget for `duration` at the measured throughput —
+    /// the calibrated form of
+    /// [`StreamingScheduler::budget_units_for`]. At least 1 unit;
+    /// 1 while nothing has been measured yet, so a cold scheduler
+    /// still makes progress.
+    pub fn budget_units_for(&self, duration: Duration) -> u32 {
+        let ms = duration.as_secs_f64() * 1000.0;
+        (ms * self.units_per_ms()).max(1.0) as u32
     }
 }
 
@@ -519,8 +617,23 @@ pub struct ShaderJob {
     /// needs before it resolves. Decremented per poll while
     /// Compiling; the job resolves when it hits 0. Lets tests
     /// (and the renderer) model slow compiles without any
-    /// real waiting.
+    /// real waiting. Jobs dispatched to the background worker
+    /// resolve via the worker's outcome instead — this counter
+    /// is not ticked for them.
     pub steps_remaining: u32,
+    /// WGSL source text for this job, when the caller supplied it
+    /// (see [`ShaderCompiler::queue_with_source`]). A job with
+    /// source compiles **for real** on the background worker when
+    /// one is running ([`ShaderCompiler::start_background_worker`]);
+    /// a job without source follows the scripted step path.
+    /// `None` for jobs queued with [`ShaderCompiler::queue`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// True once the background worker resolved this job (Ready or
+    /// Failed). False for scripted-path jobs. Provenance, not input:
+    /// it records that a real wgpu compile ran on the worker thread.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub compiled_by_worker: bool,
     /// Whether this job's compile is scripted to fail (test /
     /// fault-injection hook; the real renderer sets this from
     /// the actual compile result instead).
@@ -529,6 +642,10 @@ pub struct ShaderJob {
     /// Error message recorded on failure, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The shader the renderer should use for a job right now:
@@ -541,19 +658,75 @@ pub enum ShaderRef {
     Placeholder(PlaceholderShader),
 }
 
+/// What the background worker reports back for one job.
+#[derive(Debug, Clone)]
+enum CompileOutcome {
+    Ready,
+    Failed(String),
+}
+
+/// One compile request sent to the background worker thread.
+#[derive(Debug, Clone)]
+struct CompileRequest {
+    id: u32,
+    name: String,
+    source: String,
+}
+
+/// The background worker's end of the channel: the sender the main
+/// thread dispatches through, the shared outcomes map the worker
+/// posts into, and the worker thread itself. Dropping the handle
+/// drops the sender, which ends the worker's receive loop and lets
+/// the thread exit on its own (it is never joined: the frame thread
+/// must never wait on a compile).
+struct WorkerHandle {
+    tx: mpsc::Sender<CompileRequest>,
+    outcomes: Arc<Mutex<HashMap<u32, CompileOutcome>>>,
+    thread_id: Arc<Mutex<Option<std::thread::ThreadId>>>,
+    _thread: JoinHandle<()>,
+}
+
+impl std::fmt::Debug for WorkerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerHandle")
+            .field("outcomes", &self.outcomes.lock().unwrap().len())
+            .field("thread_id", &self.thread_id.lock().unwrap())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Async shader compilation: jobs queue in the background and
 /// resolve over successive [`ShaderCompiler::poll`] calls. The
 /// main thread NEVER waits: [`ShaderCompiler::shader`] is a
 /// plain poll (no lock, no join, no sleep) that returns the
-/// ready shader or the placeholder immediately. The real
-/// renderer drives the same state machine from a background
-/// thread; this model is the headless, deterministic half.
+/// ready shader or the placeholder immediately.
+///
+/// Two compile paths, one state machine:
+///
+/// * **Scripted path** (jobs queued with [`ShaderCompiler::queue`],
+///   or any job while no worker is running): `poll()` ticks
+///   `steps_remaining` down and resolves the job — deterministic,
+///   headless, no GPU. This is the path the original tests prove.
+/// * **Worker path** (jobs queued with
+///   [`ShaderCompiler::queue_with_source`] while a worker is
+///   running): `poll()` hands the job to the background thread,
+///   which creates a real wgpu shader module + render pipeline
+///   from the WGSL source on a headless device and posts the
+///   outcome; a later `poll()` harvests it into Ready / Failed.
+///   `will_fail` jobs never go to the worker — they are
+///   fault-injection, and stay on the scripted path.
 #[derive(Debug)]
 pub struct ShaderCompiler {
     jobs: Vec<ShaderJob>,
     placeholder: PlaceholderShader,
     /// How many jobs may be Compiling at once (compile slots).
     pub max_concurrent: usize,
+    /// Background worker, when [`ShaderCompiler::start_background_worker`]
+    /// has been called. `None` = scripted path only.
+    worker: Option<WorkerHandle>,
+    /// Ids currently dispatched to the worker (Compiling, but not
+    /// ticked by the scripted path — they resolve via outcomes).
+    worker_jobs: HashSet<u32>,
 }
 
 impl ShaderCompiler {
@@ -562,6 +735,8 @@ impl ShaderCompiler {
             jobs: Vec::new(),
             placeholder: PlaceholderShader::default(),
             max_concurrent: max_concurrent.max(1),
+            worker: None,
+            worker_jobs: HashSet::new(),
         }
     }
 
@@ -569,14 +744,110 @@ impl ShaderCompiler {
         &self.placeholder
     }
 
+    /// Start the background compile worker: one real thread that
+    /// brings up a headless wgpu device (fallback adapter, no
+    /// window) and compiles jobs queued with WGSL source for real.
+    /// Returns `true` when the thread was started, `false` when a
+    /// worker is already running (a second call is a no-op). The
+    /// worker exits on its own when this compiler is dropped.
+    /// Spawning the thread is the only work done here — device
+    /// bring-up happens on the worker thread, so this never blocks
+    /// the frame.
+    pub fn start_background_worker(&mut self) -> bool {
+        if self.worker.is_some() {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel::<CompileRequest>();
+        let outcomes: Arc<Mutex<HashMap<u32, CompileOutcome>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let outcomes_worker = Arc::clone(&outcomes);
+        let thread_id: Arc<Mutex<Option<std::thread::ThreadId>>> =
+            Arc::new(Mutex::new(None));
+        let thread_id_worker = Arc::clone(&thread_id);
+        let thread = std::thread::Builder::new()
+            .name("asset-streaming-shader-worker".to_string())
+            .spawn(move || shader_worker_main(rx, outcomes_worker, thread_id_worker));
+        match thread {
+            Ok(handle) => {
+                self.worker = Some(WorkerHandle {
+                    tx,
+                    outcomes,
+                    thread_id,
+                    _thread: handle,
+                });
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// True while a background worker is attached.
+    pub fn worker_running(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// The worker thread's id, once it has started (`None` before
+    /// the thread records itself). Tests use this to prove the
+    /// compile ran on the worker thread, not the frame thread.
+    pub fn worker_thread_id(&self) -> Option<std::thread::ThreadId> {
+        self.worker
+            .as_ref()
+            .and_then(|w| *w.thread_id.lock().unwrap())
+    }
+
     /// Queue a new compile job. `steps` is how many polls the
     /// compile takes (1 = fast shader, more = slow one).
     /// `will_fail` scripts a failure (fault injection / tests).
+    /// The job has no WGSL source, so it always follows the
+    /// scripted step path — use [`ShaderCompiler::queue_with_source`]
+    /// for a real background compile.
     pub fn queue(
         &mut self,
         id: u32,
         name: impl Into<String>,
         source_ref: impl Into<String>,
+        steps: u32,
+        will_fail: bool,
+    ) -> Result<(), StreamingError> {
+        self.queue_inner(id, name, source_ref, None, steps, will_fail)
+    }
+
+    /// Queue a new compile job **with its WGSL source text**. When
+    /// a background worker is running, `poll()` dispatches the job
+    /// to it and the worker compiles the source for real (shader
+    /// module + render pipeline on its headless wgpu device); the
+    /// job resolves Ready only if the real compile succeeds, Failed
+    /// with the wgpu validation message otherwise. Without a worker
+    /// the job follows the scripted step path like [`queue`](Self::queue).
+    /// The source must define the entry points the worker builds a
+    /// pipeline from: `vs_main` (vertex) and `fs_main` (fragment).
+    /// `steps` is the scripted-path fallback length (and the
+    /// no-worker length).
+    pub fn queue_with_source(
+        &mut self,
+        id: u32,
+        name: impl Into<String>,
+        source_ref: impl Into<String>,
+        wgsl_source: impl Into<String>,
+        steps: u32,
+        will_fail: bool,
+    ) -> Result<(), StreamingError> {
+        self.queue_inner(
+            id,
+            name,
+            source_ref,
+            Some(wgsl_source.into()),
+            steps,
+            will_fail,
+        )
+    }
+
+    fn queue_inner(
+        &mut self,
+        id: u32,
+        name: impl Into<String>,
+        source_ref: impl Into<String>,
+        source: Option<String>,
         steps: u32,
         will_fail: bool,
     ) -> Result<(), StreamingError> {
@@ -589,6 +860,8 @@ impl ShaderCompiler {
             source_ref: source_ref.into(),
             state: ShaderState::Queued,
             steps_remaining: steps.max(1),
+            source,
+            compiled_by_worker: false,
             will_fail,
             error: None,
         });
@@ -605,11 +878,45 @@ impl ShaderCompiler {
 
     /// Advance the background work by one step. This is the
     /// ONLY place jobs change state, and it never blocks:
-    /// it starts queued jobs up to the slot limit and ticks
-    /// each compiling job by one step, resolving the ones
-    /// that hit zero. Call once per frame from the main
-    /// thread; the real compile happens elsewhere.
+    /// it harvests finished worker outcomes into Ready / Failed,
+    /// starts queued jobs up to the slot limit (dispatching
+    /// source-carrying jobs to the worker when one is running),
+    /// and ticks each scripted compiling job by one step,
+    /// resolving the ones that hit zero. Call once per frame from
+    /// the main thread; the real compile happens on the worker
+    /// thread, never here.
     pub fn poll(&mut self) {
+        // Harvest worker outcomes first.
+        if let Some(outcomes) = self.worker.as_ref().map(|w| Arc::clone(&w.outcomes)) {
+            let done: Vec<(u32, CompileOutcome)> = {
+                let mut guard = outcomes.lock().unwrap();
+                let done: Vec<(u32, CompileOutcome)> = guard
+                    .iter()
+                    .map(|(id, outcome)| (*id, outcome.clone()))
+                    .collect();
+                for (id, _) in &done {
+                    guard.remove(id);
+                }
+                done
+            };
+            for (id, outcome) in done {
+                self.worker_jobs.remove(&id);
+                if let Some(job) = self
+                    .jobs
+                    .iter_mut()
+                    .find(|j| j.id == id && j.state == ShaderState::Compiling)
+                {
+                    job.compiled_by_worker = true;
+                    match outcome {
+                        CompileOutcome::Ready => job.state = ShaderState::Ready,
+                        CompileOutcome::Failed(message) => {
+                            job.state = ShaderState::Failed;
+                            job.error = Some(message);
+                        }
+                    }
+                }
+            }
+        }
         // Start queued jobs into free slots, in queue order.
         let compiling = self
             .jobs
@@ -622,13 +929,44 @@ impl ShaderCompiler {
                 break;
             }
             if job.state == ShaderState::Queued {
-                job.state = ShaderState::Compiling;
+                // A source-carrying job goes to the worker when one
+                // is running (unless it is fault-injected, which
+                // stays scripted). Everything else is scripted.
+                let to_worker = !job.will_fail
+                    && job.source.is_some()
+                    && self.worker.is_some();
+                if to_worker {
+                    let request = CompileRequest {
+                        id: job.id,
+                        name: job.name.clone(),
+                        source: job.source.clone().unwrap_or_default(),
+                    };
+                    // The borrow of `self.worker` and the mutable
+                    // borrow of `self.jobs` are disjoint fields.
+                    let sent = self
+                        .worker
+                        .as_ref()
+                        .map(|w| w.tx.send(request).is_ok())
+                        .unwrap_or(false);
+                    if sent {
+                        self.worker_jobs.insert(job.id);
+                    }
+                    // If the send failed the worker thread is gone:
+                    // the job still starts Compiling and the
+                    // scripted tick below resolves it, so a dead
+                    // worker degrades to the scripted path instead
+                    // of stalling the frame.
+                    job.state = ShaderState::Compiling;
+                } else {
+                    job.state = ShaderState::Compiling;
+                }
                 free -= 1;
             }
         }
-        // Tick compiling jobs.
+        // Tick scripted compiling jobs (worker jobs resolve via
+        // outcomes and are skipped here).
         for job in self.jobs.iter_mut() {
-            if job.state == ShaderState::Compiling {
+            if job.state == ShaderState::Compiling && !self.worker_jobs.contains(&job.id) {
                 job.steps_remaining = job.steps_remaining.saturating_sub(1);
                 if job.steps_remaining == 0 {
                     if job.will_fail {
@@ -672,6 +1010,137 @@ impl ShaderCompiler {
             }
         }
         (q, c, r, f)
+    }
+}
+
+// ---------------------------------------------------------------- worker
+//
+// The background compile worker: a real thread doing real wgpu work.
+// It owns a headless wgpu device (fallback adapter, no window) and,
+// per job, creates a shader module from the job's WGSL source and a
+// real render pipeline from it — the same calls the renderer makes,
+// just on this thread instead of the frame thread. `poll()` on the
+// main thread only harvests the outcomes; it never waits.
+
+/// Minimal blocking executor for wgpu's adapter/device futures:
+/// polls the future on this thread, parking on a condvar until its
+/// waker fires. std-only (no executor dependency); used only on the
+/// shader worker thread, never on the frame thread.
+fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    use std::task::{Context, Poll, Wake};
+    struct Signal(Arc<(Mutex<bool>, Condvar)>);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap() = true;
+            cvar.notify_one();
+        }
+    }
+    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let waker = std::task::Waker::from(Arc::new(Signal(Arc::clone(&signal))));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = Box::pin(fut);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => {
+                let (lock, cvar) = &*signal;
+                let mut notified = lock.lock().unwrap();
+                while !*notified {
+                    notified = cvar.wait(notified).unwrap();
+                }
+                *notified = false;
+            }
+        }
+    }
+}
+
+/// Bring up a headless wgpu device on the calling (worker) thread:
+/// any backend the machine offers, preferring a low-power adapter
+/// and accepting a software (fallback) adapter — the VM's lavapipe
+/// Vulkan driver qualifies. Fails honestly when no adapter or no
+/// device exists, so jobs fail with a real message instead of
+/// pretending to compile.
+fn bring_up_headless_device() -> Result<wgpu::Device, String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        force_fallback_adapter: true,
+        compatible_surface: None,
+        ..Default::default()
+    }))
+    .map_err(|e| format!("no wgpu adapter available: {e:?}"))?;
+    let (device, _queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        .map_err(|e| format!("no wgpu device available: {e:?}"))?;
+    Ok(device)
+}
+
+/// Compile one job for real on `device`: create a shader module from
+/// the WGSL source, then a real render pipeline from it (vertex entry
+/// `vs_main`, fragment entry `fs_main`, one `Bgra8UnormSrgb` target).
+/// Validation errors are captured in an error scope — a bad WGSL
+/// module or a pipeline the backend refuses becomes `Failed` with
+/// wgpu's own message. The returned pipeline is dropped: the worker
+/// proves the compile, the renderer owns the pipeline it draws with.
+fn compile_with_wgpu(device: &wgpu::Device, request: &CompileRequest) -> CompileOutcome {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(&request.name),
+        source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(&request.source)),
+    });
+    let _pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(&request.name),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Bgra8UnormSrgb,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    match block_on(scope.pop()) {
+        Some(error) => CompileOutcome::Failed(format!(
+            "wgpu compile of '{}' failed: {error}",
+            request.name
+        )),
+        None => CompileOutcome::Ready,
+    }
+}
+
+/// The worker thread's main loop: record its thread id, bring up the
+/// headless device once, then compile requests as they arrive and
+/// post each outcome. When the compiler is dropped the sender goes
+/// away, `recv` fails, and the thread exits on its own.
+fn shader_worker_main(
+    rx: mpsc::Receiver<CompileRequest>,
+    outcomes: Arc<Mutex<HashMap<u32, CompileOutcome>>>,
+    thread_id: Arc<Mutex<Option<std::thread::ThreadId>>>,
+) {
+    *thread_id.lock().unwrap() = Some(std::thread::current().id());
+    let device = bring_up_headless_device();
+    while let Ok(request) = rx.recv() {
+        let outcome = match &device {
+            Ok(device) => compile_with_wgpu(device, &request),
+            Err(message) => CompileOutcome::Failed(format!(
+                "no wgpu device for background compile: {message}"
+            )),
+        };
+        outcomes.lock().unwrap().insert(request.id, outcome);
     }
 }
 
@@ -976,6 +1445,67 @@ mod tests {
     }
 
     #[test]
+    fn calibrator_measures_real_loader_throughput() {
+        let mut cal = BudgetCalibrator::new();
+        assert_eq!(cal.samples(), 0);
+        assert_eq!(cal.units_per_ms(), 0.0, "nothing measured yet");
+        assert_eq!(
+            cal.budget_units_for(Duration::from_millis(2)),
+            1,
+            "cold calibrator still yields a minimal budget"
+        );
+        // Fake-but-timed loader: 2 ms of real sleep per page of cost
+        // 4 — the throughput is measured from wall time, not assumed.
+        // Expected ~2 units/ms; the band is wide because sleep
+        // overshoot varies with machine load.
+        for _ in 0..10 {
+            cal.measure(4, || std::thread::sleep(Duration::from_millis(2)));
+        }
+        assert_eq!(cal.samples(), 10);
+        let rate = cal.units_per_ms();
+        assert!(
+            rate > 0.1 && rate < 10.0,
+            "measured rate {rate} units/ms (expected ~2)"
+        );
+        // A longer frame buys proportionally more budget.
+        assert!(
+            cal.budget_units_for(Duration::from_millis(10))
+                > cal.budget_units_for(Duration::from_millis(2))
+        );
+        // A faster loader measures faster: the same work with no
+        // sleep at all must report a much higher throughput — the
+        // measurement tracks reality instead of returning a constant.
+        let mut fast = BudgetCalibrator::new();
+        for _ in 0..10 {
+            fast.measure(4, || {});
+        }
+        assert!(
+            fast.units_per_ms() > rate * 10.0,
+            "fast {} vs slow {rate}",
+            fast.units_per_ms()
+        );
+    }
+
+    #[test]
+    fn run_frame_measured_calibrates_the_next_frame_budget() {
+        let mut sched = StreamingScheduler::new();
+        for i in 0..4 {
+            sched.request(i, 4).unwrap();
+        }
+        let mut cal = BudgetCalibrator::new();
+        let done = sched
+            .run_frame_measured(16, &mut |_| {
+                std::thread::sleep(Duration::from_millis(2));
+                true
+            }, &mut cal)
+            .unwrap();
+        assert_eq!(done.len(), 4, "all four pages load in the frame");
+        assert_eq!(cal.samples(), 4, "every real load was timed");
+        assert!(cal.units_per_ms() > 0.0);
+        assert!(cal.budget_units_for(Duration::from_millis(2)) >= 1);
+    }
+
+    #[test]
     fn shader_jobs_complete_without_blocking_the_frame() {
         let mut compiler = ShaderCompiler::new(2);
         compiler
@@ -989,9 +1519,9 @@ mod tests {
         assert!(matches!(compiler.shader(1), ShaderRef::Placeholder(_)));
         assert!(matches!(compiler.shader(2), ShaderRef::Placeholder(_)));
         // The ready check is a poll, not a block: it returns
-        // immediately even while compiles are in flight. (There
-        // is no thread, lock, join or sleep anywhere in this
-        // crate — `shader()` is a plain state read.)
+        // immediately even while compiles are in flight. (No worker
+        // is running here, so this is the scripted path: no thread,
+        // lock, join or sleep on the frame side.)
         let start = std::time::Instant::now();
         for _ in 0..1000 {
             let _ = compiler.shader(1);
@@ -1064,6 +1594,111 @@ mod tests {
             compiler.queue(7, "again", "x.wgsl", 1, false),
             Err(StreamingError::DuplicateShader(7))
         );
+    }
+
+    /// Minimal valid WGSL for the worker: the entry points the
+    /// worker builds a pipeline from (`vs_main` / `fs_main`).
+    const MINIMAL_WGSL: &str = r#"
+        @vertex fn vs_main() -> @builtin(position) vec4<f32> {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
+        @fragment fn fs_main() -> @location(0) vec4<f32> {
+            return vec4<f32>(1.0, 0.0, 1.0, 1.0);
+        }
+    "#;
+
+    /// Poll until `job_id` leaves Compiling, or the deadline passes.
+    fn wait_for_resolution(compiler: &mut ShaderCompiler, job_id: u32, secs: u64) {
+        let start = Instant::now();
+        while compiler.state(job_id) == Some(ShaderState::Compiling)
+            && start.elapsed() < Duration::from_secs(secs)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+            compiler.poll();
+        }
+    }
+
+    #[test]
+    fn background_worker_compiles_a_real_shader_on_a_real_thread() {
+        let mut compiler = ShaderCompiler::new(2);
+        assert!(compiler.start_background_worker());
+        assert!(compiler.worker_running());
+        assert!(
+            !compiler.start_background_worker(),
+            "a second worker is a no-op"
+        );
+        compiler
+            .queue_with_source(1, "test_shader", "shaders/test.wgsl", MINIMAL_WGSL, 1, false)
+            .unwrap();
+        // poll() hands the job to the worker; the frame never waits.
+        compiler.poll();
+        assert_eq!(compiler.state(1), Some(ShaderState::Compiling));
+        assert!(matches!(compiler.shader(1), ShaderRef::Placeholder(_)));
+        // A real compile on a software adapter can take seconds on
+        // first use (driver + pipeline compile); 30 s is the bound.
+        wait_for_resolution(&mut compiler, 1, 30);
+        assert_eq!(
+            compiler.state(1),
+            Some(ShaderState::Ready),
+            "worker compile failed: {:?}",
+            compiler.job(1).unwrap().error
+        );
+        assert!(
+            compiler.job(1).unwrap().compiled_by_worker,
+            "the job must be marked as worker-compiled"
+        );
+        // The compile really ran on the worker thread, not this one.
+        let worker_thread = compiler.worker_thread_id().expect("worker thread id");
+        assert_ne!(
+            worker_thread,
+            std::thread::current().id(),
+            "compile ran on the test thread, not the worker"
+        );
+        assert!(matches!(
+            compiler.shader(1),
+            ShaderRef::Ready { job_id: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn background_worker_reports_invalid_wgsl_as_failed() {
+        let mut compiler = ShaderCompiler::new(2);
+        compiler.start_background_worker();
+        compiler
+            .queue_with_source(
+                1,
+                "broken",
+                "shaders/broken.wgsl",
+                "this is not valid wgsl @@@",
+                1,
+                false,
+            )
+            .unwrap();
+        compiler.poll();
+        wait_for_resolution(&mut compiler, 1, 30);
+        assert_eq!(compiler.state(1), Some(ShaderState::Failed));
+        let error = compiler.job(1).unwrap().error.clone().unwrap();
+        assert!(!error.is_empty(), "a failed compile must record why");
+        assert!(
+            compiler.job(1).unwrap().compiled_by_worker,
+            "even a failed job went through the real worker"
+        );
+        // ...and the frame keeps drawing the placeholder.
+        assert!(matches!(compiler.shader(1), ShaderRef::Placeholder(_)));
+    }
+
+    #[test]
+    fn source_job_without_a_worker_follows_the_scripted_path() {
+        // No worker started: a source-carrying job still resolves,
+        // via steps, and is NOT marked worker-compiled.
+        let mut compiler = ShaderCompiler::new(2);
+        assert!(!compiler.worker_running());
+        compiler
+            .queue_with_source(1, "test_shader", "shaders/test.wgsl", MINIMAL_WGSL, 1, false)
+            .unwrap();
+        compiler.poll();
+        assert_eq!(compiler.state(1), Some(ShaderState::Ready));
+        assert!(!compiler.job(1).unwrap().compiled_by_worker);
     }
 
     #[test]

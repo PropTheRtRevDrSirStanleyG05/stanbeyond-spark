@@ -32,8 +32,11 @@
 //!   and reports `live_physics: true`. It never fakes physics either
 //!   way.
 //! * `import_glb` / `import_model` validate the file header/format
-//!   and register a `Model3d` object referencing the file. They do
-//!   **not** parse meshes.
+//!   and then **parse the real meshes** via the `importers` crate
+//!   (GLB/glTF/OBJ), reporting real vertex/triangle/mesh counts and
+//!   picking the auto-collider from the mesh analysis. A file whose
+//!   header is valid but whose meshes do not parse (e.g. a GLB with
+//!   no `asset` block) is rejected with the parser's error.
 //! * `run_lua` / `run_basic` genuinely execute, via the scripting
 //!   crate's one Lua runtime (`scripting::ScriptEngine`, mlua 5.4)
 //!   seeded with a clone of the live scene; on success the scene is
@@ -49,7 +52,8 @@
 
 use engine_core::mods::{install_pack, ModPack, ModRegistry, ENGINE_VERSION as MOD_ENGINE_VERSION};
 use engine_core::{
-    AutoCollider, EventRow, GameObject, Material, ObjectKind, PhysicsProps, Scene, Shape, Vec3,
+    AutoCollider, EnemyComponent, EventRow, GameObject, Material, ObjectKind, PhysicsProps,
+    PlayStats, Scene, Shape, Vec3,
 };
 use input::{
     Binding, BindingProfile, BuiltinDetector, ControlDetector, DeviceInfo, InputCode, InputMap,
@@ -129,6 +133,16 @@ pub struct EngineState {
     pub errors: Vec<Value>,
     /// Simulated play-test tick counter (see `run_play_test`).
     pub tick: u64,
+    /// Runtime play counters (see `engine_core::PlayStats`): deaths,
+    /// damage taken, kills, falls. Owned by the play loop — the host
+    /// app records events here as the game runs (see the
+    /// `ai-playtest` crate's `record_*` call-site spec: what counts
+    /// as a death / damage / kill / fall, and the kill plane). The
+    /// server never invents these values. `read_scene` reports them
+    /// so `McpDriver::snapshot()` reads live counters instead of
+    /// hardcoding 0. NOT scene data and never serialized into a
+    /// project JSON (`PlayStats` has no serde impls by design).
+    pub play_stats: PlayStats,
     /// Detected mods/addons/scripts (see `mods` module).
     pub mods: ModRegistry,
     /// Folders scanned for mods; remembered for `rescan`.
@@ -206,9 +220,11 @@ impl EngineState {
                 background: [0.1, 0.12, 0.18],
                 lighting_quality: engine_core::QualityMode::Auto,
                 frame_gen: engine_core::FrameGenMode::Auto,
+                respawn_point: None,
             },
             errors: vec![],
             tick: 0,
+            play_stats: PlayStats::default(),
             physics_stepper: None,
             ai_enabled: false,
             ai_playtest_enabled: false,
@@ -511,11 +527,11 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "set_property",
-            "Set one property of an object: name, visible, asset, position, rotation, or scale. Lua: set_property(\"name\", \"visible\", true) / set_property(\"name\", \"x\", 5) — keys x/y/z, rotation_x/y/z, scale_x/y/z, visible, name, asset, plus physics/light/material keys; see get_lua_reference. Basic: SET \"name\", \"property\", value — e.g. SET \"Hero\", \"visible\", true. See get_basic_reference.",
+            "Set one property of an object: name, visible, asset, position, rotation, or scale. Enemy tuning (item 12): enemy.health, enemy.max_health, enemy.speed, enemy.spawn_rate, enemy.damage — each creates the object's EnemyComponent (defaults health 100, max_health 100, speed 3, spawn_rate 1, damage 10) when it has none, and writes the real field (never physics mass). Lua: set_property(\"name\", \"visible\", true) / set_property(\"name\", \"x\", 5) — keys x/y/z, rotation_x/y/z, scale_x/y/z, visible, name, asset, plus physics/light/material keys; see get_lua_reference. Basic: SET \"name\", \"property\", value — e.g. SET \"Hero\", \"visible\", true. See get_basic_reference.",
             json!({
                 "id": { "type": "string" },
-                "property": { "type": "string", "enum": ["name", "visible", "asset", "position", "rotation", "scale"] },
-                "value": { "description": "New value: string for name/asset, boolean for visible, [x, y, z] for position/rotation/scale." },
+                "property": { "type": "string", "enum": ["name", "visible", "asset", "position", "rotation", "scale", "enemy.health", "enemy.max_health", "enemy.speed", "enemy.spawn_rate", "enemy.damage"] },
+                "value": { "description": "New value: string for name/asset, boolean for visible, [x, y, z] for position/rotation/scale, number >= 0 for the enemy.* keys." },
             }),
             &["id", "property", "value"],
         ),
@@ -536,7 +552,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "set_physics",
-            "Set physics properties of an object (mass, friction, bounce, gravity, shape, CCD). Lua: set_property(\"Player\", \"mass\", 2.0) / set_property(\"Player\", \"bounce\", 0.2) — see get_lua_reference. Basic: SET PHYSICS \"Player\", \"mass\", 2.0 (reference section 6; the v0.1 transpiler does not run SET PHYSICS yet — use this tool). See get_basic_reference.",
+            "Set physics properties of an object (mass, friction, bounce, gravity, shape, CCD) and enemy tuning (enemy_health, enemy_max_health, enemy_speed, enemy_spawn_rate, enemy_damage — the real EnemyComponent fields, item 12; enemy_health has an optional expected_enemy_health compare-and-set guard, mirroring expected_mass_kg). Lua: set_property(\"Player\", \"mass\", 2.0) / set_property(\"Player\", \"bounce\", 0.2) — see get_lua_reference. Basic: SET PHYSICS \"Player\", \"mass\", 2.0 (reference section 6; the v0.1 transpiler does not run SET PHYSICS yet — use this tool). See get_basic_reference.",
             json!({
                 "id": { "type": "string" },
                 "enabled": { "type": "boolean" },
@@ -548,12 +564,18 @@ pub fn tool_definitions() -> Vec<Value> {
                 "gravity_scale": { "type": "number" },
                 "ccd": { "type": "boolean" },
                 "shape": { "type": "string", "enum": ["sphere", "box", "capsule", "mesh", "plane"] },
+                "enemy_health": { "type": "number", "description": "Enemy health (real field, >= 0). Creates the EnemyComponent with defaults when the object has none." },
+                "enemy_max_health": { "type": "number" },
+                "enemy_speed": { "type": "number" },
+                "enemy_spawn_rate": { "type": "number" },
+                "enemy_damage": { "type": "number" },
+                "expected_enemy_health": { "type": "number", "description": "Optional compare-and-set guard: only update enemy_health if its current value exactly matches this captured value. Requires enemy_health." },
             }),
             &["id"],
         ),
         tool(
             "import_glb",
-            "Validate a .glb file (glTF magic header) and add it to the scene as a Model3d object. Does not parse meshes. Lua: import_glb(\"models/dragon.glb\", \"Dragon Boss\") registers only — it does NOT validate the file; this tool does (see get_lua_reference). Basic: IMPORT GLB \"models/dragon.glb\", \"Dragon Boss\" then CREATE MODEL \"Dragon Boss\", \"models/dragon.glb\" (reference section 11; IMPORT GLB is a reference-level statement — this tool is the working form). See get_basic_reference and get_glb_workflow.",
+            "Parse a .glb file (real mesh parse via the importers crate) and add it to the scene as a Model3d object, reporting real geometry: mesh_count, vertex_count, triangle_count, material_count, mesh_info (extents / convexity). A file whose meshes do not parse is rejected. Lua: import_glb(\"models/dragon.glb\", \"Dragon Boss\") registers only — it does NOT validate the file; this tool does (see get_lua_reference). Basic: IMPORT GLB \"models/dragon.glb\", \"Dragon Boss\" then CREATE MODEL \"Dragon Boss\", \"models/dragon.glb\" (reference section 11; IMPORT GLB is a reference-level statement — this tool is the working form). See get_basic_reference and get_glb_workflow.",
             json!({
                 "path": { "type": "string", "description": "Filesystem path to the .glb file." },
                 "name": { "type": "string" },
@@ -562,7 +584,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "import_model",
-            "Validate a 3D model file (.glb, .gltf, or .obj) and add it to the scene as a Model3d object. Does not parse meshes.",
+            "Parse a 3D model file (.glb, .gltf, or .obj) with the importers crate and add it to the scene as a Model3d object, reporting real geometry: mesh_count, vertex_count, triangle_count, material_count, mesh_info. A file whose meshes do not parse is rejected.",
             json!({
                 "path": { "type": "string", "description": "Filesystem path to the model file." },
                 "name": { "type": "string" },
@@ -722,6 +744,20 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
             &[],
         ),
+        tool(
+            "set_frame_gen",
+            "Set the scene's frame-generation mode: off, auto, fsr, or dlss (case-insensitive). DLSS is selectable: it activates renderer-side (NGX init + feature creation) when the scene runs, and on hardware without an RTX GPU activation fails with a clear error and frame generation falls back to Off (Auto falls back to FSR if proven, else Off) — selecting it here never claims it works. FSR is not integrated yet, so selecting fsr resolves to off.",
+            json!({
+                "mode": { "type": "string", "enum": ["off", "auto", "fsr", "dlss"], "description": "Frame-generation mode (case-insensitive)." },
+            }),
+            &["mode"],
+        ),
+        tool(
+            "get_frame_gen_status",
+            "Report the scene's frame-generation setting: the requested mode, the four modes with whether each is selectable, and the honest DLSS/FSR notes. Renderer-side activation state (whether DLSS actually activated, the last activation error) is NOT visible from the MCP server — the editor/renderer surface shows it. This tool never claims DLSS is running.",
+            json!({}),
+            &[],
+        ),
     ]
 }
 
@@ -755,6 +791,8 @@ pub fn tool_names() -> Vec<&'static str> {
         "list_controls",
         "bind_action",
         "get_bindings",
+        "set_frame_gen",
+        "get_frame_gen_status",
     ]
 }
 
@@ -802,6 +840,8 @@ fn call_tool(state: &SharedState, params: &Value) -> Result<Value, String> {
         "list_controls" => tool_list_controls(state),
         "bind_action" => tool_bind_action(state, &args),
         "get_bindings" => tool_get_bindings(state, &args),
+        "set_frame_gen" => tool_set_frame_gen(state, &args),
+        "get_frame_gen_status" => tool_get_frame_gen_status(state),
         other => Err(format!("Unknown tool: {other}")),
     }
 }
@@ -979,6 +1019,9 @@ fn tool_create_object(state: &SharedState, args: &Value) -> Result<Value, String
         camera_settings: (kind == ObjectKind::Camera).then_some(Default::default()),
         material: Material::default(),
         auto_collider: AutoCollider::default(),
+        video: None,
+        enemy: None,
+        soft_body: None,
     };
     s.scene.objects.push(obj);
     let created = s.scene.objects.last().unwrap();
@@ -1043,14 +1086,48 @@ fn tool_set_property(state: &SharedState, args: &Value) -> Result<Value, String>
         "position" => obj.position = parse_vec3(&value)?,
         "rotation" => obj.rotation = parse_vec3(&value)?,
         "scale" => obj.scale = parse_vec3(&value)?,
+        // Enemy tuning (item 12): the real EnemyComponent fields.
+        // Setting one creates the component (with its defaults) when
+        // the object has none. Health is health — never physics mass.
+        "enemy.health" | "enemy.max_health" | "enemy.speed" | "enemy.spawn_rate"
+        | "enemy.damage" => {
+            let v = checked_enemy_value(&value, property.as_str())?;
+            let enemy = obj.enemy.get_or_insert_with(EnemyComponent::default);
+            match property.as_str() {
+                "enemy.health" => enemy.health = v,
+                "enemy.max_health" => enemy.max_health = v,
+                "enemy.speed" => enemy.speed = v,
+                "enemy.spawn_rate" => enemy.spawn_rate = v,
+                _ => enemy.damage = v, // "enemy.damage"
+            }
+        }
         other => {
             return Err(format!(
-                "Unknown property: \"{other}\" (expected name, visible, asset, position, rotation, or scale)"
+                "Unknown property: \"{other}\" (expected name, visible, asset, position, rotation, scale, enemy.health, enemy.max_health, enemy.speed, enemy.spawn_rate, or enemy.damage)"
             ));
         }
     }
     let summary = object_summary(obj);
     Ok(json!({ "id": id, "property": property, "value": value, "object": summary }))
+}
+
+/// Validate one enemy-component value for `set_property`: a finite
+/// 32-bit number, >= 0 (0 health = dead; a negative stat is never
+/// meaningful).
+fn checked_enemy_value(value: &Value, property: &str) -> Result<f32, String> {
+    let number = value
+        .as_f64()
+        .ok_or_else(|| format!("Property \"{property}\" needs a number value"))?;
+    if !number.is_finite() || number < f32::MIN as f64 || number > f32::MAX as f64 {
+        return Err(format!(
+            "Property \"{property}\" must be a finite 32-bit number"
+        ));
+    }
+    let v = number as f32;
+    if v < 0.0 {
+        return Err(format!("Property \"{property}\" must be >= 0 (got {v})"));
+    }
+    Ok(v)
 }
 
 fn tool_add_event_row(state: &SharedState, args: &Value) -> Result<Value, String> {
@@ -1091,6 +1168,33 @@ fn tool_set_physics(state: &SharedState, args: &Value) -> Result<Value, String> 
     let shape = checked_opt_str(args, "shape")?
         .map(parse_shape)
         .transpose()?;
+    // Enemy tuning (item 12): the real EnemyComponent fields, set
+    // atomically alongside the physics fields. `expected_enemy_health`
+    // is the compare-and-set guard for `enemy_health`, mirroring
+    // `expected_mass_kg` — the AI balancer's stale-suggestion check
+    // guards the real health value, never mass.
+    let enemy_health = checked_opt_f32(args, "enemy_health")?;
+    let enemy_max_health = checked_opt_f32(args, "enemy_max_health")?;
+    let enemy_speed = checked_opt_f32(args, "enemy_speed")?;
+    let enemy_spawn_rate = checked_opt_f32(args, "enemy_spawn_rate")?;
+    let enemy_damage = checked_opt_f32(args, "enemy_damage")?;
+    let expected_enemy_health = checked_opt_f32(args, "expected_enemy_health")?;
+    if expected_enemy_health.is_some() && enemy_health.is_none() {
+        return Err("expected_enemy_health requires enemy_health".to_string());
+    }
+    for (name, v) in [
+        ("enemy_health", enemy_health),
+        ("enemy_max_health", enemy_max_health),
+        ("enemy_speed", enemy_speed),
+        ("enemy_spawn_rate", enemy_spawn_rate),
+        ("enemy_damage", enemy_damage),
+    ] {
+        if let Some(v) = v {
+            if v < 0.0 {
+                return Err(format!("Argument '{name}' must be >= 0 (got {v})"));
+            }
+        }
+    }
     let mut s = state
         .lock()
         .map_err(|e| format!("State lock poisoned: {e}"))?;
@@ -1100,6 +1204,16 @@ fn tool_set_physics(state: &SharedState, args: &Value) -> Result<Value, String> 
             return Err(format!(
                 "stale physics update for '{id}': expected mass_kg {expected}, found {}",
                 obj.physics.mass_kg
+            ));
+        }
+    }
+    if let Some(expected) = expected_enemy_health {
+        // No EnemyComponent yet reads as the component default
+        // (health 100.0) — see GameObject::enemy_stats.
+        let current = obj.enemy_stats().health;
+        if current != expected {
+            return Err(format!(
+                "stale physics update for '{id}': expected enemy health {expected}, found {current}"
             ));
         }
     }
@@ -1127,9 +1241,36 @@ fn tool_set_physics(state: &SharedState, args: &Value) -> Result<Value, String> 
     if let Some(shape) = shape {
         obj.physics.shape = shape;
     }
-    Ok(json!({ "id": id, "physics": obj.physics.clone() }))
+    if enemy_health.is_some()
+        || enemy_max_health.is_some()
+        || enemy_speed.is_some()
+        || enemy_spawn_rate.is_some()
+        || enemy_damage.is_some()
+    {
+        let enemy = obj.enemy.get_or_insert_with(EnemyComponent::default);
+        if let Some(v) = enemy_health {
+            enemy.health = v;
+        }
+        if let Some(v) = enemy_max_health {
+            enemy.max_health = v;
+        }
+        if let Some(v) = enemy_speed {
+            enemy.speed = v;
+        }
+        if let Some(v) = enemy_spawn_rate {
+            enemy.spawn_rate = v;
+        }
+        if let Some(v) = enemy_damage {
+            enemy.damage = v;
+        }
+    }
+    Ok(json!({ "id": id, "physics": obj.physics.clone(), "enemy": obj.enemy.clone() }))
 }
-/// Validate a model file's header/format without parsing meshes.
+/// Validate a model file's header/format. This is the FORMAT GATE
+/// only (bad magic, truncated file, missing `asset` block, no
+/// geometry lines in an OBJ): [`tool_import`] then parses the real
+/// meshes via the `importers` crate, which is what rejects files
+/// whose geometry does not parse.
 /// Returns the detected format ("glb" | "gltf" | "obj").
 fn validate_model_file(path: &str) -> Result<&'static str, String> {
     let bytes =
@@ -1242,6 +1383,13 @@ fn tool_import(
         }
     }
     let format = validate_model_file(&path)?;
+    // Real mesh parse (item 7): the header check above is only the
+    // format gate. The importers crate parses the actual geometry;
+    // a file whose meshes do not parse (bad accessors, missing
+    // `asset` block, corrupt buffers) is rejected here with the
+    // parser's error, and nothing is added to the scene.
+    let model = importers::import_file(std::path::Path::new(&path))
+        .map_err(|e| format!("Cannot parse model \"{path}\": {e}"))?;
     let stem = std::path::Path::new(&path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1252,7 +1400,14 @@ fn tool_import(
         .lock()
         .map_err(|e| format!("State lock poisoned: {e}"))?;
     let id = s.fresh_id()?;
-    let obj = GameObject::model_3d(&id, &name, &path);
+    let mut obj = GameObject::model_3d(&id, &name, &path);
+    // Collider pick from the REAL mesh analysis, exactly as
+    // ImportedModel::to_game_object does it (naming stays the tool
+    // caller's: `name` arg or file stem, not the model's internal
+    // name). Dynamic by default, so a concave mesh picks ConvexHull.
+    let picked = engine_core::pick_collider(ObjectKind::Model3d, model.mesh_info.as_ref(), false);
+    obj.auto_collider.picked = Some(picked);
+    obj.physics.shape = picked.to_shape();
     s.scene.objects.push(obj);
     Ok(json!({
         "id": id,
@@ -1260,7 +1415,11 @@ fn tool_import(
         "kind": "model_3d",
         "path": path,
         "format": format,
-        "note": "Header/format validated only; meshes were not parsed.",
+        "mesh_count": model.mesh_count,
+        "vertex_count": model.vertex_count,
+        "triangle_count": model.triangle_count,
+        "material_count": model.material_count,
+        "mesh_info": model.mesh_info,
         "object_count": s.scene.objects.len(),
     }))
 }
@@ -1340,7 +1499,90 @@ fn tool_read_scene(state: &SharedState) -> Result<Value, String> {
     let s = state
         .lock()
         .map_err(|e| format!("State lock poisoned: {e}"))?;
-    Ok(json!({ "scene": s.scene, "tick": s.tick }))
+    // `play_stats` is built by hand: PlayStats deliberately has no
+    // serde impls (runtime only, never saved into project JSON).
+    let ps = &s.play_stats;
+    Ok(json!({
+        "scene": s.scene,
+        "tick": s.tick,
+        "play_stats": {
+            "deaths": ps.deaths,
+            "damage_taken": ps.damage_taken,
+            "kills": ps.kills,
+            "falls": ps.falls,
+        },
+    }))
+}
+
+/// Parse a frame-gen mode name (case-insensitive): off, auto,
+/// fsr, dlss. Anything else is an error, never a silent
+/// fallback to Auto.
+fn parse_frame_gen_mode(raw: &str) -> Result<engine_core::FrameGenMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(engine_core::FrameGenMode::Off),
+        "auto" => Ok(engine_core::FrameGenMode::Auto),
+        "fsr" => Ok(engine_core::FrameGenMode::Fsr),
+        "dlss" => Ok(engine_core::FrameGenMode::Dlss),
+        other => Err(format!(
+            "Unknown frame-gen mode: \"{other}\" (expected off, auto, fsr, or dlss)"
+        )),
+    }
+}
+
+/// The serde (snake_case) name of a frame-gen mode.
+fn frame_gen_mode_name(mode: engine_core::FrameGenMode) -> &'static str {
+    match mode {
+        engine_core::FrameGenMode::Off => "off",
+        engine_core::FrameGenMode::Auto => "auto",
+        engine_core::FrameGenMode::Fsr => "fsr",
+        engine_core::FrameGenMode::Dlss => "dlss",
+    }
+}
+
+/// The honest note for a frame-gen mode: what selecting it
+/// actually does, including the DLSS activation-time fallback.
+fn frame_gen_mode_note(mode: engine_core::FrameGenMode) -> &'static str {
+    match mode {
+        engine_core::FrameGenMode::Off => "Plain rendering, no frame generation.",
+        engine_core::FrameGenMode::Auto => {
+            "Resolves to DLSS when DLSS activation succeeds, else FSR if proven, else Off."
+        }
+        engine_core::FrameGenMode::Fsr => {
+            "FSR frame generation is not integrated yet, so this resolves to off."
+        }
+        engine_core::FrameGenMode::Dlss => {
+            "DLSS is selectable and activates renderer-side when the scene runs (NGX init + feature creation); on hardware without an RTX GPU activation fails with a clear error and frame generation falls back to Off."
+        }
+    }
+}
+
+fn tool_set_frame_gen(state: &SharedState, args: &Value) -> Result<Value, String> {
+    let mode = parse_frame_gen_mode(&req_str(args, "mode")?)?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
+    s.scene.frame_gen = mode;
+    Ok(json!({
+        "mode": frame_gen_mode_name(mode),
+        "note": frame_gen_mode_note(mode),
+    }))
+}
+
+fn tool_get_frame_gen_status(state: &SharedState) -> Result<Value, String> {
+    let s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
+    let requested = frame_gen_mode_name(s.scene.frame_gen);
+    Ok(json!({
+        "requested": requested,
+        "modes": [
+            { "mode": "off", "selectable": true, "note": frame_gen_mode_note(engine_core::FrameGenMode::Off) },
+            { "mode": "auto", "selectable": true, "note": frame_gen_mode_note(engine_core::FrameGenMode::Auto) },
+            { "mode": "fsr", "selectable": false, "note": frame_gen_mode_note(engine_core::FrameGenMode::Fsr) },
+            { "mode": "dlss", "selectable": true, "note": frame_gen_mode_note(engine_core::FrameGenMode::Dlss) },
+        ],
+        "renderer_activation_state": "Not visible from the MCP server — the editor/renderer surface shows whether DLSS activated and the last activation error, if any.",
+    }))
 }
 
 fn tool_list_objects(state: &SharedState) -> Result<Value, String> {
@@ -2335,6 +2577,75 @@ mod tests {
     }
 
     #[test]
+    fn set_frame_gen_accepts_all_modes_and_rejects_unknown() {
+        let state = fresh();
+        // Case-insensitive: "DLSS" sets dlss, "Off" sets off.
+        let set = call(&state, "set_frame_gen", json!({ "mode": "DLSS" }), 1);
+        assert!(set.get("error").is_none(), "set DLSS failed: {set}");
+        assert_eq!(tool_result(&set)["mode"], "dlss");
+        assert!(
+            tool_result(&set)["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("activates renderer-side")),
+            "DLSS note must say activation happens renderer-side"
+        );
+        let status = call(&state, "get_frame_gen_status", json!({}), 2);
+        assert!(status.get("error").is_none(), "status failed: {status}");
+        assert_eq!(tool_result(&status)["requested"], "dlss");
+        for mode in ["off", "auto", "fsr"] {
+            let set = call(&state, "set_frame_gen", json!({ "mode": mode }), 3);
+            assert!(set.get("error").is_none(), "set {mode} failed: {set}");
+            assert_eq!(tool_result(&set)["mode"], mode);
+        }
+        // Unknown mode: an error, never a silent fallback.
+        let bad = call(&state, "set_frame_gen", json!({ "mode": "ultra" }), 4);
+        assert!(bad.get("error").is_some(), "unknown mode must error: {bad}");
+        // The failed call must not have changed the mode (still fsr).
+        let status = call(&state, "get_frame_gen_status", json!({}), 5);
+        assert_eq!(tool_result(&status)["requested"], "fsr");
+        // Missing mode: an error too.
+        let missing = call(&state, "set_frame_gen", json!({}), 6);
+        assert!(missing.get("error").is_some());
+    }
+
+    #[test]
+    fn get_frame_gen_status_reports_dlss_selectable_and_fsr_not() {
+        let state = fresh();
+        // Fresh state defaults to Auto (see new_shared).
+        let status = call(&state, "get_frame_gen_status", json!({}), 1);
+        assert!(status.get("error").is_none(), "status failed: {status}");
+        let result = tool_result(&status);
+        assert_eq!(result["requested"], "auto");
+        let modes = result["modes"].as_array().expect("modes is an array");
+        assert_eq!(modes.len(), 4, "one entry per FrameGenMode");
+        let by_mode = |m: &str| {
+            modes
+                .iter()
+                .find(|o| o["mode"] == m)
+                .unwrap_or_else(|| panic!("mode {m} missing"))
+        };
+        assert!(by_mode("off")["selectable"].as_bool().unwrap());
+        assert!(by_mode("auto")["selectable"].as_bool().unwrap());
+        assert!(!by_mode("fsr")["selectable"].as_bool().unwrap());
+        assert!(
+            by_mode("dlss")["selectable"].as_bool().unwrap(),
+            "DLSS must be selectable — hardware absence is an activation-time failure, not a gate"
+        );
+        assert!(
+            by_mode("dlss")["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("falls back to Off")),
+            "DLSS note must name the fallback"
+        );
+        assert!(
+            result["renderer_activation_state"]
+                .as_str()
+                .is_some_and(|n| n.contains("Not visible from the MCP server")),
+            "status must be honest that renderer activation state is not visible here"
+        );
+    }
+
+    #[test]
     fn create_then_list_then_set_property() {
         let state = fresh();
         let created = call(
@@ -2981,9 +3292,23 @@ mod tests {
         dir
     }
 
-    /// Minimal valid-ish GLB: 12-byte header + 8-byte JSON chunk header + `{}`.
-    fn write_valid_glb(dir: &std::path::Path) -> std::path::PathBuf {
-        let path = dir.join("tree.glb");
+    /// The real Poly Pizza Desk GLB (CC0, 135,916 bytes) that ships
+    /// as the asset-library fixture: 5 meshes, 4,595 vertices,
+    /// 2,640 triangles (counts verified against the `gltf` crate
+    /// directly). `import_glb` must report these real numbers, not
+    /// header-only claims.
+    fn desk_glb_fixture() -> std::path::PathBuf {
+        std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../asset-library/tests/fixtures/desk.glb"
+        ))
+    }
+
+    /// A GLB whose header is valid but whose JSON chunk is `{}` — no
+    /// `asset` block. Header validation alone would accept it; the
+    /// real mesh parser must reject it.
+    fn write_assetless_glb(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("assetless.glb");
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"glTF");
         bytes.extend_from_slice(&2u32.to_le_bytes()); // version 2
@@ -2997,10 +3322,10 @@ mod tests {
     }
 
     #[test]
-    fn import_glb_accepts_valid_and_rejects_invalid() {
+    fn import_glb_parses_real_mesh_geometry() {
         let state = fresh();
         let dir = tmp_dir("glb");
-        let good = write_valid_glb(&dir);
+        let good = desk_glb_fixture();
 
         let ok = call(
             &state,
@@ -3008,10 +3333,24 @@ mod tests {
             json!({ "path": good.to_str().unwrap() }),
             1,
         );
-        assert!(ok.get("error").is_none(), "valid GLB rejected: {ok}");
+        assert!(ok.get("error").is_none(), "real Desk GLB rejected: {ok}");
         let result = tool_result(&ok);
         assert_eq!(result["format"], "glb");
         assert!(result["id"].as_str().is_some_and(|s| !s.is_empty()));
+        // Real geometry from the parser — not header claims.
+        assert_eq!(result["mesh_count"], 5, "Desk GLB mesh count: {result}");
+        assert_eq!(
+            result["vertex_count"], 4595,
+            "Desk GLB vertex count: {result}"
+        );
+        assert_eq!(
+            result["triangle_count"], 2640,
+            "Desk GLB triangle count: {result}"
+        );
+        assert!(
+            result["mesh_info"]["extents"].is_array(),
+            "mesh analysis must carry extents: {result}"
+        );
         let new_id = result["id"].as_str().unwrap().to_string();
 
         let listed = tool_result(&call(&state, "list_objects", json!({}), 2));
@@ -3019,6 +3358,33 @@ mod tests {
         assert_eq!(listed["objects"][0]["id"], new_id);
         // engine-core serializes ObjectKind::Model3d as "model3d".
         assert_eq!(listed["objects"][0]["kind"], "model3d");
+        // The imported object carries the collider pick from the real
+        // mesh analysis (not a default Box).
+        let scene = tool_result(&call(&state, "read_scene", json!({}), 3));
+        let picked = scene["scene"]["objects"][0]["auto_collider"]["picked"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !picked.is_empty(),
+            "import must pick a collider from the mesh: {scene}"
+        );
+
+        // Valid header, no `asset` block: the real parser rejects it.
+        let assetless = write_assetless_glb(&dir);
+        let rejected = call(
+            &state,
+            "import_glb",
+            json!({ "path": assetless.to_str().unwrap() }),
+            4,
+        );
+        assert!(
+            rejected.get("error").is_some(),
+            "asset-less GLB was accepted"
+        );
+        assert!(rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("asset"));
 
         // Bad magic.
         let bad = dir.join("bad.glb");
@@ -3027,7 +3393,7 @@ mod tests {
             &state,
             "import_glb",
             json!({ "path": bad.to_str().unwrap() }),
-            3,
+            5,
         );
         assert!(
             rejected.get("error").is_some(),
@@ -3045,7 +3411,7 @@ mod tests {
             &state,
             "import_glb",
             json!({ "path": short.to_str().unwrap() }),
-            4,
+            6,
         );
         assert!(
             rejected.get("error").is_some(),
@@ -3057,7 +3423,7 @@ mod tests {
             &state,
             "import_glb",
             json!({ "path": dir.join("nope.glb").to_str().unwrap() }),
-            5,
+            7,
         );
         assert!(missing.get("error").is_some(), "missing GLB was accepted");
 
@@ -3068,7 +3434,7 @@ mod tests {
             &state,
             "import_glb",
             json!({ "path": obj_path.to_str().unwrap() }),
-            6,
+            8,
         );
         assert!(
             wrong_ext.get("error").is_some(),
@@ -3076,8 +3442,211 @@ mod tests {
         );
 
         // Still exactly one object: all rejections added nothing.
-        let listed = tool_result(&call(&state, "list_objects", json!({}), 7));
+        let listed = tool_result(&call(&state, "list_objects", json!({}), 9));
         assert_eq!(listed["count"], 1);
+    }
+
+    #[test]
+    fn import_model_obj_reports_real_geometry() {
+        let state = fresh();
+        let dir = tmp_dir("obj-geom");
+        let obj = dir.join("tri.obj");
+        std::fs::write(&obj, "o Tri\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let ok = call(
+            &state,
+            "import_model",
+            json!({ "path": obj.to_str().unwrap() }),
+            1,
+        );
+        assert!(ok.get("error").is_none(), "valid OBJ rejected: {ok}");
+        let result = tool_result(&ok);
+        assert_eq!(result["format"], "obj");
+        assert_eq!(result["vertex_count"], 3, "one triangle = 3 vertices");
+        assert_eq!(result["triangle_count"], 1);
+        assert_eq!(result["mesh_count"], 1);
+    }
+
+    // --- enemy tuning keys (item 12) ---
+
+    fn goblin_state() -> SharedState {
+        let state = fresh();
+        let created = call(
+            &state,
+            "create_object",
+            json!({"id": "obj-goblin", "name": "Goblin", "kind": "sprite_2d", "position": [0, 0, 0]}),
+            1,
+        );
+        assert!(created.get("error").is_none(), "setup failed: {created}");
+        state
+    }
+
+    fn scene_object(state: &SharedState, id: i64) -> Value {
+        tool_result(&call(state, "read_scene", json!({}), id))["scene"]["objects"][0].clone()
+    }
+
+    #[test]
+    fn set_property_enemy_keys_write_real_fields_not_mass() {
+        let state = goblin_state();
+        // Health first: the old mass_kg proxy is gone — a health
+        // suggestion must change enemy.health and leave mass alone.
+        let set = call(
+            &state,
+            "set_property",
+            json!({"id": "obj-goblin", "property": "enemy.health", "value": 80.0}),
+            2,
+        );
+        assert!(set.get("error").is_none(), "enemy.health rejected: {set}");
+        let obj = scene_object(&state, 3);
+        assert_eq!(obj["enemy"]["health"].as_f64(), Some(80.0), "{obj}");
+        assert_eq!(
+            obj["physics"]["mass_kg"].as_f64(),
+            Some(1.0),
+            "mass must not move for a health change: {obj}"
+        );
+        // The other four keys, including max_health on the same
+        // component (defaults fill the rest: speed 3.0, spawn 1.0,
+        // damage 10.0 until set).
+        for (property, value, field) in [
+            ("enemy.max_health", 90.0, "max_health"),
+            ("enemy.speed", 4.5, "speed"),
+            ("enemy.spawn_rate", 0.8, "spawn_rate"),
+            ("enemy.damage", 15.0, "damage"),
+        ] {
+            let set = call(
+                &state,
+                "set_property",
+                json!({"id": "obj-goblin", "property": property, "value": value}),
+                4,
+            );
+            assert!(set.get("error").is_none(), "{property} rejected: {set}");
+            let obj = scene_object(&state, 5);
+            assert_eq!(
+                obj["enemy"][field].as_f64().map(|v| v as f32),
+                Some(value as f32),
+                "{obj}"
+            );
+        }
+        let obj = scene_object(&state, 6);
+        assert_eq!(obj["enemy"]["health"].as_f64(), Some(80.0));
+        assert_eq!(obj["physics"]["mass_kg"].as_f64(), Some(1.0));
+
+        // Unknown enemy key, non-number, and negative are all refused
+        // without mutating anything.
+        for (property, value) in [
+            ("enemy.foo", json!(1.0)),
+            ("enemy.health", json!("eighty")),
+            ("enemy.health", json!(-5.0)),
+            ("enemy.speed", json!(-1.0)),
+        ] {
+            let rejected = call(
+                &state,
+                "set_property",
+                json!({"id": "obj-goblin", "property": property, "value": value}),
+                7,
+            );
+            assert!(
+                rejected.get("error").is_some(),
+                "{property} = {value} was accepted"
+            );
+        }
+        let obj = scene_object(&state, 8);
+        assert_eq!(obj["enemy"]["health"].as_f64(), Some(80.0));
+        assert_eq!(obj["enemy"]["speed"].as_f64(), Some(4.5));
+    }
+
+    #[test]
+    fn set_physics_enemy_fields_and_health_cas_guard() {
+        let state = goblin_state();
+        // Health via set_physics with the matching CAS baseline
+        // (no component yet reads as the default 100.0).
+        let ok = call(
+            &state,
+            "set_physics",
+            json!({"id": "obj-goblin", "enemy_health": 80.0, "expected_enemy_health": 100.0}),
+            2,
+        );
+        assert!(ok.get("error").is_none(), "guarded health set failed: {ok}");
+        assert_eq!(tool_result(&ok)["enemy"]["health"].as_f64(), Some(80.0));
+        let obj = scene_object(&state, 3);
+        assert_eq!(obj["enemy"]["health"].as_f64(), Some(80.0), "{obj}");
+        assert_eq!(
+            obj["physics"]["mass_kg"].as_f64(),
+            Some(1.0),
+            "mass must not move for a health change: {obj}"
+        );
+
+        // Stale baseline refuses and mutates nothing.
+        let stale = call(
+            &state,
+            "set_physics",
+            json!({"id": "obj-goblin", "enemy_health": 60.0, "expected_enemy_health": 100.0}),
+            4,
+        );
+        assert!(stale.get("error").is_some(), "stale health set accepted");
+        assert!(stale["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stale"));
+        let obj = scene_object(&state, 5);
+        assert_eq!(obj["enemy"]["health"].as_f64(), Some(80.0));
+
+        // Guard without the value it guards is a caller error.
+        let missing = call(
+            &state,
+            "set_physics",
+            json!({"id": "obj-goblin", "expected_enemy_health": 80.0}),
+            6,
+        );
+        assert!(missing.get("error").is_some());
+        assert!(missing["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("requires enemy_health"));
+
+        // Speed / spawn rate / damage / max_health apply in one call.
+        let ok = call(
+            &state,
+            "set_physics",
+            json!({"id": "obj-goblin", "enemy_speed": 4.5, "enemy_spawn_rate": 0.8, "enemy_damage": 15.0, "enemy_max_health": 90.0}),
+            7,
+        );
+        assert!(ok.get("error").is_none(), "enemy fields failed: {ok}");
+        let obj = scene_object(&state, 8);
+        assert_eq!(obj["enemy"]["speed"].as_f64(), Some(4.5));
+        assert_eq!(
+            obj["enemy"]["spawn_rate"].as_f64().map(|v| v as f32),
+            Some(0.8f32)
+        );
+        assert_eq!(obj["enemy"]["damage"].as_f64(), Some(15.0));
+        assert_eq!(obj["enemy"]["max_health"].as_f64(), Some(90.0));
+        assert_eq!(obj["enemy"]["health"].as_f64(), Some(80.0));
+        assert_eq!(obj["physics"]["mass_kg"].as_f64(), Some(1.0));
+    }
+
+    #[test]
+    fn read_scene_reports_live_play_stats() {
+        let state = fresh();
+        {
+            let mut s = state.lock().unwrap();
+            s.play_stats.record_death();
+            s.play_stats.record_death();
+            s.play_stats.record_damage(12.5);
+            s.play_stats.record_damage(7.5);
+            s.play_stats.record_kill();
+            s.play_stats.record_fall();
+        }
+        let scene = tool_result(&call(&state, "read_scene", json!({}), 1));
+        assert_eq!(scene["play_stats"]["deaths"], 2);
+        assert_eq!(scene["play_stats"]["damage_taken"].as_f64(), Some(20.0));
+        assert_eq!(scene["play_stats"]["kills"], 1);
+        assert_eq!(scene["play_stats"]["falls"], 1);
+        // A fresh state reports zeros, never invented values.
+        let fresh_scene = tool_result(&call(&fresh(), "read_scene", json!({}), 1));
+        assert_eq!(fresh_scene["play_stats"]["deaths"], 0);
+        assert_eq!(
+            fresh_scene["play_stats"]["damage_taken"].as_f64(),
+            Some(0.0)
+        );
     }
 
     #[test]

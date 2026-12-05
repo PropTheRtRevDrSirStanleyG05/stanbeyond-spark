@@ -29,9 +29,15 @@
 //!   `AddEventRow` op that added them, so concurrent adds converge
 //!   to one row order on both sides.
 //!
-//! Collaboration edits the project's **first scene** (the main
-//! scene — the one the editor shows). Other scenes in a multi-scene
-//! project are carried along untouched in the project JSON.
+//! Collaboration edits ANY scene, not just the first: every op
+//! carries the scene index it addresses (`Op::scene`), and the
+//! document routes it to `project.scenes[scene]` — objects,
+//! field stamps, creation order, delete tombstones, pending edits
+//! and event rows are all tracked per scene. The same object id
+//! in two scenes is two independent objects. An op whose scene
+//! does not exist in the receiving project is rejected, never
+//! misrouted to another scene. Snapshots are the whole project
+//! JSON, so they always cover every scene.
 
 use crate::op::{validate_game_object, validate_op, Op, OpKind};
 use engine_core::{GameObject, Light, LightType, MaterialKind, ObjectKind, Project, Shape, Vec3};
@@ -75,18 +81,18 @@ pub struct CollabDoc {
     lamport: u64,
     /// Next local `seq` (starts at 1).
     next_seq: u64,
-    /// Last-writer-wins stamp per `(object id, field)`.
-    stamps: HashMap<(String, String), (u64, String, u64)>,
-    /// Creation stamp per object id (drives object order).
-    object_order: HashMap<String, (u64, String, u64)>,
-    /// Latest delete stamp per object id; retained across recreates so
+    /// Last-writer-wins stamp per `(scene, object id, field)`.
+    stamps: HashMap<(usize, String, String), (u64, String, u64)>,
+    /// Creation stamp per `(scene, object id)` (drives object order).
+    object_order: HashMap<(usize, String), (u64, String, u64)>,
+    /// Latest delete stamp per `(scene, object id)`; retained across recreates so
     /// delayed older deletes cannot remove a newer generation.
-    delete_stamps: HashMap<String, (u64, String, u64)>,
+    delete_stamps: HashMap<(usize, String), (u64, String, u64)>,
     /// Field edits delivered before the object generation they target.
-    pending_edits: HashMap<String, Vec<Op>>,
-    /// Creation stamp per event row, parallel to
-    /// `project.scenes[0].events`.
-    event_stamps: Vec<(u64, String, u64)>,
+    pending_edits: HashMap<(usize, String), Vec<Op>>,
+    /// Creation stamp per event row, per scene, parallel to
+    /// `project.scenes[scene].events`.
+    event_stamps: Vec<Vec<(u64, String, u64)>>,
     /// Every op ever seen, in arrival order, with its outcome.
     log: Vec<LogEntry>,
     /// `(origin, seq)` pairs already applied/seen (dedupe).
@@ -95,8 +101,7 @@ pub struct CollabDoc {
 
 impl CollabDoc {
     /// New document around `project`, owned by `peer_id`. A project
-    /// with no scenes gains one empty main scene (collaboration
-    /// always edits `scenes[0]`).
+    /// with no scenes gains one empty main scene.
     pub fn new(mut project: Project, peer_id: impl Into<String>) -> Self {
         if project.scenes.is_empty() {
             project.scenes.push(engine_core::Scene {
@@ -107,13 +112,19 @@ impl CollabDoc {
                 background: [0.1, 0.12, 0.18],
                 lighting_quality: engine_core::QualityMode::Auto,
                 frame_gen: engine_core::FrameGenMode::Auto,
+                respawn_point: None,
             });
         }
         // Pre-existing rows sort as pre-existing (stamp (0, "")),
         // in their original order — without this the insert
         // position for the first remote add would be computed
-        // against an empty stamp list and land at 0.
-        let event_stamps = vec![(0, String::new(), 0); project.scenes[0].events.len()];
+        // against an empty stamp list and land at 0. One stamp
+        // list per scene.
+        let event_stamps = project
+            .scenes
+            .iter()
+            .map(|s| vec![(0, String::new(), 0); s.events.len()])
+            .collect();
         Self {
             project,
             peer_id: peer_id.into(),
@@ -149,9 +160,29 @@ impl CollabDoc {
         self.lamport
     }
 
-    /// The main (first) scene — the one collaboration edits.
+    /// The main (first) scene.
     pub fn scene(&self) -> &engine_core::Scene {
         &self.project.scenes[0]
+    }
+
+    /// The scene at `index`, if the project has one.
+    pub fn scene_at(&self, index: usize) -> Option<&engine_core::Scene> {
+        self.project.scenes.get(index)
+    }
+
+    /// How many scenes the project has.
+    pub fn scene_count(&self) -> usize {
+        self.project.scenes.len()
+    }
+
+    /// Append a scene to the project (the editor's "add scene"
+    /// action). The new scene starts with empty convergence state
+    /// (no stamps, no rows beyond its own events, which sort as
+    /// pre-existing). Ops can address it by its index from now on.
+    pub fn add_scene(&mut self, scene: engine_core::Scene) {
+        self.event_stamps
+            .push(vec![(0, String::new(), 0); scene.events.len()]);
+        self.project.scenes.push(scene);
     }
 
     /// The op log: every op seen, in arrival order, with its
@@ -195,34 +226,70 @@ impl CollabDoc {
         self.object_order.clear();
         self.delete_stamps.clear();
         self.pending_edits.clear();
-        self.event_stamps = vec![(0, String::new(), 0); self.project.scenes[0].events.len()];
+        self.event_stamps = self
+            .project
+            .scenes
+            .iter()
+            .map(|s| vec![(0, String::new(), 0); s.events.len()])
+            .collect();
         Ok(())
     }
 
-    /// Create a local op: stamp it (`lamport + 1`, next `seq`),
-    /// validate it, apply it, log it. Returns the stamped op (the
-    /// caller sends it to the peer) or an error — on error nothing
-    /// was applied and no sequence number was consumed.
+    /// Create a local op in the main (first) scene: stamp it
+    /// (`lamport + 1`, next `seq`), validate it, apply it, log it.
+    /// Returns the stamped op (the caller sends it to the peer) or
+    /// an error — on error nothing was applied and no sequence
+    /// number was consumed. See
+    /// [`local_op_in_scene`](Self::local_op_in_scene) for other scenes.
     pub fn local_op(&mut self, kind: OpKind) -> Result<Op, String> {
+        self.local_op_in_scene(kind, 0)
+    }
+
+    /// Create a local op addressing scene `scene`: same contract
+    /// as [`local_op`](Self::local_op), routed to
+    /// `project.scenes[scene]`. Errors when the scene does not
+    /// exist.
+    pub fn local_op_in_scene(&mut self, kind: OpKind, scene: usize) -> Result<Op, String> {
+        let scene_count = self.project.scenes.len();
+        if scene >= scene_count {
+            return Err(format!(
+                "no scene {scene} (project has {scene_count} scene(s))"
+            ));
+        }
         // Existence pre-checks, before stamping, so a rejected
         // local edit consumes no sequence number.
         match &kind {
             OpKind::CreateObject { object } => {
                 validate_game_object(object)?;
-                if self.scene().objects.iter().any(|o| o.id == object.id) {
-                    return Err(format!("an object with id '{}' already exists", object.id));
+                if self.project.scenes[scene]
+                    .objects
+                    .iter()
+                    .any(|o| o.id == object.id)
+                {
+                    return Err(format!(
+                        "an object with id '{}' already exists in scene {scene}",
+                        object.id
+                    ));
                 }
             }
             OpKind::DeleteObject { id }
             | OpKind::MoveObject { id, .. }
             | OpKind::SetProperty { id, .. } => {
-                if !self.scene().objects.iter().any(|o| o.id == *id) {
-                    return Err(format!("no object with id '{id}'"));
+                if !self.project.scenes[scene]
+                    .objects
+                    .iter()
+                    .any(|o| o.id == *id)
+                {
+                    return Err(format!("no object with id '{id}' in scene {scene}"));
                 }
                 if let OpKind::SetProperty { field, value, .. } = &kind {
                     crate::op::validate_set_property(field, value)?;
                     if field.starts_with("light.") && field != "light.type" {
-                        let obj = self.scene().objects.iter().find(|o| o.id == *id).unwrap();
+                        let obj = self.project.scenes[scene]
+                            .objects
+                            .iter()
+                            .find(|o| o.id == *id)
+                            .unwrap();
                         if obj.light.is_none() {
                             return Err(
                                 "selected object has no light (set a light type first)".to_string()
@@ -245,6 +312,7 @@ impl CollabDoc {
             seq: self.next_seq,
             lamport: next_lamport,
             origin: self.peer_id.clone(),
+            scene,
             kind,
         };
         validate_op(&op)?;
@@ -258,7 +326,7 @@ impl CollabDoc {
         if let Some((id, field)) = op.field_key() {
             let stamp = op.stamp();
             self.stamps
-                .insert((id, field), (stamp.0, stamp.1.to_string(), stamp.2));
+                .insert((scene, id, field), (stamp.0, stamp.1.to_string(), stamp.2));
         }
         // A local op's stamp is always newer than anything this doc
         // has seen for that field (the clock only grows), so it
@@ -295,22 +363,39 @@ impl CollabDoc {
             });
             return outcome;
         }
+        // Multi-scene routing: the op addresses op.scene, and only
+        // that scene. An op for a scene this project does not have
+        // is rejected — never misrouted to another scene.
+        let scene = op.scene;
+        if scene >= self.project.scenes.len() {
+            return self.log_rejected(
+                op,
+                format!(
+                    "op targets scene {scene}, but the project has only {} scene(s)",
+                    self.project.scenes.len()
+                ),
+            );
+        }
         self.lamport = self.lamport.max(op.lamport);
         // A field edit may overtake its create on the transport. Keep it
         // pending until the object generation arrives, unless a delete
         // already proves that the edit is stale.
         if let OpKind::MoveObject { id, .. } | OpKind::SetProperty { id, .. } = &op.kind {
-            if !self.scene().objects.iter().any(|object| object.id == *id) {
+            if !self.project.scenes[scene]
+                .objects
+                .iter()
+                .any(|object| object.id == *id)
+            {
                 if self
                     .delete_stamps
-                    .get(id)
+                    .get(&(scene, id.clone()))
                     .is_some_and(|deleted| op.stamp() <= (deleted.0, deleted.1.as_str(), deleted.2))
                 {
                     return self
                         .log_superseded(op, "field edit predates the latest delete".to_string());
                 }
                 self.pending_edits
-                    .entry(id.clone())
+                    .entry((scene, id.clone()))
                     .or_default()
                     .push(op.clone());
                 return self.log_pending(
@@ -320,8 +405,7 @@ impl CollabDoc {
             }
             if let OpKind::SetProperty { field, .. } = &op.kind {
                 if field.starts_with("light.") && field != "light.type" {
-                    let has_light = self
-                        .scene()
+                    let has_light = self.project.scenes[scene]
                         .objects
                         .iter()
                         .find(|object| object.id == *id)
@@ -338,17 +422,16 @@ impl CollabDoc {
         let lifecycle_error = match &op.kind {
             OpKind::CreateObject { object } => {
                 let stamp = op.stamp();
-                if self
-                    .scene()
+                if self.project.scenes[scene]
                     .objects
                     .iter()
                     .any(|existing| existing.id == object.id)
                 {
-                    let created =
-                        self.object_order
-                            .get(&object.id)
-                            .cloned()
-                            .unwrap_or((0, String::new(), 0));
+                    let created = self
+                        .object_order
+                        .get(&(scene, object.id.clone()))
+                        .cloned()
+                        .unwrap_or((0, String::new(), 0));
                     if (stamp.0, stamp.1, stamp.2) <= (created.0, created.1.as_str(), created.2) {
                         Some(
                             "older create cannot replace the current object generation".to_string(),
@@ -356,7 +439,7 @@ impl CollabDoc {
                     } else {
                         None
                     }
-                } else if let Some(deleted) = self.delete_stamps.get(&object.id) {
+                } else if let Some(deleted) = self.delete_stamps.get(&(scene, object.id.clone())) {
                     if (stamp.0, stamp.1, stamp.2) <= (deleted.0, deleted.1.as_str(), deleted.2) {
                         Some(format!(
                             "create stamp ({}, {:?}) is not newer than delete stamp ({}, {:?})",
@@ -373,12 +456,12 @@ impl CollabDoc {
                 let stamp = op.stamp();
                 let created = self
                     .object_order
-                    .get(id)
+                    .get(&(scene, id.clone()))
                     .cloned()
                     .unwrap_or((0, String::new(), 0));
                 if (stamp.0, stamp.1, stamp.2) <= (created.0, created.1.as_str(), created.2) {
                     Some("delete predates the current object generation".to_string())
-                } else if let Some(deleted) = self.delete_stamps.get(id) {
+                } else if let Some(deleted) = self.delete_stamps.get(&(scene, id.clone())) {
                     if (stamp.0, stamp.1, stamp.2) <= (deleted.0, deleted.1.as_str(), deleted.2) {
                         Some("an equal or newer delete was already recorded".to_string())
                     } else {
@@ -392,7 +475,7 @@ impl CollabDoc {
                 let stamp = op.stamp();
                 let created = self
                     .object_order
-                    .get(id)
+                    .get(&(scene, id.clone()))
                     .cloned()
                     .unwrap_or((0, String::new(), 0));
                 if (stamp.0, stamp.1, stamp.2) <= (created.0, created.1.as_str(), created.2) {
@@ -409,7 +492,7 @@ impl CollabDoc {
         // Per-field last-writer-wins for set-property / move.
         if let Some((id, field)) = op.field_key() {
             let stamp = op.stamp();
-            let key = (id, field);
+            let key = (scene, id, field);
             if let Some(prev) = self.stamps.get(&key) {
                 if (stamp.0, stamp.1, stamp.2) <= (prev.0, prev.1.as_str(), prev.2) {
                     let outcome = OpOutcome::Superseded;
@@ -479,8 +562,8 @@ impl CollabDoc {
         }
     }
 
-    fn replay_pending_edits(&mut self, id: &str, created: (u64, &str, u64)) {
-        let Some(mut edits) = self.pending_edits.remove(id) else {
+    fn replay_pending_edits(&mut self, scene: usize, id: &str, created: (u64, &str, u64)) {
+        let Some(mut edits) = self.pending_edits.remove(&(scene, id.to_string())) else {
             return;
         };
         edits.sort_by(|a, b| a.stamp().cmp(&b.stamp()));
@@ -495,7 +578,7 @@ impl CollabDoc {
                 continue;
             }
             if let Some((edited_id, field)) = edit.field_key() {
-                let key = (edited_id, field);
+                let key = (scene, edited_id, field);
                 if self.stamps.get(&key).is_some_and(|previous| {
                     (stamp.0, stamp.1, stamp.2) <= (previous.0, previous.1.as_str(), previous.2)
                 }) {
@@ -524,13 +607,17 @@ impl CollabDoc {
     /// fails at apply time — defensive; validation should have
     /// caught it).
     fn apply_unchecked(&mut self, op: &Op) -> OpOutcome {
+        // The scene this op addresses (validated by the caller:
+        // local ops stamp a real scene, received ops passed the
+        // scene-exists check in receive_op).
+        let scene_idx = op.scene;
         match &op.kind {
             OpKind::CreateObject { object } => {
                 let stamp = op.stamp();
                 // A newer generation supersedes the current object, but
                 // edits already applied with later stamps belong to this
                 // generation regardless of delivery order.
-                let has_existing_generation = self.project.scenes[0]
+                let has_existing_generation = self.project.scenes[scene_idx]
                     .objects
                     .iter()
                     .any(|existing| existing.id == object.id);
@@ -540,6 +627,7 @@ impl CollabDoc {
                         .iter()
                         .filter(|entry| {
                             entry.outcome == OpOutcome::Applied
+                                && entry.op.scene == scene_idx
                                 && entry.op.stamp() > stamp
                                 && matches!(
                                     &entry.op.kind,
@@ -552,20 +640,23 @@ impl CollabDoc {
                         .collect();
                     if !newer_edits.is_empty() {
                         self.pending_edits
-                            .entry(object.id.clone())
+                            .entry((scene_idx, object.id.clone()))
                             .or_default()
                             .extend(newer_edits);
                     }
                 }
-                self.project.scenes[0]
+                self.project.scenes[scene_idx]
                     .objects
                     .retain(|existing| existing.id != object.id);
-                self.stamps.retain(|(id, _), _| id != &object.id);
-                self.object_order
-                    .insert(object.id.clone(), (stamp.0, stamp.1.to_string(), stamp.2));
-                self.project.scenes[0].objects.push(object.clone());
-                self.sort_objects();
-                self.replay_pending_edits(&object.id, (stamp.0, stamp.1, stamp.2));
+                self.stamps
+                    .retain(|(s, id, _), _| !(s == &scene_idx && id == &object.id));
+                self.object_order.insert(
+                    (scene_idx, object.id.clone()),
+                    (stamp.0, stamp.1.to_string(), stamp.2),
+                );
+                self.project.scenes[scene_idx].objects.push(object.clone());
+                self.sort_objects(scene_idx);
+                self.replay_pending_edits(scene_idx, &object.id, (stamp.0, stamp.1, stamp.2));
                 OpOutcome::Applied
             }
             OpKind::DeleteObject { id } => {
@@ -578,6 +669,7 @@ impl CollabDoc {
                     .iter()
                     .filter(|entry| {
                         entry.outcome == OpOutcome::Applied
+                            && entry.op.scene == scene_idx
                             && entry.op.stamp() > stamp
                             && matches!(
                                 &entry.op.kind,
@@ -588,21 +680,24 @@ impl CollabDoc {
                     })
                     .map(|entry| entry.op.clone())
                     .collect();
-                let scene = &mut self.project.scenes[0];
+                let scene = &mut self.project.scenes[scene_idx];
                 if let Some(idx) = scene.objects.iter().position(|o| &o.id == id) {
                     scene.objects.remove(idx);
                 }
-                self.object_order.remove(id);
-                self.stamps.retain(|(oid, _), _| oid != id);
-                self.delete_stamps
-                    .insert(id.clone(), (stamp.0, stamp.1.to_string(), stamp.2));
+                self.object_order.remove(&(scene_idx, id.clone()));
+                self.stamps
+                    .retain(|(s, oid, _), _| !(s == &scene_idx && oid == id));
+                self.delete_stamps.insert(
+                    (scene_idx, id.clone()),
+                    (stamp.0, stamp.1.to_string(), stamp.2),
+                );
 
-                let latest_delete = self.delete_stamps.get(id).cloned().unwrap_or((
-                    stamp.0,
-                    stamp.1.to_string(),
-                    stamp.2,
-                ));
-                if let Some(mut edits) = self.pending_edits.remove(id) {
+                let latest_delete = self
+                    .delete_stamps
+                    .get(&(scene_idx, id.clone()))
+                    .cloned()
+                    .unwrap_or((stamp.0, stamp.1.to_string(), stamp.2));
+                if let Some(mut edits) = self.pending_edits.remove(&(scene_idx, id.clone())) {
                     let mut later = Vec::new();
                     for edit in edits.drain(..) {
                         if edit.stamp()
@@ -618,17 +713,20 @@ impl CollabDoc {
                         }
                     }
                     if !later.is_empty() {
-                        self.pending_edits.insert(id.clone(), later);
+                        self.pending_edits.insert((scene_idx, id.clone()), later);
                     }
                 }
                 if !post_delete_edits.is_empty() {
-                    let edits = self.pending_edits.entry(id.clone()).or_default();
+                    let edits = self
+                        .pending_edits
+                        .entry((scene_idx, id.clone()))
+                        .or_default();
                     edits.extend(post_delete_edits);
                 }
                 OpOutcome::Applied
             }
             OpKind::MoveObject { id, position } => {
-                let scene = &mut self.project.scenes[0];
+                let scene = &mut self.project.scenes[scene_idx];
                 match scene.objects.iter_mut().find(|o| &o.id == id) {
                     Some(obj) => {
                         obj.position = *position;
@@ -638,7 +736,7 @@ impl CollabDoc {
                 }
             }
             OpKind::SetProperty { id, field, value } => {
-                let scene = &mut self.project.scenes[0];
+                let scene = &mut self.project.scenes[scene_idx];
                 match scene.objects.iter_mut().find(|o| &o.id == id) {
                     Some(obj) => match apply_field(obj, field, value) {
                         Ok(()) => OpOutcome::Applied,
@@ -652,26 +750,34 @@ impl CollabDoc {
             }
             OpKind::AddEventRow { row } => {
                 let stamp = op.stamp();
-                let pos = self
-                    .event_stamps
+                let stamps = &mut self.event_stamps[scene_idx];
+                let pos = stamps
                     .iter()
                     .position(|s| (s.0, s.1.as_str(), s.2) > (stamp.0, stamp.1, stamp.2))
-                    .unwrap_or(self.event_stamps.len());
-                self.project.scenes[0].events.insert(pos, row.clone());
-                self.event_stamps
-                    .insert(pos, (stamp.0, stamp.1.to_string(), stamp.2));
+                    .unwrap_or(stamps.len());
+                self.project.scenes[scene_idx]
+                    .events
+                    .insert(pos, row.clone());
+                self.event_stamps[scene_idx].insert(pos, (stamp.0, stamp.1.to_string(), stamp.2));
                 OpOutcome::Applied
             }
         }
     }
 
-    /// Stable-sort objects by creation stamp (pre-existing objects
-    /// sort first, stamp `(0, "")`, in original order).
-    fn sort_objects(&mut self) {
+    /// Stable-sort one scene's objects by creation stamp
+    /// (pre-existing objects sort first, stamp `(0, "")`, in
+    /// original order).
+    fn sort_objects(&mut self, scene: usize) {
         let order = &self.object_order;
-        self.project.scenes[0].objects.sort_by(|a, b| {
-            let ka = order.get(&a.id).cloned().unwrap_or((0, String::new(), 0));
-            let kb = order.get(&b.id).cloned().unwrap_or((0, String::new(), 0));
+        self.project.scenes[scene].objects.sort_by(|a, b| {
+            let ka = order
+                .get(&(scene, a.id.clone()))
+                .cloned()
+                .unwrap_or((0, String::new(), 0));
+            let kb = order
+                .get(&(scene, b.id.clone()))
+                .cloned()
+                .unwrap_or((0, String::new(), 0));
             ka.cmp(&kb)
         });
     }
@@ -923,6 +1029,7 @@ mod tests {
             seq: 1,
             lamport: u64::MAX,
             origin: "bob".to_string(),
+            scene: 0,
             kind: set_prop("obj-coin", "name", json!("remote")),
         };
         assert_eq!(doc.receive_op(remote), OpOutcome::Applied);
@@ -1101,6 +1208,7 @@ mod tests {
             seq: 9,
             lamport: 9,
             origin: "mallory".to_string(),
+            scene: 0,
             kind: OpKind::SetProperty {
                 id: "obj-coin".to_string(),
                 field: "teleport".to_string(),
@@ -1113,6 +1221,7 @@ mod tests {
             seq: 10,
             lamport: 10,
             origin: "mallory".to_string(),
+            scene: 0,
             kind: OpKind::SetProperty {
                 id: "obj-ghost".to_string(),
                 field: "name".to_string(),
@@ -1125,6 +1234,7 @@ mod tests {
             seq: 11,
             lamport: 11,
             origin: "mallory".to_string(),
+            scene: 0,
             kind: OpKind::CreateObject {
                 object: GameObject::sprite_2d("obj-coin", "Copy", "c.png"),
             },
@@ -1146,6 +1256,7 @@ mod tests {
             seq: 12,
             lamport: 12,
             origin: "mallory".to_string(),
+            scene: 0,
             kind: OpKind::DeleteObject {
                 id: "obj-ghost".to_string(),
             },
@@ -1157,6 +1268,7 @@ mod tests {
             seq: 0,
             lamport: 1,
             origin: "mallory".to_string(),
+            scene: 0,
             kind: OpKind::DeleteObject {
                 id: "obj-coin".to_string(),
             },
@@ -1278,6 +1390,7 @@ mod tests {
             seq: 1,
             lamport: 10,
             origin: "alice".to_string(),
+            scene: 0,
             kind: OpKind::DeleteObject {
                 id: "obj-coin".to_string(),
             },
@@ -1286,6 +1399,7 @@ mod tests {
             seq: 2,
             lamport: 20,
             origin: "alice".to_string(),
+            scene: 0,
             kind: OpKind::CreateObject {
                 object: GameObject::sprite_2d("obj-coin", "New Coin", "new.png"),
             },
@@ -1294,6 +1408,7 @@ mod tests {
             seq: 1,
             lamport: 15,
             origin: "carol".to_string(),
+            scene: 0,
             kind: OpKind::SetProperty {
                 id: "obj-coin".to_string(),
                 field: "name".to_string(),
@@ -1361,6 +1476,7 @@ mod tests {
             seq: 1,
             lamport: 30,
             origin: "carol".to_string(),
+            scene: 0,
             kind: OpKind::SetProperty {
                 id: "obj-coin".to_string(),
                 field: "name".to_string(),
@@ -1371,6 +1487,7 @@ mod tests {
             seq: 2,
             lamport: 20,
             origin: "alice".to_string(),
+            scene: 0,
             kind: OpKind::CreateObject {
                 object: GameObject::sprite_2d("obj-coin", "Recreated Coin", "new.png"),
             },
@@ -1379,6 +1496,7 @@ mod tests {
             seq: 1,
             lamport: 10,
             origin: "alice".to_string(),
+            scene: 0,
             kind: OpKind::DeleteObject {
                 id: "obj-coin".to_string(),
             },
@@ -1452,6 +1570,7 @@ mod tests {
             seq: 1,
             lamport: 1,
             origin: "alice".to_string(),
+            scene: 0,
             kind: OpKind::CreateObject { object },
         };
 
@@ -1534,7 +1653,16 @@ mod tests {
 mod same_id_create_audit_regressions {
     use super::*;
     use crate::op::OpKind;
-    use engine_core::{GameObject, Project};
+    use engine_core::{EventRow, GameObject, Project};
+    use serde_json::json;
+
+    fn set_prop(id: &str, field: &str, value: serde_json::Value) -> OpKind {
+        OpKind::SetProperty {
+            id: id.to_string(),
+            field: field.to_string(),
+            value,
+        }
+    }
 
     #[test]
     fn concurrent_same_id_creates_converge_deterministically() {
@@ -1562,5 +1690,178 @@ mod same_id_create_audit_regressions {
             .op_log()
             .iter()
             .all(|entry| entry.outcome != OpOutcome::Pending));
+    }
+
+    // --- Multi-scene routing (Phase 2b) ---
+
+    fn two_scene_doc(peer_id: &str) -> CollabDoc {
+        let mut doc = CollabDoc::example(peer_id);
+        // Second scene with its own coin (same id, independent
+        // object) and a gem.
+        let mut second = engine_core::Scene {
+            name: "Level 2".to_string(),
+            objects: vec![
+                GameObject::sprite_2d("obj-coin", "Coin 2", "sprites/coin.png"),
+                GameObject::sprite_2d("obj-gem", "Gem", "sprites/gem.png"),
+            ],
+            events: vec![EventRow::new("on_start", "always", "play_sound")],
+            active_camera_id: None,
+            background: [0.0, 0.0, 0.0],
+            lighting_quality: engine_core::QualityMode::Auto,
+            frame_gen: engine_core::FrameGenMode::Auto,
+            respawn_point: None,
+        };
+        second.objects[0].position = Vec3::new(10.0, 0.0, 0.0);
+        doc.add_scene(second);
+        doc
+    }
+
+    #[test]
+    fn ops_route_to_the_addressed_scene() {
+        let mut a = two_scene_doc("alice");
+        let mut b = two_scene_doc("bob");
+        // Alice moves the scene-1 coin; Bob renames the scene-1 gem.
+        let op_a = a
+            .local_op_in_scene(
+                OpKind::MoveObject {
+                    id: "obj-coin".to_string(),
+                    position: Vec3::new(11.0, 2.0, 0.0),
+                },
+                1,
+            )
+            .unwrap();
+        assert_eq!(op_a.scene, 1);
+        let op_b = b
+            .local_op_in_scene(set_prop("obj-gem", "name", json!("Ruby")), 1)
+            .unwrap();
+        assert_eq!(b.receive_op(op_a), OpOutcome::Applied);
+        assert_eq!(a.receive_op(op_b), OpOutcome::Applied);
+        for doc in [&a, &b] {
+            // Scene 1 changed on both sides...
+            let coin = doc
+                .scene_at(1)
+                .unwrap()
+                .objects
+                .iter()
+                .find(|o| o.id == "obj-coin")
+                .unwrap();
+            assert_eq!(coin.position.x, 11.0);
+            let gem = doc
+                .scene_at(1)
+                .unwrap()
+                .objects
+                .iter()
+                .find(|o| o.id == "obj-gem")
+                .unwrap();
+            assert_eq!(gem.name, "Ruby");
+            // ...scene 0 untouched on both sides.
+            let coin0 = doc
+                .scene()
+                .objects
+                .iter()
+                .find(|o| o.id == "obj-coin")
+                .unwrap();
+            assert_eq!(coin0.position.x, 2.0);
+            assert_eq!(coin0.name, "Coin");
+        }
+        assert_eq!(a.project_checksum(), b.project_checksum());
+    }
+
+    #[test]
+    fn same_object_id_in_two_scenes_is_independent() {
+        let mut a = two_scene_doc("alice");
+        let mut b = two_scene_doc("bob");
+        // Rename the coin in scene 1 only; the scene-0 coin keeps
+        // its name on both sides after the op crosses.
+        let op = a
+            .local_op_in_scene(set_prop("obj-coin", "name", json!("Coin Two")), 1)
+            .unwrap();
+        assert_eq!(b.receive_op(op), OpOutcome::Applied);
+        for doc in [&a, &b] {
+            assert_eq!(
+                doc.scene()
+                    .objects
+                    .iter()
+                    .find(|o| o.id == "obj-coin")
+                    .unwrap()
+                    .name,
+                "Coin"
+            );
+            assert_eq!(
+                doc.scene_at(1)
+                    .unwrap()
+                    .objects
+                    .iter()
+                    .find(|o| o.id == "obj-coin")
+                    .unwrap()
+                    .name,
+                "Coin Two"
+            );
+        }
+        assert_eq!(a.project_checksum(), b.project_checksum());
+    }
+
+    #[test]
+    fn op_for_missing_scene_is_rejected_never_misrouted() {
+        let mut doc = CollabDoc::example("alice");
+        let before = doc.project_checksum();
+        let op = Op {
+            seq: 1,
+            lamport: 1,
+            origin: "mallory".to_string(),
+            scene: 5,
+            kind: OpKind::MoveObject {
+                id: "obj-coin".to_string(),
+                position: Vec3::new(9.0, 9.0, 0.0),
+            },
+        };
+        assert_eq!(doc.receive_op(op), OpOutcome::Rejected);
+        assert_eq!(doc.project_checksum(), before);
+        let detail = doc
+            .op_log()
+            .iter()
+            .find(|e| e.outcome == OpOutcome::Rejected)
+            .unwrap()
+            .detail
+            .clone();
+        assert!(
+            detail.contains("scene 5"),
+            "rejection must name the scene: {detail}"
+        );
+        // A local op for a missing scene errors before stamping.
+        assert!(doc
+            .local_op_in_scene(
+                OpKind::MoveObject {
+                    id: "obj-coin".to_string(),
+                    position: Vec3::new(1.0, 0.0, 0.0),
+                },
+                3,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn event_rows_route_per_scene() {
+        let mut a = two_scene_doc("alice");
+        let mut b = two_scene_doc("bob");
+        let row = EventRow::new("every_frame", "always", "add_score");
+        let op = a.local_op_in_scene(OpKind::AddEventRow { row }, 1).unwrap();
+        assert_eq!(b.receive_op(op), OpOutcome::Applied);
+        for doc in [&a, &b] {
+            assert_eq!(doc.scene().events.len(), 1, "scene 0 events untouched");
+            assert_eq!(doc.scene_at(1).unwrap().events.len(), 2);
+            assert_eq!(doc.scene_at(1).unwrap().events[1].when, "every_frame");
+        }
+        assert_eq!(a.project_checksum(), b.project_checksum());
+    }
+
+    #[test]
+    fn snapshot_covers_all_scenes() {
+        let doc = two_scene_doc("alice");
+        let json = doc.snapshot_json().unwrap();
+        let back = Project::from_json(&json).unwrap();
+        assert_eq!(back.scenes.len(), 2);
+        assert_eq!(back.scenes[1].name, "Level 2");
+        assert_eq!(back.scenes[1].objects.len(), 2);
     }
 }

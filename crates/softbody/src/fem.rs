@@ -9,7 +9,9 @@ use super::SoftBodyError;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+mod auto_cells;
 mod convex_decomposition;
+mod hull;
 #[cfg(not(target_family = "wasm"))]
 mod ftetwild;
 
@@ -429,6 +431,134 @@ impl TetrahedralBody {
             tetrahedra.push(tetrahedron);
         }
         Self::new(rest_positions, tetrahedra, material)
+    }
+
+    /// Tetrahedralize a sphere as a Neo-Hookean FEM body: an icosphere
+    /// surface (subdivided icosahedron, `subdivisions` 0–3) fanned to
+    /// its centre by [`Self::from_convex_surface`].
+    ///
+    /// This is the FEM replacement for the legacy [`SoftBlob`](crate::SoftBlob):
+    /// a real continuum blob — volume-preserving through the material
+    /// law, with rotation, instead of translation-only shape matching.
+    /// `subdivisions = 1` (80 surface triangles) is the default-quality
+    /// choice; 0 is coarse (20), 3 is fine (1280). Rejects non-positive
+    /// radius, non-finite centre, and `subdivisions > 3`.
+    pub fn from_sphere_surface(
+        center: [f32; 3],
+        radius: f32,
+        subdivisions: usize,
+        material: NeoHookeanMaterial,
+    ) -> Result<Self, SoftBodyError> {
+        let invalid = |message: &str| {
+            SoftBodyError::Invalid(format!("FEM sphere surface {message}"))
+        };
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(invalid("needs a finite positive radius"));
+        }
+        if center.iter().any(|component| !component.is_finite()) {
+            return Err(invalid("centre must be finite"));
+        }
+        if subdivisions > 3 {
+            return Err(invalid("subdivisions above 3 are not supported"));
+        }
+        // Icosahedron vertices; t is the golden ratio.
+        let t = (1.0 + 5.0f64.sqrt()) * 0.5;
+        let raw: [[f64; 3]; 12] = [
+            [-1.0, t, 0.0],
+            [1.0, t, 0.0],
+            [-1.0, -t, 0.0],
+            [1.0, -t, 0.0],
+            [0.0, -1.0, t],
+            [0.0, 1.0, t],
+            [0.0, -1.0, -t],
+            [0.0, 1.0, -t],
+            [t, 0.0, -1.0],
+            [t, 0.0, 1.0],
+            [-t, 0.0, -1.0],
+            [-t, 0.0, 1.0],
+        ];
+        let mut positions: Vec<[f32; 3]> = raw
+            .iter()
+            .map(|vertex| {
+                let len = (vertex[0] * vertex[0] + vertex[1] * vertex[1] + vertex[2] * vertex[2])
+                    .sqrt();
+                [
+                    center[0] + radius as f32 * (vertex[0] / len) as f32,
+                    center[1] + radius as f32 * (vertex[1] / len) as f32,
+                    center[2] + radius as f32 * (vertex[2] / len) as f32,
+                ]
+            })
+            .collect();
+        let mut triangles: Vec<[usize; 3]> = vec![
+            [0, 11, 5],
+            [0, 5, 1],
+            [0, 1, 7],
+            [0, 7, 10],
+            [0, 10, 11],
+            [1, 5, 9],
+            [5, 11, 4],
+            [11, 10, 2],
+            [10, 7, 6],
+            [7, 1, 8],
+            [3, 9, 4],
+            [3, 4, 2],
+            [3, 2, 6],
+            [3, 6, 8],
+            [3, 8, 9],
+            [4, 9, 5],
+            [2, 4, 11],
+            [6, 2, 10],
+            [8, 6, 7],
+            [9, 8, 1],
+        ];
+        let mut midpoint_cache: HashMap<(usize, usize), usize> = HashMap::new();
+        for _ in 0..subdivisions {
+            let mut next_triangles = Vec::with_capacity(triangles.len() * 4);
+            for [a, b, c] in &triangles {
+                let midpoint = |edge: (usize, usize),
+                                positions: &mut Vec<[f32; 3]>,
+                                cache: &mut HashMap<(usize, usize), usize>|
+                 -> usize {
+                    let key = (edge.0.min(edge.1), edge.0.max(edge.1));
+                    if let Some(&index) = cache.get(&key) {
+                        return index;
+                    }
+                    let pa = positions[edge.0];
+                    let pb = positions[edge.1];
+                    let mid = [
+                        (f64::from(pa[0]) + f64::from(pb[0])) * 0.5,
+                        (f64::from(pa[1]) + f64::from(pb[1])) * 0.5,
+                        (f64::from(pa[2]) + f64::from(pb[2])) * 0.5,
+                    ];
+                    let offset = [
+                        mid[0] - f64::from(center[0]),
+                        mid[1] - f64::from(center[1]),
+                        mid[2] - f64::from(center[2]),
+                    ];
+                    let len =
+                        (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2])
+                            .sqrt();
+                    let point = [
+                        center[0] + radius as f32 * (offset[0] / len) as f32,
+                        center[1] + radius as f32 * (offset[1] / len) as f32,
+                        center[2] + radius as f32 * (offset[2] / len) as f32,
+                    ];
+                    positions.push(point);
+                    let index = positions.len() - 1;
+                    cache.insert(key, index);
+                    index
+                };
+                let ab = midpoint((*a, *b), &mut positions, &mut midpoint_cache);
+                let bc = midpoint((*b, *c), &mut positions, &mut midpoint_cache);
+                let ca = midpoint((*c, *a), &mut positions, &mut midpoint_cache);
+                next_triangles.push([*a, ab, ca]);
+                next_triangles.push([*b, bc, ab]);
+                next_triangles.push([*c, ca, bc]);
+                next_triangles.push([ab, bc, ca]);
+            }
+            triangles = next_triangles;
+        }
+        Self::from_convex_surface(positions, triangles, material)
     }
 
     /// Tetrahedralize a closed, connected, genus-zero surface that is
@@ -1977,6 +2107,66 @@ mod tests {
         assert!((body.nodes[1].position[1] - (initial[1] - 9.81 * dt * dt)).abs() < 1.0e-6);
         assert_eq!(body.nodes[0].position, [0.0; 3]);
         assert_eq!(body.nodes[0].velocity, [0.0; 3]);
+    }
+
+    #[test]
+    fn fem_sphere_blob_keeps_its_radius_under_gravity() {
+        let material = NeoHookeanMaterial::new(1_000.0, 0.3, 1_000.0).unwrap();
+        let mut body =
+            TetrahedralBody::from_sphere_surface([0.0, 5.0, 0.0], 1.0, 1, material).unwrap();
+        assert_eq!(body.tetrahedra.len(), 80);
+        // Surface nodes only: the fan centre node is appended last.
+        let surface_count = body.nodes.len() - 1;
+        let mean_surface_radius = |body: &TetrahedralBody| -> f32 {
+            let centroid = body.nodes[..surface_count]
+                .iter()
+                .fold([0.0f32; 3], |mut sum, node| {
+                    for axis in 0..3 {
+                        sum[axis] += node.position[axis] / surface_count as f32;
+                    }
+                    sum
+                });
+            body.nodes[..surface_count]
+                .iter()
+                .map(|node| {
+                    let delta = [
+                        node.position[0] - centroid[0],
+                        node.position[1] - centroid[1],
+                        node.position[2] - centroid[2],
+                    ];
+                    (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt()
+                })
+                .sum::<f32>()
+                / surface_count as f32
+        };
+        let rest = mean_surface_radius(&body);
+        assert!((rest - 1.0).abs() < 1.0e-5, "rest radius {rest}");
+        let params = FemStepParams {
+            gravity: [0.0, -9.81, 0.0],
+            wind: [0.0; 3],
+            damping: 0.0,
+            dt: 1.0 / 60.0,
+        };
+        for _ in 0..120 {
+            body.step(&params).unwrap();
+        }
+        let after = mean_surface_radius(&body);
+        let drift = (after - rest).abs() / rest;
+        assert!(
+            drift < 0.25,
+            "FEM blob mean radius drifted {drift:.2} (rest {rest}, after {after})"
+        );
+    }
+
+    #[test]
+    fn fem_sphere_surface_rejects_bad_inputs() {
+        let material = NeoHookeanMaterial::new(1_000.0, 0.3, 1_000.0).unwrap();
+        assert!(TetrahedralBody::from_sphere_surface([0.0, 0.0, 0.0], 0.0, 1, material).is_err());
+        assert!(TetrahedralBody::from_sphere_surface([0.0, 0.0, 0.0], -1.0, 1, material).is_err());
+        assert!(TetrahedralBody::from_sphere_surface([0.0, 0.0, 0.0], 1.0, 4, material).is_err());
+        let body =
+            TetrahedralBody::from_sphere_surface([0.0, 0.0, 0.0], 1.0, 0, material).unwrap();
+        assert_eq!(body.tetrahedra.len(), 20);
     }
 
     #[test]

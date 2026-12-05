@@ -18,9 +18,14 @@
 //! it rebuilds the world from the server's current scene on every
 //! call, so a play test always steps the scene as it stands.
 
+use crate::play_seams::{tick_play_seams, PlaySeamsInput, PlaySeamsReport, PlaySeamsState};
+use engine_core::events::{
+    apply_actions, build_contexts, evaluate_event_rows, AppliedActions, CollisionEvent,
+    EventAction, SpawnRequest, TickInput,
+};
 #[cfg(any(test, all(feature = "native-audio", not(target_family = "wasm"))))]
 use engine_core::EventRow;
-use engine_core::{Project, Scene};
+use engine_core::{PlayStats, Project, Scene, SoftBodySpec, Vec3};
 use physics::PhysicsWorld;
 #[cfg(not(target_family = "wasm"))]
 use scripting::{ScriptDrawCommand, ScriptEngine, ScriptLanguage};
@@ -28,10 +33,11 @@ use scripting::{ScriptDrawCommand, ScriptEngine, ScriptLanguage};
 use sfx::kira_output::{KiraAudioOutput, KiraOutputError};
 #[cfg(any(test, all(feature = "native-audio", not(target_family = "wasm"))))]
 use sfx::SfxParams;
-#[cfg(not(target_family = "wasm"))]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
+use video::{FfmpegCliDecoder, VideoAsset, VideoPlaybackSession, VideoPlayer};
 
 /// Web (HTML / WASM) entry point — `#[wasm_bindgen]` (`src/web.rs`).
 /// wasm32 only; native builds never compile it.
@@ -50,10 +56,27 @@ pub mod wasm64;
 #[cfg(target_os = "android")]
 mod android;
 
+/// Play-loop seams (Phase 2b, `play_seams.rs`): the one per-tick
+/// call driving the ~29 model-only crates (anim-state,
+/// destructible, adaptive-music, particles, postfx, lod,
+/// environment, spatial-audio, spine, origin, streaming, regions,
+/// navmesh, video, soft-body). Public so hosts can register systems
+/// and read the tick report; [`PlaySession`] owns the state and
+/// drives it once per fixed tick.
+pub mod play_seams;
+
 /// Fixed physics tick, seconds (1/60). Matches
 /// `physics::DEFAULT_TIMESTEP`; stated here so the app's Play loop
 /// and the MCP play test agree on it.
 pub const PLAY_TIMESTEP: f32 = 1.0 / 60.0;
+
+/// Kill plane for the fall / death contract (see
+/// `crates/ai-playtest/src/driver.rs`): a player whose `y` drops
+/// below this has fallen out of the world. Mirrors
+/// `ai_playtest::driver::KILL_PLANE_Y` (duplicated here because the
+/// app does not depend on the ai-playtest crate; keep the two in
+/// sync if the value ever changes).
+pub const KILL_PLANE_Y: f32 = -10.0;
 
 /// Default project file name used by Save / Load when no path was
 /// given on the command line or in the editor.
@@ -67,10 +90,67 @@ pub const DEFAULT_PROJECT_PATH: &str = "stanbeyond-project.json";
 /// world built from it. Created when the user presses Play; dropped
 /// (or rebuilt) when Play stops, so edits made while stopped are
 /// picked up fresh on the next Play.
+///
+/// Each fixed tick runs, in order: the physics step + sync, the
+/// script `on_update` callback (scripted sessions only), the
+/// scene's event rows (engine-core evaluator — score changes and
+/// object mutations), the PlayStats diff (falls / deaths / damage /
+/// kills), registration of video / soft-body sessions for any new
+/// scene specs, and one [`play_seams::tick_play_seams`] call
+/// driving the model-only crates.
 pub struct PlaySession {
     scene: Scene,
     world: PhysicsWorld,
     ticks: u64,
+    /// Live play score (event rows add to it).
+    score: u32,
+    /// Score as of the previous tick, for `on_score_change` rows.
+    previous_score: u32,
+    /// Live play counters (deaths / damage / kills / falls). This
+    /// is the ONE instance the loop records into and
+    /// [`PlaySession::play_stats`] reads; the event evaluator only
+    /// ever sees a copy of it, via `TickInput`.
+    play_stats: PlayStats,
+    /// Per-tick runtime state for the play seams (anim controllers,
+    /// emitters, music, video sessions, soft bodies, ...).
+    seams: PlaySeamsState,
+    /// Tick inputs rebuilt each tick from the live scene / world
+    /// (player + camera positions, collisions). Keys / touch /
+    /// gameplay state stay at their defaults: the editor shell owns
+    /// input and has no channel into this loop yet.
+    seams_input: PlaySeamsInput,
+    /// Ids destroyed by the previous tick's event actions (plus
+    /// fracture prop names from the seams tick) — feeds
+    /// `on_destroy` rows via the next tick's contexts.
+    destroyed_last_tick: Vec<String>,
+    /// Last tick's applied event actions (sounds / spawns / scene
+    /// change / texts / pause / resume), for the shell / UI.
+    last_applied: AppliedActions,
+    /// Last tick's seams report (video frames, fractures, music,
+    /// environment, ...), if any tick has run.
+    last_seams_report: Option<PlaySeamsReport>,
+    /// True while a `pause_game` action has paused the session;
+    /// paused sessions stop ticking (see [`PlaySession::set_paused`]
+    /// for the resume path — event rows cannot resume a paused
+    /// session, since paused sessions stop evaluating rows).
+    paused: bool,
+    /// Player y as of the previous tick, for kill-plane crossing
+    /// detection (a fall + death is recorded once, on the crossing).
+    prev_player_y: Option<f32>,
+    /// Enemy health by object id as of the previous tick, for kill
+    /// detection (health crossing from > 0 to <= 0).
+    prev_enemy_health: HashMap<String, f32>,
+    /// Scene object ids whose `video` / `soft_body` specs have
+    /// already been attempted with the seams state (registered, or
+    /// failed once — failures are recorded in `seam_errors` and
+    /// not retried every tick).
+    video_registered: HashSet<String>,
+    soft_body_registered: HashSet<String>,
+    /// Video / soft-body registration failures (missing file, no
+    /// decoder, bad spec) — recorded, never fatal to the session.
+    seam_errors: Vec<String>,
+    /// Spawn counter for unique ids of event-spawned objects.
+    spawn_counter: u64,
     #[cfg(not(target_family = "wasm"))]
     script_runtime: Option<PlayScriptRuntime>,
     #[cfg(not(target_family = "wasm"))]
@@ -89,6 +169,29 @@ struct PlayScriptRuntime {
     error: Option<String>,
 }
 
+/// Baseline the PlayStats diff trackers from a fresh scene: the
+/// player's current y and every enemy's current health, so the
+/// first tick only records a genuine crossing (a player starting
+/// below the kill plane, or an enemy starting at 0 health, records
+/// nothing).
+fn stats_baseline(scene: &Scene) -> (Option<f32>, HashMap<String, f32>) {
+    let player_y = scene
+        .objects
+        .iter()
+        .find(|obj| obj.name.eq_ignore_ascii_case("player"))
+        .map(|obj| obj.position.y);
+    let enemy_health = scene
+        .objects
+        .iter()
+        .filter_map(|obj| {
+            obj.enemy
+                .as_ref()
+                .map(|enemy| (obj.id.clone(), enemy.health))
+        })
+        .collect();
+    (player_y, enemy_health)
+}
+
 impl PlaySession {
     /// Build a session from a scene. The scene is taken by value and
     /// the automatic-collider picks are written back into it (see
@@ -96,17 +199,38 @@ impl PlaySession {
     pub fn new(scene: Scene) -> Self {
         let mut scene = scene;
         let world = PhysicsWorld::from_scene_auto(&mut scene);
-        Self {
+        let (prev_player_y, prev_enemy_health) = stats_baseline(&scene);
+        let mut session = Self {
             scene,
             world,
             ticks: 0,
+            score: 0,
+            previous_score: 0,
+            play_stats: PlayStats::default(),
+            seams: PlaySeamsState::new(),
+            seams_input: PlaySeamsInput::default(),
+            destroyed_last_tick: Vec::new(),
+            last_applied: AppliedActions::default(),
+            last_seams_report: None,
+            paused: false,
+            prev_player_y,
+            prev_enemy_health,
+            video_registered: HashSet::new(),
+            soft_body_registered: HashSet::new(),
+            seam_errors: Vec::new(),
+            spawn_counter: 0,
             #[cfg(not(target_family = "wasm"))]
             script_runtime: None,
             #[cfg(not(target_family = "wasm"))]
             script_accumulator: 0.0,
             #[cfg(all(feature = "native-audio", not(target_family = "wasm")))]
             _audio_output: None,
-        }
+        };
+        // Video / soft-body sessions for the specs already in the
+        // scene (later specs — e.g. on spawned objects — are picked
+        // up by the per-tick registration pass).
+        session.register_scene_specs();
+        session
     }
 
     /// Build an opt-in native scripted session. The source must define
@@ -153,11 +277,27 @@ impl PlaySession {
         // script host aligned with the exact state now owned by the session.
         engine.set_scene(scene.clone());
         let draw_commands = engine.take_draw_commands();
+        let (prev_player_y, prev_enemy_health) = stats_baseline(&scene);
 
-        Ok(Self {
+        let mut session = Self {
             scene,
             world,
             ticks: 0,
+            score: 0,
+            previous_score: 0,
+            play_stats: PlayStats::default(),
+            seams: PlaySeamsState::new(),
+            seams_input: PlaySeamsInput::default(),
+            destroyed_last_tick: Vec::new(),
+            last_applied: AppliedActions::default(),
+            last_seams_report: None,
+            paused: false,
+            prev_player_y,
+            prev_enemy_health,
+            video_registered: HashSet::new(),
+            soft_body_registered: HashSet::new(),
+            seam_errors: Vec::new(),
+            spawn_counter: 0,
             script_runtime: Some(PlayScriptRuntime {
                 engine,
                 draw_commands,
@@ -166,7 +306,9 @@ impl PlaySession {
             script_accumulator: 0.0,
             #[cfg(all(feature = "native-audio", not(target_family = "wasm")))]
             _audio_output: None,
-        })
+        };
+        session.register_scene_specs();
+        Ok(session)
     }
 
     /// Build a native PlaySession with Kira device output and dispatch
@@ -190,32 +332,52 @@ impl PlaySession {
 
     /// Advance exactly `n` fixed ticks (1/60 s each, 4 Rapier
     /// substeps per tick) and sync positions back into the scene.
+    /// Every tick also runs the event rows, PlayStats diffing,
+    /// spec registration and the play seams (see the
+    /// [`PlaySession`] docs). Stops early if a `pause_game` action
+    /// pauses the session mid-call.
     pub fn step_ticks(&mut self, n: u64) {
         #[cfg(not(target_family = "wasm"))]
         if self.script_runtime.is_some() {
             for _ in 0..n {
+                if self.paused {
+                    break;
+                }
                 self.step_scripted_tick();
             }
             return;
         }
         for _ in 0..n {
-            self.world.step_tick();
+            self.step_play_tick();
         }
-        self.world.sync_to_scene(&mut self.scene);
-        self.ticks += n;
     }
 
     /// Advance `dt` seconds of game time through the world's fixed-
     /// timestep accumulator (whole ticks run, a leftover fraction
-    /// waits for the next call) and sync positions back.
+    /// waits for the next call) and sync positions back. The
+    /// per-tick hooks (events, PlayStats, seams) run once per tick
+    /// actually stepped, with this call's collisions on the first
+    /// pass only.
     pub fn step_seconds(&mut self, dt: f32) {
         #[cfg(not(target_family = "wasm"))]
         if self.script_runtime.is_some() {
             self.step_scripted_seconds(dt);
             return;
         }
-        self.ticks += self.world.step(dt);
+        if self.paused {
+            return;
+        }
+        let ticks = self.world.step(dt);
         self.world.sync_to_scene(&mut self.scene);
+        let collisions = self.take_started_collisions();
+        let mut first = Some(collisions);
+        for _ in 0..ticks {
+            if self.paused {
+                break;
+            }
+            let tick_collisions = first.take().unwrap_or_default();
+            self.post_physics_tick(tick_collisions);
+        }
     }
 
     /// The scene, with simulated positions synced in.
@@ -236,6 +398,63 @@ impl PlaySession {
     /// Bodies in the physics world (objects with physics enabled).
     pub fn body_count(&self) -> usize {
         self.world.body_count()
+    }
+
+    /// Live play score (event rows add to it).
+    pub fn score(&self) -> u32 {
+        self.score
+    }
+
+    /// Live play counters — the same instance the loop records
+    /// into (deaths / damage / kills / falls).
+    pub fn play_stats(&self) -> PlayStats {
+        self.play_stats
+    }
+
+    /// Whether a `pause_game` action has paused the session.
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Set the pause flag directly. This is the resume path: a
+    /// paused session stops evaluating event rows, so no
+    /// `resume_game` row can ever fire while paused — the shell /
+    /// UI resumes by calling this.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    /// Last tick's applied event actions (sounds / spawns / scene
+    /// change / texts / pause / resume / score delta).
+    pub fn last_applied_actions(&self) -> &AppliedActions {
+        &self.last_applied
+    }
+
+    /// Last tick's seams report, if any tick has run.
+    pub fn last_seams_report(&self) -> Option<&PlaySeamsReport> {
+        self.last_seams_report.as_ref()
+    }
+
+    /// Ids destroyed by the most recent tick's event actions (plus
+    /// fracture prop names from the seams tick).
+    pub fn destroyed_last_tick(&self) -> &[String] {
+        &self.destroyed_last_tick
+    }
+
+    /// Video / soft-body registration failures, recorded not fatal.
+    pub fn seam_errors(&self) -> &[String] {
+        &self.seam_errors
+    }
+
+    /// Direct access to the seams state (register music, touch
+    /// layout, navmesh, ...).
+    pub fn seams(&self) -> &PlaySeamsState {
+        &self.seams
+    }
+
+    /// Direct mutable access to the seams state.
+    pub fn seams_mut(&mut self) -> &mut PlaySeamsState {
+        &mut self.seams
     }
 
     /// Whether the opt-in lifecycle exists and has not faulted.
@@ -267,10 +486,337 @@ impl PlaySession {
 
     #[cfg(not(target_family = "wasm"))]
     fn step_scripted_tick(&mut self) {
+        if self.paused {
+            return;
+        }
         self.world.step_tick();
         self.world.sync_to_scene(&mut self.scene);
-        self.ticks += 1;
         self.run_script_update();
+        let collisions = self.take_started_collisions();
+        self.post_physics_tick(collisions);
+    }
+
+    /// One physics-only fixed tick plus the shared post-physics
+    /// pass (events, PlayStats, spec registration, seams).
+    fn step_play_tick(&mut self) {
+        if self.paused {
+            return;
+        }
+        self.world.step_tick();
+        self.world.sync_to_scene(&mut self.scene);
+        let collisions = self.take_started_collisions();
+        self.post_physics_tick(collisions);
+    }
+
+    /// Drain the physics world's collision events and keep only
+    /// contact starts, as evaluator / seams [`CollisionEvent`]s.
+    /// Separations are dropped: neither an `on_collision` row nor
+    /// a destructible impact should fire when a pair stops
+    /// touching.
+    fn take_started_collisions(&mut self) -> Vec<CollisionEvent> {
+        self.world
+            .take_collision_events()
+            .into_iter()
+            .filter(|info| info.started)
+            .map(|info| CollisionEvent::new(info.a_id, info.b_id))
+            .collect()
+    }
+
+    /// Shared per-tick work after the physics step + scene sync:
+    /// event rows, PlayStats diffing, spec registration, seams
+    /// tick. `collisions` are this tick's started collision pairs;
+    /// they are fed to the event evaluator and the seams
+    /// (destructible) exactly once. `elapsed` for the evaluator is
+    /// the tick count BEFORE this tick, so `on_start` rows fire
+    /// exactly on the session's first tick.
+    fn post_physics_tick(&mut self, collisions: Vec<CollisionEvent>) {
+        // -- event rows ------------------------------------------------
+        let velocities: HashMap<String, [f32; 3]> = self
+            .scene
+            .objects
+            .iter()
+            .filter_map(|obj| {
+                self.world
+                    .velocity_of(&obj.id)
+                    .map(|v| (obj.id.clone(), [v.x, v.y, v.z]))
+            })
+            .collect();
+        let tick_input = TickInput {
+            collisions: &collisions,
+            elapsed_ticks: self.ticks,
+            play_stats: self.play_stats,
+            score: self.score,
+            previous_score: self.previous_score,
+            keys_down: &[],
+            keys_pressed: &[],
+            keys_released: &[],
+            clicked_object: None,
+            destroyed_since_last_tick: &self.destroyed_last_tick,
+            velocities: &velocities,
+        };
+        let contexts = build_contexts(&self.scene, &tick_input);
+        let actions = evaluate_event_rows(&self.scene, &contexts);
+        // `previous_score` becomes the score as of this tick,
+        // pre-apply, so next tick's `on_score_change` sees the delta.
+        self.previous_score = self.score;
+        let applied = apply_actions(&mut self.scene, &actions, &mut self.score);
+        // Destroyed objects leave the physics world too: without
+        // this their rigid bodies + colliders survived the scene
+        // object and kept colliding as ghosts. `remove_body` is a
+        // no-op for ids with no body (a destroyed Light, say), so
+        // this is safe for every destroyed id.
+        for id in &applied.destroyed {
+            self.world.remove_body(id);
+        }
+        // `MoveObject` wrote the new position into the scene, but
+        // the next sync would overwrite it from the body — teleport
+        // the body to the same position so the move sticks. The
+        // destroy loop above runs first, so a move targeting an
+        // object destroyed by an earlier action in the same tick
+        // finds no body and is a safe no-op. Static bodies refuse
+        // the teleport and keep the old transient behaviour (scene
+        // move overwritten by the next sync); moving a static
+        // platform is a scene edit, not a teleport.
+        for action in &actions {
+            if let EventAction::MoveObject { id, position } = action {
+                self.world.set_body_position(
+                    id,
+                    Vec3::new(position[0], position[1], position[2]),
+                );
+            }
+        }
+        // Spawned objects join the scene AND the physics world now
+        // (their specs are picked up by the registration pass below).
+        for spawn in &applied.spawned {
+            self.spawn_object_from_template(spawn);
+        }
+        if applied.pause {
+            self.paused = true;
+        }
+        if applied.resume {
+            self.paused = false;
+        }
+        self.destroyed_last_tick = applied.destroyed.clone();
+        self.last_applied = applied;
+
+        // -- PlayStats diffing ----------------------------------------
+        self.record_play_stats(&collisions);
+
+        // -- spec registration (spawned objects may carry specs) -----
+        self.register_scene_specs();
+
+        // -- seams tick ------------------------------------------------
+        // Player = first object named "Player" (same convention as
+        // the ai-playtest McpDriver); camera = the active camera
+        // object, else the player position.
+        let (player_x, player_y, player_z) = self
+            .scene
+            .objects
+            .iter()
+            .find(|obj| obj.name.eq_ignore_ascii_case("player"))
+            .map(|obj| (obj.position.x, obj.position.y, obj.position.z))
+            .unwrap_or((0.0, 0.0, 0.0));
+        let camera = self
+            .scene
+            .active_camera_id
+            .as_ref()
+            .and_then(|id| self.scene.objects.iter().find(|obj| &obj.id == id))
+            .map(|obj| [obj.position.x, obj.position.y, obj.position.z])
+            .unwrap_or([player_x, player_y, player_z]);
+        self.seams_input.dt = PLAY_TIMESTEP;
+        self.seams_input.player_position = [player_x as f64, player_z as f64];
+        self.seams_input.player_height = player_y;
+        self.seams_input.camera_position = camera;
+        self.seams_input.collisions = collisions;
+        // Disjoint field borrows: the seams state, scene, world and
+        // input are separate fields, so this call borrows them
+        // independently.
+        let PlaySession {
+            seams,
+            scene,
+            world,
+            seams_input,
+            ..
+        } = &mut *self;
+        let report = tick_play_seams(seams, scene, world, &*seams_input);
+        // Fractured props left the scene in the seams tick; their
+        // prop names join the destroyed list for next tick's
+        // `on_destroy` rows.
+        self.destroyed_last_tick
+            .extend(report.fractures.iter().map(|f| f.prop_name.clone()));
+        self.last_seams_report = Some(report);
+        self.ticks += 1;
+    }
+
+    /// Diff the live scene against the previous tick and record
+    /// deaths / damage / kills / falls into `self.play_stats`, per
+    /// the ai-playtest driver's contract
+    /// (`crates/ai-playtest/src/driver.rs`):
+    ///
+    /// * fall + death — the player crossing below
+    ///   [`KILL_PLANE_Y`], once per crossing (a player resting
+    ///   below the plane records nothing further);
+    /// * damage — a started player↔enemy contact, magnitude = the
+    ///   enemy's `damage` (`CollisionEventInfo` exposes no impulse,
+    ///   so there is no impulse-derived value to record);
+    /// * kill — an enemy's health crossing from > 0 to <= 0.
+    ///
+    /// Player health-to-0 deaths cannot fire here: no
+    /// player-health field exists in the scene, so nothing reduces
+    /// it. And the kill site has no in-loop producer yet — nothing
+    /// in the loop reduces enemy health (no damage action, no
+    /// script API for it) — so it fires only if a host mutates
+    /// enemy health between ticks.
+    ///
+    /// Respawn after a fall: when the scene carries a respawn point
+    /// (`Scene::respawn_point`), the player body is teleported there
+    /// via `PhysicsWorld::set_body_position` on the fall tick (the
+    /// scene object follows on the next sync). With no respawn point
+    /// set the fall only records the death. The crossing check alone
+    /// guarantees one death per fall.
+    fn record_play_stats(&mut self, collisions: &[CollisionEvent]) {
+        let player = self
+            .scene
+            .objects
+            .iter()
+            .find(|obj| obj.name.eq_ignore_ascii_case("player"))
+            .map(|obj| (obj.id.clone(), obj.position.y));
+        if let Some((player_id, y)) = &player {
+            if let Some(prev) = self.prev_player_y {
+                if prev >= KILL_PLANE_Y && *y < KILL_PLANE_Y {
+                    self.play_stats.record_fall();
+                    self.play_stats.record_death();
+                    if let Some(point) = self.scene.respawn_point {
+                        self.world.set_body_position(player_id.as_str(), point);
+                    }
+                }
+            }
+            self.prev_player_y = Some(*y);
+            // Damage: started contact between the player and an
+            // enemy object — one hit per contact start.
+            for collision in collisions {
+                let other = if collision.object_a == *player_id {
+                    Some(collision.object_b.as_str())
+                } else if collision.object_b == *player_id {
+                    Some(collision.object_a.as_str())
+                } else {
+                    None
+                };
+                if let Some(other_id) = other {
+                    if let Some(enemy) = self
+                        .scene
+                        .objects
+                        .iter()
+                        .find(|obj| obj.id == other_id)
+                        .and_then(|obj| obj.enemy.as_ref())
+                    {
+                        self.play_stats.record_damage(enemy.damage);
+                    }
+                }
+            }
+        }
+        // Kills: enemy health crossing from > 0 to <= 0.
+        for obj in &self.scene.objects {
+            if let Some(enemy) = &obj.enemy {
+                if let Some(prev) = self.prev_enemy_health.get(&obj.id) {
+                    if *prev > 0.0 && enemy.health <= 0.0 {
+                        self.play_stats.record_kill();
+                    }
+                }
+            }
+        }
+        self.prev_enemy_health = self
+            .scene
+            .objects
+            .iter()
+            .filter_map(|obj| {
+                obj.enemy
+                    .as_ref()
+                    .map(|enemy| (obj.id.clone(), enemy.health))
+            })
+            .collect();
+    }
+
+    /// Fulfil one `SpawnObject` request: clone the template scene
+    /// object (by id or name), give the copy a fresh id, place it,
+    /// and add it to the scene + physics world. Unknown templates
+    /// are skipped (the request stays visible in `last_applied`).
+    fn spawn_object_from_template(&mut self, spawn: &SpawnRequest) {
+        let Some(template) = self
+            .scene
+            .objects
+            .iter()
+            .find(|obj| obj.id == spawn.template || obj.name == spawn.template)
+            .cloned()
+        else {
+            return;
+        };
+        self.spawn_counter += 1;
+        let mut spawned = template;
+        spawned.id = format!("{}-spawn-{}", spawned.id, self.spawn_counter);
+        spawned.position = Vec3::new(spawn.position[0], spawn.position[1], spawn.position[2]);
+        // A spawned copy starts with its template's enemy health
+        // etc.; its physics body (if any) joins the world now.
+        self.world.add_object(&spawned);
+        self.scene.objects.push(spawned);
+    }
+
+    /// Register video / soft-body sessions for scene objects whose
+    /// specs are not registered yet. Called at construction and
+    /// once per tick (spawned objects can carry specs too).
+    /// Failures are recorded in `seam_errors` and never fault the
+    /// session: a video clip whose file is missing or whose decoder
+    /// cannot open simply has no session, and a bad soft-body spec
+    /// has no body.
+    fn register_scene_specs(&mut self) {
+        // Collect first: registration borrows the seams state +
+        // world mutably while the scene is borrowed.
+        let soft_bodies: Vec<(String, SoftBodySpec, [f32; 3])> = self
+            .scene
+            .objects
+            .iter()
+            .filter(|obj| obj.soft_body.is_some() && !self.soft_body_registered.contains(&obj.id))
+            .map(|obj| {
+                (
+                    obj.id.clone(),
+                    obj.soft_body.clone().unwrap(),
+                    [obj.position.x, obj.position.y, obj.position.z],
+                )
+            })
+            .collect();
+        for (id, spec, origin) in soft_bodies {
+            let result = self
+                .seams
+                .register_soft_body(&mut self.world, id.clone(), &spec, origin);
+            // Attempted once: a failure is recorded, not retried
+            // every tick (a Play restart re-attempts).
+            self.soft_body_registered.insert(id.clone());
+            if let Err(error) = result {
+                self.seam_errors.push(format!("soft-body {id}: {error}"));
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let videos: Vec<(String, engine_core::VideoClip)> = self
+                .scene
+                .objects
+                .iter()
+                .filter(|obj| obj.video.is_some() && !self.video_registered.contains(&obj.id))
+                .map(|obj| (obj.id.clone(), obj.video.clone().unwrap()))
+                .collect();
+            for (id, clip) in videos {
+                let result = build_video_session(&clip, &id);
+                // Attempted once: a failure is recorded, not
+                // retried every tick (a Play restart re-attempts).
+                self.video_registered.insert(id.clone());
+                match result {
+                    Ok(session) => {
+                        self.seams.register_video_session(session);
+                    }
+                    Err(error) => self.seam_errors.push(format!("video {id}: {error}")),
+                }
+            }
+        }
     }
 
     /// Match PhysicsWorld's fixed-timestep accumulator and catch-up cap,
@@ -299,6 +845,9 @@ impl PlaySession {
         };
         for _ in 0..ticks {
             self.script_accumulator = (self.script_accumulator - PLAY_TIMESTEP).max(0.0);
+            if self.paused {
+                break;
+            }
             self.step_scripted_tick();
         }
         if self.script_accumulator >= PLAY_TIMESTEP {
@@ -350,6 +899,10 @@ impl editor::PlaySessionAdapter for PlaySession {
 
     fn step_ticks(&mut self, ticks: u64) {
         PlaySession::step_ticks(self, ticks);
+    }
+
+    fn play_stats(&self) -> engine_core::PlayStats {
+        PlaySession::play_stats(self)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -461,6 +1014,32 @@ fn validate_script_scene_update(
 // ---------------------------------------------------------------------------
 // MCP stepper — the same stepping as a host-injected callback
 // ---------------------------------------------------------------------------
+/// Build one video session from a scene object's `VideoClip`
+/// spec: asset + loop + volume from the clip, decoded by the
+/// native ffmpeg CLI decoder. `autoplay` clips start playing.
+/// Non-wasm only — wasm has no ffmpeg CLI decoder, so wasm
+/// sessions never register video (see `register_scene_specs`).
+/// `Err` when the asset path has an unsupported format, the file
+/// is missing, or the decoder cannot open it; the caller records
+/// the error and carries on without a session.
+#[cfg(not(target_family = "wasm"))]
+fn build_video_session(
+    clip: &engine_core::VideoClip,
+    id: &str,
+) -> Result<Box<dyn play_seams::VideoSession>, String> {
+    let asset = VideoAsset::new(id, &clip.asset)
+        .map_err(|error| error.to_string())?
+        .with_loop(clip.loop_play)
+        .with_volume(clip.volume);
+    let player = VideoPlayer::new(asset);
+    let mut session = VideoPlaybackSession::new(player, FfmpegCliDecoder::new());
+    session.open().map_err(|error| error.to_string())?;
+    if clip.autoplay {
+        session.play().map_err(|error| error.to_string())?;
+    }
+    Ok(Box::new(session))
+}
+
 /// Convert one event row into a built-in SFX only when this narrow
 /// runtime slice can faithfully execute it. Unknown asset paths,
 /// triggers, conditions and actions remain unhandled.
@@ -664,6 +1243,7 @@ pub fn run(args: &[String]) -> i32 {
                         background: [0.1, 0.12, 0.18],
                         lighting_quality: engine_core::QualityMode::Auto,
                         frame_gen: engine_core::FrameGenMode::Auto,
+                        respawn_point: None,
                     })
             }
             Err(e) => {
@@ -714,7 +1294,35 @@ fn launch_editor(_scene: Scene, _project_path: PathBuf, _smoke_secs: Option<u64>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::{GameObject, Shape, Vec3};
+    use engine_core::{EnemyComponent, GameObject, Shape, Vec3};
+
+    fn empty_scene() -> Scene {
+        Scene {
+            name: "Test".to_string(),
+            objects: vec![],
+            events: vec![],
+            active_camera_id: None,
+            background: [0.1, 0.12, 0.18],
+            lighting_quality: engine_core::QualityMode::Auto,
+            frame_gen: engine_core::FrameGenMode::Auto,
+            respawn_point: None,
+        }
+    }
+
+    fn event_row(
+        when: &str,
+        when_arg: Option<&str>,
+        condition: &str,
+        action: &str,
+        target: Option<&str>,
+        arg: Option<&str>,
+    ) -> EventRow {
+        let mut row = EventRow::new(when, condition, action);
+        row.when_arg = when_arg.map(str::to_string);
+        row.action_target = target.map(str::to_string);
+        row.action_arg = arg.map(str::to_string);
+        row
+    }
 
     fn falling_box_scene() -> Scene {
         let mut scene = Scene {
@@ -725,6 +1333,7 @@ mod tests {
             background: [0.1, 0.12, 0.18],
             lighting_quality: engine_core::QualityMode::Auto,
             frame_gen: engine_core::FrameGenMode::Auto,
+            respawn_point: None,
         };
         // Dynamic box 10 units up; a static ground slab underneath.
         let mut ball = GameObject::model_3d("obj-ball", "Ball", "models/ball.glb");
@@ -753,6 +1362,7 @@ mod tests {
             background: [0.1, 0.12, 0.18],
             lighting_quality: engine_core::QualityMode::Auto,
             frame_gen: engine_core::FrameGenMode::Auto,
+            respawn_point: None,
         };
         let mut marker = GameObject::sprite_2d("script-marker", "Marker", "");
         marker.kind = engine_core::ObjectKind::Text;
@@ -1232,6 +1842,429 @@ mod tests {
             ]),
             2
         );
+    }
+
+    #[test]
+    fn play_tick_evaluates_event_rows_once_and_destroy_feeds_on_destroy() {
+        let mut scene = empty_scene();
+        scene
+            .objects
+            .push(GameObject::sprite_2d("obj-coin", "Coin", ""));
+        scene
+            .objects
+            .push(GameObject::sprite_2d("obj-vase", "Vase", ""));
+        scene.events.push(event_row(
+            "on_start",
+            None,
+            "always",
+            "add_score",
+            None,
+            Some("5"),
+        ));
+        scene.events.push(event_row(
+            "every_frame",
+            None,
+            "always",
+            "add_score",
+            None,
+            Some("1"),
+        ));
+        scene.events.push(event_row(
+            "every_frame",
+            None,
+            "always",
+            "destroy_object",
+            Some("obj-vase"),
+            None,
+        ));
+        scene.events.push(event_row(
+            "on_destroy",
+            Some("obj-vase"),
+            "always",
+            "add_score",
+            None,
+            Some("10"),
+        ));
+        let mut session = PlaySession::new(scene);
+
+        session.step_ticks(1);
+        assert_eq!(session.score(), 6, "on_start 5 + every_frame 1");
+        assert_eq!(session.last_applied_actions().score_delta, 6);
+        assert!(
+            !session
+                .scene()
+                .objects
+                .iter()
+                .any(|obj| obj.id == "obj-vase"),
+            "destroyed object leaves the scene"
+        );
+        assert_eq!(session.destroyed_last_tick(), ["obj-vase"]);
+        assert!(session.last_seams_report().is_some(), "seams tick ran");
+
+        session.step_ticks(1);
+        assert_eq!(session.score(), 17, "every_frame 1 + on_destroy 10");
+        assert!(session.destroyed_last_tick().is_empty());
+        // on_start never refires.
+        session.step_ticks(1);
+        assert_eq!(session.score(), 18);
+    }
+
+    #[test]
+    fn play_tick_destroy_event_removes_physics_body() {
+        // A `destroy_object` row must drop the body from the
+        // physics world as well as the object from the scene, or
+        // the collider keeps colliding as a ghost.
+        let mut scene = empty_scene();
+        for (id, name) in [("obj-coin", "Coin"), ("obj-vase", "Vase")] {
+            let mut obj = GameObject::sprite_2d(id, name, "");
+            obj.physics.enabled = true;
+            obj.physics.is_static = false;
+            obj.physics.shape = Shape::Box;
+            scene.objects.push(obj);
+        }
+        scene.events.push(event_row(
+            "every_frame",
+            None,
+            "always",
+            "destroy_object",
+            Some("obj-vase"),
+            None,
+        ));
+        let mut session = PlaySession::new(scene);
+        assert_eq!(session.body_count(), 2);
+        session.step_ticks(1);
+        assert!(
+            !session
+                .scene()
+                .objects
+                .iter()
+                .any(|obj| obj.id == "obj-vase"),
+            "destroyed object leaves the scene"
+        );
+        assert_eq!(
+            session.body_count(),
+            1,
+            "destroyed object's body leaves the physics world with it"
+        );
+        // The surviving body is still addressable and simulating.
+        session.step_ticks(1);
+        assert_eq!(session.body_count(), 1);
+    }
+
+    #[test]
+    fn play_tick_move_object_event_teleports_physics_body() {
+        // A `move_to` row must move the BODY, not just the scene
+        // object: without the teleport the next sync overwrites
+        // the scene position from the unmoved body. `on_start`
+        // fires once, so later ticks prove the body itself moved —
+        // after two ticks the scene position must still be at the
+        // target (x = 3), not back at the body's old x = 0.
+        let mut scene = empty_scene();
+        let mut obj = GameObject::sprite_2d("obj-crate", "Crate", "");
+        obj.position = Vec3::new(0.0, 5.0, 0.0);
+        obj.physics.enabled = true;
+        obj.physics.is_static = false;
+        obj.physics.shape = Shape::Box;
+        scene.objects.push(obj);
+        scene.events.push(event_row(
+            "on_start",
+            None,
+            "always",
+            "move_to",
+            Some("obj-crate"),
+            Some("3,4,0"),
+        ));
+        let mut session = PlaySession::new(scene);
+        session.step_ticks(2);
+        let pos = session.scene().objects[0].position;
+        assert!(
+            (pos.x - 3.0).abs() < 0.05 && (pos.y - 4.0).abs() < 0.05,
+            "MoveObject move sticks across syncs: ({}, {}) (unmoved body would read ~(0, 4.99))",
+            pos.x,
+            pos.y
+        );
+    }
+
+    #[test]
+    fn play_tick_records_fall_and_death_once_below_kill_plane() {
+        let mut scene = empty_scene();
+        let mut player = GameObject::sprite_2d("obj-player", "Player", "");
+        player.position = Vec3::new(0.0, 0.0, 0.0);
+        player.physics.enabled = true;
+        player.physics.is_static = false;
+        player.physics.shape = Shape::Box;
+        scene.objects.push(player);
+        let mut session = PlaySession::new(scene);
+        assert_eq!(session.body_count(), 1);
+
+        session.step_ticks(120);
+        let stats = session.play_stats();
+        assert_eq!(stats.falls, 1, "one fall on the crossing");
+        assert_eq!(stats.deaths, 1, "one death on the crossing");
+        assert_eq!(stats.kills, 0);
+        assert_eq!(stats.damage_taken, 0.0);
+        assert!(
+            session.scene().objects[0].position.y < KILL_PLANE_Y,
+            "player must be below the kill plane, y={}",
+            session.scene().objects[0].position.y
+        );
+        // Resting below the plane records nothing further.
+        session.step_ticks(120);
+        assert_eq!(session.play_stats().falls, 1);
+        assert_eq!(session.play_stats().deaths, 1);
+    }
+
+    #[test]
+    fn play_tick_respawns_player_at_respawn_point_after_fall() {
+        let mut scene = empty_scene();
+        let mut player = GameObject::sprite_2d("obj-player", "Player", "");
+        player.position = Vec3::new(0.0, 0.0, 0.0);
+        player.physics.enabled = true;
+        player.physics.is_static = false;
+        player.physics.shape = Shape::Box;
+        scene.objects.push(player);
+        scene.respawn_point = Some(Vec3::new(0.0, 5.0, 0.0));
+        let mut session = PlaySession::new(scene);
+        assert_eq!(session.body_count(), 1);
+
+        // Step one tick at a time until the fall is recorded.
+        for _ in 0..240 {
+            if session.play_stats().deaths == 1 {
+                break;
+            }
+            session.step_ticks(1);
+        }
+        assert_eq!(session.play_stats().falls, 1, "one fall on the crossing");
+        assert_eq!(session.play_stats().deaths, 1, "one death on the crossing");
+        // The teleport lands in the body on the death tick; the next
+        // tick's sync writes it into the scene object.
+        session.step_ticks(2);
+        let pos = session.scene().objects[0].position;
+        assert!(
+            (pos.x - 0.0).abs() < 0.1
+                && (pos.y - 5.0).abs() < 0.5
+                && (pos.z - 0.0).abs() < 0.1,
+            "player teleported to the respawn point, pos=({:.2}, {:.2}, {:.2})",
+            pos.x,
+            pos.y,
+            pos.z
+        );
+        // Falling from the respawn point does not re-trigger the
+        // death until the player crosses the plane again.
+        session.step_ticks(30);
+        assert_eq!(session.play_stats().deaths, 1, "no second death yet");
+        assert!(
+            session.scene().objects[0].position.y > KILL_PLANE_Y,
+            "player still above the kill plane after respawn, y={}",
+            session.scene().objects[0].position.y
+        );
+    }
+
+    #[test]
+    fn adapter_play_stats_flow_into_chat_mcp_engine_state_after_fall() {
+        // End-to-end wiring proof for the shell's Play tick: the
+        // session is stepped through the same `PlaySessionAdapter`
+        // trait object the shell holds, its live counters are read
+        // off the adapter and synced into the chat session, and the
+        // MCP `read_scene` tool — the same `EngineState.play_stats`
+        // the AI playtester's `McpDriver` snapshots — reports the
+        // death. Before this wiring the MCP copy stayed zeroed.
+        let mut scene = empty_scene();
+        let mut player = GameObject::sprite_2d("obj-player", "Player", "");
+        player.position = Vec3::new(0.0, 0.0, 0.0);
+        player.physics.enabled = true;
+        player.physics.is_static = false;
+        player.physics.shape = Shape::Box;
+        scene.objects.push(player);
+        let mut session: Box<dyn editor::PlaySessionAdapter> =
+            Box::new(PlaySession::new(scene));
+        session.step_ticks(120);
+        assert!(
+            session.scene().objects[0].position.y < KILL_PLANE_Y,
+            "player must be below the kill plane, y={}",
+            session.scene().objects[0].position.y
+        );
+        assert_eq!(session.play_stats().falls, 1);
+        assert_eq!(session.play_stats().deaths, 1);
+
+        let mut chat =
+            editor::ChatSession::new_without_byok().expect("session must start");
+        chat.sync_play_stats(session.play_stats());
+        let mut editor_state = editor::EditorState::new_empty("PlayStats flow");
+        let report = chat
+            .call_mcp_tool(&mut editor_state, "read_scene", &serde_json::json!({}))
+            .expect("read_scene must succeed");
+        let report: serde_json::Value =
+            serde_json::from_str(&report).expect("read_scene returns JSON");
+        assert_eq!(report["play_stats"]["deaths"], 1, "synced death visible: {report}");
+        assert_eq!(report["play_stats"]["falls"], 1, "synced fall visible: {report}");
+        assert_eq!(report["play_stats"]["kills"], 0);
+        assert_eq!(report["play_stats"]["damage_taken"], 0.0);
+    }
+
+    #[test]
+    fn play_tick_records_damage_on_started_player_enemy_contact() {
+        let mut scene = empty_scene();
+        let mut player = GameObject::sprite_2d("obj-player", "Player", "");
+        player.position = Vec3::new(0.0, 0.0, 0.0);
+        player.physics.enabled = true;
+        player.physics.is_static = false;
+        player.physics.shape = Shape::Box;
+        scene.objects.push(player);
+        let mut goblin = GameObject::sprite_2d("obj-goblin", "Goblin", "");
+        goblin.position = Vec3::new(0.0, 0.0, 0.0);
+        goblin.physics.enabled = true;
+        goblin.physics.is_static = false;
+        goblin.physics.shape = Shape::Box;
+        goblin.enemy = Some(EnemyComponent {
+            damage: 25.0,
+            ..EnemyComponent::default()
+        });
+        scene.objects.push(goblin);
+        let mut session = PlaySession::new(scene);
+        assert_eq!(session.body_count(), 2);
+
+        session.step_ticks(1);
+        assert_eq!(
+            session.play_stats().damage_taken,
+            25.0,
+            "one started contact records the enemy's damage once"
+        );
+        assert_eq!(
+            session.play_stats().deaths,
+            0,
+            "damage alone never kills: there is no player health to reduce to 0"
+        );
+        // Staying in contact starts nothing new.
+        session.step_ticks(9);
+        assert_eq!(session.play_stats().damage_taken, 25.0);
+    }
+
+    #[test]
+    fn enemy_health_without_crossing_records_no_kill() {
+        // No in-loop producer reduces enemy health (no damage
+        // action, no script API for it), so the kill site can only
+        // fire on a host-driven health change; pin the no-op cases.
+        let mut scene = empty_scene();
+        let mut healthy = GameObject::sprite_2d("obj-healthy", "Healthy", "");
+        healthy.enemy = Some(EnemyComponent::default());
+        scene.objects.push(healthy);
+        let mut already_dead = GameObject::sprite_2d("obj-dead", "Dead", "");
+        already_dead.enemy = Some(EnemyComponent {
+            health: 0.0,
+            ..EnemyComponent::default()
+        });
+        scene.objects.push(already_dead);
+        let mut session = PlaySession::new(scene);
+        session.step_ticks(5);
+        assert_eq!(session.play_stats().kills, 0);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn missing_video_clip_and_cloth_spec_register_without_faulting() {
+        let mut scene = empty_scene();
+        let mut screen = GameObject::sprite_2d("obj-screen", "Screen", "");
+        screen.video = Some(engine_core::VideoClip {
+            asset: "videos/no-such-clip.mp4".to_string(),
+            autoplay: true,
+            loop_play: false,
+            volume: 1.0,
+        });
+        scene.objects.push(screen);
+        let mut flag = GameObject::sprite_2d("obj-flag", "Flag", "");
+        flag.soft_body = Some(engine_core::SoftBodySpec {
+            kind: engine_core::SoftBodyKind::Cloth,
+            density: 1000.0,
+            stiffness: 0.5,
+            mesh: None,
+        });
+        scene.objects.push(flag);
+        let mut session = PlaySession::new(scene);
+        assert_eq!(
+            session.seam_errors().len(),
+            1,
+            "one video failure: {:?}",
+            session.seam_errors()
+        );
+        assert!(session.seam_errors()[0].contains("obj-screen"));
+        assert!(
+            !session
+                .seam_errors()
+                .iter()
+                .any(|e| e.contains("soft-body")),
+            "cloth spec registers cleanly"
+        );
+
+        session.step_ticks(2);
+        assert_eq!(session.tick_count(), 2);
+        assert_eq!(
+            session.seam_errors().len(),
+            1,
+            "failures are recorded once, not retried per tick"
+        );
+        assert!(session.last_seams_report().is_some());
+    }
+
+    #[test]
+    fn pause_game_action_freezes_ticks_until_resumed() {
+        let mut scene = empty_scene();
+        scene.events.push(event_row(
+            "every_frame",
+            None,
+            "always",
+            "pause_game",
+            None,
+            None,
+        ));
+        let mut session = PlaySession::new(scene);
+        session.step_ticks(5);
+        assert_eq!(session.tick_count(), 1, "first tick runs, then pauses");
+        assert!(session.paused());
+        session.step_ticks(5);
+        assert_eq!(session.tick_count(), 1);
+        session.set_paused(false);
+        session.step_ticks(1);
+        assert_eq!(session.tick_count(), 2);
+        assert!(session.paused(), "the every_frame row pauses again");
+    }
+
+    #[test]
+    fn spawn_object_request_creates_object_with_physics_body() {
+        let mut scene = empty_scene();
+        let mut coin = GameObject::sprite_2d("obj-coin", "Coin", "");
+        coin.physics.enabled = true;
+        coin.physics.is_static = false;
+        coin.physics.shape = Shape::Box;
+        scene.objects.push(coin);
+        scene.events.push(event_row(
+            "on_start",
+            None,
+            "always",
+            "spawn_object",
+            Some("obj-coin"),
+            Some("5, 0, 0"),
+        ));
+        let mut session = PlaySession::new(scene);
+        assert_eq!(session.body_count(), 1);
+        session.step_ticks(1);
+        assert_eq!(session.scene().objects.len(), 2);
+        let spawned = session
+            .scene()
+            .objects
+            .iter()
+            .find(|obj| obj.id == "obj-coin-spawn-1")
+            .expect("spawned copy");
+        assert_eq!(spawned.position, Vec3::new(5.0, 0.0, 0.0));
+        assert_eq!(
+            session.body_count(),
+            2,
+            "spawned copy joins the physics world"
+        );
+        assert_eq!(session.last_applied_actions().spawned.len(), 1);
+        // on_start never refires.
+        session.step_ticks(1);
+        assert_eq!(session.scene().objects.len(), 2);
     }
 
     #[test]

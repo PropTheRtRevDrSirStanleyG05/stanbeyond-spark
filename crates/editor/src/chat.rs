@@ -894,6 +894,20 @@ impl ChatSession {
         mcp_server::EngineState::attach_physics_stepper(&self.mcp, stepper);
     }
 
+    /// Mirror the editor Play loop's live play counters into this
+    /// session's in-process MCP server: from then on the AI
+    /// playtester's `McpDriver` snapshots (`EngineState.play_stats`)
+    /// report the same deaths / damage / kills / falls the running
+    /// `PlaySession` recorded, instead of the never-updated default
+    /// the MCP state was born with. The shell calls this on every
+    /// Play tick (see `EditorView::play_tick_elapsed`); a poisoned
+    /// lock is a silent no-op, never a panic.
+    pub fn sync_play_stats(&mut self, stats: engine_core::PlayStats) {
+        if let Ok(mut engine) = self.mcp.lock() {
+            engine.play_stats = stats;
+        }
+    }
+
     /// Push the editor's current AI-assist gates into this session:
     /// rebuilds the system prompt's gate section from them and
     /// pushes the same three flags into the hosted MCP session's
@@ -993,6 +1007,14 @@ impl ChatSession {
                         "kind": suggestion.kind.as_str(),
                         "before": suggestion.before,
                         "after": suggestion.after,
+                        // The compare-and-set baseline for a Health
+                        // suggestion: the live enemy.health captured
+                        // at run time (`expected_health`); the
+                        // applier falls back to `before` when it is
+                        // absent. `expected_mass_kg` is the removed
+                        // mass proxy — still sent, ignored by the
+                        // dispatcher (see ai-balance mcp.rs).
+                        "expected_health": suggestion.expected_health,
                         "expected_mass_kg": suggestion.expected_mass_kg,
                         "rationale": suggestion.rationale,
                         "accepted": true,
@@ -1317,6 +1339,18 @@ impl ChatSession {
                 return Ok(turn);
             }
         }
+        // Docs lookup (local, no model call — see panels/docs.rs):
+        // a "how do I…" question answered from the bundled offline
+        // docs costs no BYOK call and needs no AI gate. The docs
+        // answer is a normal turn (the user message + this reply
+        // stay in history). Bare statements always fall through to
+        // the LLM flow below.
+        if let Some(quote) = crate::panels::docs::docs_answer_for(text) {
+            self.messages.push(ChatMessage::assistant(&quote));
+            let mut turn = ChatTurn::default();
+            turn.reply = quote;
+            return Ok(turn);
+        }
         let mut turn = ChatTurn::default();
         let mut last_reply = String::new();
         for _ in 0..self.max_tool_rounds {
@@ -1609,7 +1643,7 @@ mod tests {
                 ai_balance::TweakKind::Health,
                 100.0,
                 80.0,
-                Some("set_physics mass_kg (durability proxy)".to_string()),
+                Some("set_physics enemy_health (real EnemyComponent field)".to_string()),
             ),
             (ai_balance::TweakKind::Speed, 5.0, 4.5, None),
             (ai_balance::TweakKind::SpawnRate, 1.0, 0.8, None),
@@ -1623,7 +1657,12 @@ mod tests {
                     kind,
                     before,
                     after,
-                    expected_mass_kg: (kind == ai_balance::TweakKind::Health).then_some(1.0),
+                    // Health carries the live enemy.health baseline
+                    // (`before` IS the run-time scene health); the
+                    // removed mass_kg durability proxy is deprecated
+                    // and always None in reports this crate produces.
+                    expected_health: (kind == ai_balance::TweakKind::Health).then_some(before),
+                    expected_mass_kg: None,
                     rationale: "too hard".to_string(),
                     accepted: false,
                     mcp_mapping,
@@ -1654,6 +1693,36 @@ mod tests {
             .unwrap()
     }
 
+    fn target_enemy_health(editor: &EditorState) -> f32 {
+        editor.scene.objects[0].enemy_stats().health
+    }
+
+    #[test]
+    fn sync_play_stats_mirrors_live_counters_into_mcp_engine_state() {
+        let mut session = ChatSession::new_without_byok().expect("session must start");
+        // The MCP state starts with zeroed counters …
+        let before = session.mcp.lock().expect("mcp lock").play_stats;
+        assert_eq!(before, engine_core::PlayStats::default());
+        // … and carries whatever the Play loop hands it, verbatim.
+        let mut stats = engine_core::PlayStats::default();
+        stats.record_death();
+        stats.record_fall();
+        stats.record_damage(12.5);
+        stats.record_kill();
+        session.sync_play_stats(stats);
+        let synced = session.mcp.lock().expect("mcp lock").play_stats;
+        assert_eq!(synced.deaths, 1);
+        assert_eq!(synced.falls, 1);
+        assert_eq!(synced.damage_taken, 12.5);
+        assert_eq!(synced.kills, 1);
+        // A later sync replaces, never accumulates on top.
+        session.sync_play_stats(engine_core::PlayStats::default());
+        assert_eq!(
+            session.mcp.lock().expect("mcp lock").play_stats,
+            engine_core::PlayStats::default()
+        );
+    }
+
     #[test]
     fn explicit_balance_run_populates_unchecked_review_rows() {
         let mut session = ChatSession::new_without_byok().expect("session must start");
@@ -1674,7 +1743,12 @@ mod tests {
 
         assert_eq!(report.runs.len(), 1);
         assert_eq!(report.suggestions.len(), 3);
-        assert_eq!(report.suggestions[0].expected_mass_kg, Some(1.0));
+        // The run captures the live enemy.health (100.0, the
+        // EnemyComponent default — the goblin has no component yet)
+        // as the health suggestion's compare-and-set baseline; the
+        // removed mass_kg proxy is never set in a report anymore.
+        assert_eq!(report.suggestions[0].expected_health, Some(100.0));
+        assert_eq!(report.suggestions[0].expected_mass_kg, None);
         assert_eq!(
             session.balance_suggestions().len(),
             report.suggestions.len(),
@@ -1708,7 +1782,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_balance_suggestions_apply_health_and_report_unsupported_stats() {
+    fn selected_balance_suggestions_apply_all_three_enemy_stats() {
         let mut session = ChatSession::new_without_byok().expect("session must start");
         let mut editor = balance_editor();
         session.balance_suggestions = balance_reviews();
@@ -1719,27 +1793,36 @@ mod tests {
         let summary = session
             .apply_accepted_balance_suggestions(&mut editor)
             .expect("both gates are on and all three suggestions were checked");
-        assert!(summary.contains("Applied 1 selected tweak(s)"), "{summary}");
-        assert!(summary.contains("2 not addressable"), "{summary}");
-        assert_eq!(target_mass_kg(&editor), 80.0, "health uses the mass proxy");
+        assert!(summary.contains("Applied 3 selected tweak(s)"), "{summary}");
+        assert!(summary.contains("0 not addressable"), "{summary}");
+        assert!(summary.contains("0 failed"), "{summary}");
+        // Health writes the real enemy.health field now — the
+        // removed mass_kg durability proxy is untouched (stays 1.0).
+        assert_eq!(target_enemy_health(&editor), 80.0);
+        assert_eq!(target_mass_kg(&editor), 1.0, "mass proxy untouched");
 
         let scene = serde_json::to_value(&editor.scene).unwrap();
-        let physics = &scene["objects"][0]["physics"];
-        assert!(physics.get("speed").is_none(), "speed must not be invented");
+        let enemy = &scene["objects"][0]["enemy"];
+        assert!(
+            (enemy["speed"].as_f64().unwrap() - 4.5).abs() < 1e-6,
+            "speed must land on the enemy component, not physics"
+        );
+        assert!(
+            (enemy["spawn_rate"].as_f64().unwrap() - 0.8).abs() < 1e-6,
+            "spawn rate must land on the enemy component, not physics"
+        );
         assert_eq!(
             session.balance_suggestions()[0].status.as_deref(),
-            Some("Applied: mass_kg → 80.00")
+            Some("Applied: enemy.health → 80.00")
         );
-        assert!(session.balance_suggestions()[1]
-            .status
-            .as_deref()
-            .unwrap()
-            .contains("Not applied: no speed property"));
-        assert!(session.balance_suggestions()[2]
-            .status
-            .as_deref()
-            .unwrap()
-            .contains("Not applied: no spawn-rate property"));
+        assert_eq!(
+            session.balance_suggestions()[1].status.as_deref(),
+            Some("Applied: enemy.speed → 4.50")
+        );
+        assert_eq!(
+            session.balance_suggestions()[2].status.as_deref(),
+            Some("Applied: enemy.spawn_rate → 0.80")
+        );
         assert!(session
             .balance_suggestions()
             .iter()
@@ -1754,7 +1837,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_balance_suggestion_does_not_overwrite_a_newer_mass() {
+    fn stale_balance_suggestion_does_not_overwrite_newer_health() {
         let mut session = ChatSession::new_without_byok().expect("session must start");
         let mut editor = balance_editor();
         let mut assist = editor.ai_assist.clone();
@@ -1769,17 +1852,55 @@ mod tests {
             .expect("explicit balance run should return a report");
         assert!(session.set_balance_suggestion_accepted(0, true));
 
-        editor.scene.objects[0].physics.mass_kg = 5.0;
+        // The scene's enemy.health moved since the run captured
+        // its baseline (100.0) — the compare-and-set guard must
+        // refuse rather than overwrite the newer value. (The old
+        // mass_kg proxy no longer guards anything.)
+        editor.scene.objects[0].enemy = Some(engine_core::EnemyComponent {
+            health: 5.0,
+            ..Default::default()
+        });
         let summary = session
             .apply_accepted_balance_suggestions(&mut editor)
             .expect("a stale apply is reported as a failed suggestion");
         assert!(summary.contains("1 failed"), "{summary}");
-        assert_eq!(target_mass_kg(&editor), 5.0, "newer mass must be preserved");
+        assert_eq!(
+            target_enemy_health(&editor),
+            5.0,
+            "newer health must be preserved"
+        );
         assert!(session.balance_suggestions()[0]
             .status
             .as_deref()
             .unwrap()
             .contains("stale"));
+    }
+
+    #[test]
+    fn docs_question_is_answered_from_bundled_docs_without_a_model_call() {
+        let mut session = ChatSession::new_without_byok().expect("session must start");
+        let mut editor = EditorState::new_empty("Docs chat");
+        let turn = session
+            .send(&mut editor, "how do I save my game checkpoint?")
+            .expect("a docs question must answer without a model");
+        assert!(
+            turn.reply.contains("From the bundled docs"),
+            "docs quote expected, got: {}",
+            turn.reply
+        );
+        assert!(
+            turn.tool_calls.is_empty(),
+            "docs answers make no tool calls"
+        );
+        // No BYOK is configured, so a model call would have failed
+        // — reaching here proves the docs path never asked the LLM.
+        assert!(
+            session
+                .messages()
+                .iter()
+                .any(|m| m.content.contains("From the bundled docs")),
+            "docs reply must stay in history"
+        );
     }
 
     #[test]

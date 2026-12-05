@@ -10,8 +10,11 @@
 //!    `scripts/fetch_datasets.py` from the Hugging Face datasets-server API.
 //! 2. RAG code-gen via BYOK LLM: retrieve 2–3 similar Three.js examples
 //!    from the GLB-Assets conversations + `ccore/ThreeJS-3D-Scenes`
-//!    (4,146 scenes), feed them as few-shot to the BYOK LLM, run the
-//!    returned Three.js code headless, export a GLB, validate it.
+//!    (4,146 scenes) + `ccore/ThreeJS-3D-Scenes-v2` (3,445 scenes,
+//!    50 domains, MIT — see `data/rag_examples_scenes_v2.json` and
+//!    `scripts/fetch_scenes_v2_sample.py`), feed them as few-shot to
+//!    the BYOK LLM, run the returned Three.js code headless, export a
+//!    GLB, validate it.
 //!
 //! NOT approach (3): no bundled fine-tuned model is shipped here.
 //! Do not bundle Qwen3.5-4B-GLB-3D-Coder.
@@ -20,6 +23,27 @@
 //! over title/domain/prompt). There are NO vector scores anywhere in
 //! this crate; `score` is a plain integer match-quality count, and the
 //! docs say so wherever it appears.
+//!
+//! # Poisoned rows and the import guard (Phase 2b)
+//!
+//! 3 of the 3,918 Dataset-1 rows are server-poisoned: the
+//! datasets-server /rows endpoint 500s on them, so their meshes
+//! cannot be fetched through the API at all. They are flagged in
+//! the index JSON as `mesh_unavailable_via_api: true` (with
+//! `glb_url: null`) and carried on [`GlbAsset`] as the field of
+//! the same name. [`search`] filters them out; use
+//! [`search_including_unavailable`] only to display them as
+//! explicitly unavailable.
+//!
+//! Editor wiring spec (coordinator-owned — the editor crate is
+//! NOT this crate): `crates/editor/src/modeling.rs`,
+//! `import_library_asset`, must call `asset.check_importable()`
+//! BEFORE preferring `glb_resolve_url` or fetching anything, and
+//! surface the returned `GlbError::MeshUnavailable` to the user
+//! as-is. That is the whole fix on the editor side: one call,
+//! one error shown. Do NOT route a poisoned row through
+//! `resolve_glb_url` — it refuses it too, but only after the
+//! import guard should already have stopped it.
 
 use serde::{Deserialize, Serialize};
 
@@ -66,15 +90,67 @@ pub struct GlbAsset {
     #[serde(default)]
     pub glb_url: Option<String>,
     /// Stable re-resolution URL: the datasets-server /rows call for this
-    /// exact (split, row_idx). It always works (unless that row is one of
-    /// the server-poisoned rows) and returns a fresh signed `glb_url`.
+    /// exact (split, row_idx). It works for every normal row and
+    /// returns a fresh signed `glb_url` — but NOT for a poisoned
+    /// row (`mesh_unavailable_via_api`): the server 500s on those
+    /// rows, so `resolve_glb_url` refuses them before fetching.
     #[serde(default)]
     pub glb_resolve_url: Option<String>,
+    /// True when this dataset row is one of the server-poisoned
+    /// rows: the datasets-server /rows endpoint 500s on it, so its
+    /// mesh cannot be fetched through the API at all (its
+    /// `glb_url` is null and its `glb_resolve_url` cannot be
+    /// resolved). Set by the fetch script from the server's own
+    /// error; only 3 of the 3,918 Dataset-1 rows are flagged.
+    /// Search filters these rows out and `check_importable`
+    /// refuses them — they must never surface as importable hits.
+    #[serde(default)]
+    pub mesh_unavailable_via_api: bool,
     #[serde(default)]
     pub hf_dataset_url: String,
 }
 
 impl GlbAsset {
+    /// True when this asset's mesh can actually be fetched: it is
+    /// NOT one of the server-poisoned rows.
+    pub fn is_available(&self) -> bool {
+        !self.mesh_unavailable_via_api
+    }
+
+    /// Why this asset cannot be imported, if it cannot — `None`
+    /// for available assets. Poisoned rows are unimportable: the
+    /// datasets server 500s on their /rows call, so neither the
+    /// stored `glb_url` (null) nor the `glb_resolve_url` can yield
+    /// a mesh.
+    pub fn unavailable_reason(&self) -> Option<String> {
+        if self.mesh_unavailable_via_api {
+            Some(format!(
+                "asset '{}' ({}) is one of the dataset rows whose mesh \
+                 is unavailable via the API (the datasets server 500s on \
+                 its /rows call); it cannot be downloaded or imported",
+                self.id, self.title
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Fail cleanly on a poisoned row before any fetch or import
+    /// is attempted. The editor's `import_library_asset` must call
+    /// this first (see the import guard spec in the module docs):
+    /// a poisoned row must surface as this error, never as a
+    /// silent download failure or a hit with `glb_url: None`.
+    pub fn check_importable(&self) -> Result<(), GlbError> {
+        if let Some(reason) = self.unavailable_reason() {
+            return Err(GlbError::MeshUnavailable {
+                id: self.id.clone(),
+                title: self.title.clone(),
+                reason,
+            });
+        }
+        Ok(())
+    }
+
     /// Stable, non-expiring reference to the dataset the asset came from.
     pub fn dataset_page(&self) -> &str {
         if self.hf_dataset_url.is_empty() {
@@ -159,11 +235,40 @@ fn tokenize(query: &str) -> Vec<String> {
 /// Hits with score 0 are dropped. Ties break by title, then id, so
 /// results are deterministic. `domain` filters to one exact domain
 /// (case-insensitive) before scoring.
+/// Search the index by title/domain keywords (plain substring
+/// scoring; no vectors). Poisoned rows
+/// (`mesh_unavailable_via_api`) are filtered out: their meshes
+/// cannot be fetched at all, so they must never surface as hits.
+/// Use `search_including_unavailable` only when the caller needs
+/// to show them explicitly as unavailable.
 pub fn search<'a>(
     index: &'a AssetIndex,
     query: &str,
     domain: Option<&str>,
     limit: usize,
+) -> Vec<SearchHit<'a>> {
+    search_impl(index, query, domain, limit, true)
+}
+
+/// Like [`search`] but includes poisoned rows in the results.
+/// Callers must check `hit.asset.is_available()` / call
+/// `check_importable()` before offering an import — the hit's
+/// `glb_url` is null and its resolve URL cannot be resolved.
+pub fn search_including_unavailable<'a>(
+    index: &'a AssetIndex,
+    query: &str,
+    domain: Option<&str>,
+    limit: usize,
+) -> Vec<SearchHit<'a>> {
+    search_impl(index, query, domain, limit, false)
+}
+
+fn search_impl<'a>(
+    index: &'a AssetIndex,
+    query: &str,
+    domain: Option<&str>,
+    limit: usize,
+    available_only: bool,
 ) -> Vec<SearchHit<'a>> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -175,6 +280,7 @@ pub fn search<'a>(
     let mut hits: Vec<SearchHit<'a>> = index
         .assets
         .iter()
+        .filter(|a| !available_only || a.is_available())
         .filter(|a| match &domain_filter {
             Some(d) => a.domain.to_lowercase() == *d,
             None => true,
@@ -270,6 +376,36 @@ pub fn embedded_rag_examples() -> anyhow::Result<RagExampleSet> {
 
 pub fn load_rag_from_json(json: &str) -> anyhow::Result<RagExampleSet> {
     Ok(serde_json::from_str(json)?)
+}
+
+/// The Scenes-v2 sample (`data/rag_examples_scenes_v2.json`), embedded
+/// at compile time: 300 stratified examples from
+/// `ccore/ThreeJS-3D-Scenes-v2` (3,445 scenes, 50 domains, MIT),
+/// source tag "scenes-v2". Same `RagExample` schema as the v1 set;
+/// built by `scripts/fetch_scenes_v2_sample.py`.
+pub fn embedded_rag_examples_v2_json() -> &'static str {
+    include_str!("../data/rag_examples_scenes_v2.json")
+}
+
+pub fn embedded_rag_examples_v2() -> anyhow::Result<RagExampleSet> {
+    Ok(serde_json::from_str(embedded_rag_examples_v2_json())?)
+}
+
+pub fn load_rag_v2_from_json(json: &str) -> anyhow::Result<RagExampleSet> {
+    Ok(serde_json::from_str(json)?)
+}
+
+/// The full retrieval set: the v1 sample (`rag_examples.json`: 300
+/// glb-assets + 300 v1 scenes) plus the Scenes-v2 sample (300
+/// scenes-v2). Retrieval scores all three sources together; the
+/// existing v1 sources are untouched by the addition.
+pub fn combined_rag_examples() -> anyhow::Result<RagExampleSet> {
+    let mut base = embedded_rag_examples()?;
+    let v2 = embedded_rag_examples_v2()?;
+    base.sources.extend(v2.sources);
+    base.count += v2.count;
+    base.examples.extend(v2.examples);
+    Ok(base)
 }
 
 /// Retrieve the `n` most similar examples for a prompt, by the same
@@ -408,6 +544,17 @@ pub enum GlbError {
     BadJson(String),
     #[error("JSON chunk has no glTF asset version")]
     NoAssetVersion,
+    /// The asset's mesh cannot be fetched at all: it is one of the
+    /// dataset rows the server refuses (`mesh_unavailable_via_api`).
+    /// `reason` names the asset and says why, so an import attempt
+    /// fails with a clear message instead of a silent download
+    /// failure. See `GlbAsset::check_importable`.
+    #[error("mesh unavailable via the API for asset '{id}' ({title}): {reason}")]
+    MeshUnavailable {
+        id: String,
+        title: String,
+        reason: String,
+    },
 }
 
 /// Validate GLB bytes: `glTF` magic, version 2, declared length matches,
@@ -503,6 +650,170 @@ pub fn validate_glb_bytes(bytes: &[u8]) -> Result<GlbInfo, GlbError> {
         json_length: json_len,
         json,
     })
+}
+
+// ---------------------------------------------------------------------------
+// GLB resolution (Phase 2b, item 9) — on demand, never a bulk refresh
+// ---------------------------------------------------------------------------
+//
+// The stored `glb_url`s in the index are signed Hugging Face URLs
+// and EXPIRE (the 3,915 captured ones all expired 2026-11-28).
+// Re-running the fetch script to rewrite all 3,918 rows would buy
+// ~24 hours and then go stale again — so the index is NOT bulk
+// refreshed. Instead each row carries a stable `glb_resolve_url`
+// (a datasets-server /rows call for that exact split/row_idx),
+// and the resolver below fetches a FRESH signed URL through it at
+// the moment of use, downloads the GLB, and validates it with
+// `validate_glb_bytes` before it is written anywhere. The stored
+// `glb_url` is treated as a possibly-stale hint only and is never
+// fetched directly by this crate.
+//
+// Datasets-server /rows response shape (one row):
+//   {"rows": [{"row": {"mesh": {"src": "<signed url>",
+//                              "size_bytes": 12345}, ...}}], ...}
+// Poisoned rows 500 on the /rows call itself; `resolve_glb_url`
+// refuses them up front via `check_importable` instead of
+// attempting the fetch.
+
+/// Per-request timeout for a resolve or download HTTP call.
+pub const GLB_HTTP_TIMEOUT_SECS: u64 = 60;
+/// Largest GLB download accepted (the largest row in the index is
+/// far below this; the cap exists so a bad signed URL cannot fill
+/// the disk).
+pub const MAX_GLB_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+/// User-Agent for GLB resolution requests.
+pub const GLB_USER_AGENT: &str = "STANBEYOND-Spark-glb-tab/0.1";
+
+/// Resolve an asset to a fresh signed download URL: GET its
+/// `glb_resolve_url` (a datasets-server /rows call) and read
+/// `rows[0].row.mesh.src`. Poisoned rows are refused before any
+/// fetch (`GlbError::MeshUnavailable`); rows without a resolve
+/// URL fail with a clear error. On wasm32 there is no blocking
+/// HTTP client, so this returns a clear error instead of fetching.
+#[cfg(not(target_family = "wasm"))]
+pub fn resolve_glb_url(asset: &GlbAsset) -> anyhow::Result<String> {
+    asset
+        .check_importable()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let resolve_url = asset.glb_resolve_url.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "asset '{}' ({}) has no glb_resolve_url — cannot re-resolve a fresh download URL",
+            asset.id,
+            asset.title
+        )
+    })?;
+    let body = http_get_bytes(resolve_url, 1_048_576, "resolve")?;
+    let value: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| anyhow::anyhow!("resolve response for '{}' is not JSON: {e}", asset.id))?;
+    let src = value
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .and_then(|rows| rows.first())
+        .and_then(|r| r.get("row"))
+        .and_then(|r| r.get("mesh"))
+        .and_then(|m| m.get("src"))
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "resolve response for '{}' has no rows[0].row.mesh.src (row may have been removed from the dataset)",
+                asset.id
+            )
+        })?;
+    if src.is_empty() {
+        return Err(anyhow::anyhow!(
+            "resolve response for '{}' has an empty rows[0].row.mesh.src",
+            asset.id
+        ));
+    }
+    Ok(src.to_string())
+}
+
+/// Download an asset's GLB bytes: resolve a fresh signed URL, GET
+/// it, and validate the bytes with [`validate_glb_bytes`] before
+/// returning. Nothing is written to disk; use [`download_glb`]
+/// for the file form. The returned `GlbInfo` is the parsed header
+/// of the validated module.
+#[cfg(not(target_family = "wasm"))]
+pub fn download_glb_bytes(asset: &GlbAsset) -> anyhow::Result<(Vec<u8>, GlbInfo)> {
+    let url = resolve_glb_url(asset)?;
+    let bytes = http_get_bytes(&url, MAX_GLB_DOWNLOAD_BYTES, "download")?;
+    let info = validate_glb_bytes(&bytes)
+        .map_err(|e| anyhow::anyhow!("downloaded GLB for '{}' failed validation: {e}", asset.id))?;
+    Ok((bytes, info))
+}
+
+/// Download an asset's GLB to `dest` (parent dirs created):
+/// resolve → download → validate → write. Returns the validated
+/// `GlbInfo`. The file is written only after validation passes,
+/// so a bad download never leaves a corrupt `.glb` behind.
+#[cfg(not(target_family = "wasm"))]
+pub fn download_glb(asset: &GlbAsset, dest: &std::path::Path) -> anyhow::Result<GlbInfo> {
+    let (bytes, info) = download_glb_bytes(asset)?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dest, &bytes)?;
+    Ok(info)
+}
+
+/// One HTTP GET with a timeout, a non-2xx check, and a byte cap.
+/// `what` names the step in errors ("resolve" / "download").
+#[cfg(not(target_family = "wasm"))]
+fn http_get_bytes(url: &str, max_bytes: u64, what: &str) -> anyhow::Result<Vec<u8>> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(GLB_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(GLB_HTTP_TIMEOUT_SECS))
+        .build()?;
+    let resp = client
+        .get(url)
+        .send()
+        .map_err(|e| anyhow::anyhow!("GLB {what} request failed for {url}: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow::anyhow!(
+            "GLB {what} request for {url} returned HTTP {status}"
+        ));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes {
+            return Err(anyhow::anyhow!(
+                "GLB {what} response for {url} is {len} bytes, over the {max_bytes}-byte cap"
+            ));
+        }
+    }
+    let bytes = resp.bytes().map_err(|e| {
+        anyhow::anyhow!("GLB {what} response body could not be read for {url}: {e}")
+    })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(anyhow::anyhow!(
+            "GLB {what} response for {url} is {} bytes, over the {max_bytes}-byte cap",
+            bytes.len()
+        ));
+    }
+    Ok(bytes.to_vec())
+}
+
+// wasm32 has no blocking HTTP client: the resolver refuses clearly
+// instead of pretending to fetch.
+#[cfg(target_family = "wasm")]
+pub fn resolve_glb_url(_asset: &GlbAsset) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "GLB resolution needs a native target (no blocking HTTP client on wasm32)"
+    ))
+}
+
+#[cfg(target_family = "wasm")]
+pub fn download_glb_bytes(_asset: &GlbAsset) -> anyhow::Result<(Vec<u8>, GlbInfo)> {
+    Err(anyhow::anyhow!(
+        "GLB resolution needs a native target (no blocking HTTP client on wasm32)"
+    ))
+}
+
+#[cfg(target_family = "wasm")]
+pub fn download_glb(_asset: &GlbAsset, _dest: &std::path::Path) -> anyhow::Result<GlbInfo> {
+    Err(anyhow::anyhow!(
+        "GLB resolution needs a native target (no blocking HTTP client on wasm32)"
+    ))
 }
 
 /// Build a minimal valid GLB in memory (one JSON chunk, no BIN chunk).
@@ -717,8 +1028,10 @@ pub fn glb_tab_context_with_basic(index: &AssetIndex, basic_reference: &str) -> 
     ));
     out.push_str(
         "WORKFLOW STEP 2 — Dataset 2 RAG code-gen: when no library asset fits, retrieve \
-        2-3 similar Three.js examples (from the GLB-Assets conversations and \
-        ccore/ThreeJS-3D-Scenes, 4,146 scenes) by keyword similarity to the user's prompt, \
+        2-3 similar Three.js examples (from the GLB-Assets conversations, \
+        ccore/ThreeJS-3D-Scenes, 4,146 scenes, and ccore/ThreeJS-3D-Scenes-v2, \
+        3,445 scenes across 50 domains including voxel scenes) by keyword similarity \
+        to the user's prompt, \
         feed them as few-shot examples to the BYOK LLM (OpenAI-compatible chat messages), \
         and have the LLM write Three.js code. The code MUST be a JavaScript ES module \
         exporting `createScene(THREE)` returning a THREE.Scene, using only three core \
@@ -821,6 +1134,7 @@ mod tests {
                 glb_url: None,
                 glb_resolve_url: None,
                 hf_dataset_url: String::new(),
+                mesh_unavailable_via_api: false,
             }],
         };
 
@@ -913,6 +1227,67 @@ mod tests {
         }
         let top = retrieve_examples(&set, "goblin enemy character", 3);
         assert_eq!(top.len(), 3.min(set.examples.len()));
+        assert!(top[0].1 > 0);
+    }
+
+    #[test]
+    fn rag_examples_v2_loads_and_parses() {
+        let set = embedded_rag_examples_v2().expect("embedded Scenes-v2 RAG examples must parse");
+        assert_eq!(set.count, set.examples.len(), "count field must match rows");
+        assert_eq!(
+            set.examples.len(),
+            300,
+            "stratified sample is 300 v2 scenes"
+        );
+        assert!(
+            set.sources
+                .iter()
+                .any(|s| s.contains("ThreeJS-3D-Scenes-v2")),
+            "sources must name Scenes-v2, got {:?}",
+            set.sources
+        );
+        assert!(
+            set.examples.iter().all(|e| e.source == "scenes-v2"),
+            "every v2 example must carry source \"scenes-v2\""
+        );
+        let domains: std::collections::HashSet<&str> =
+            set.examples.iter().map(|e| e.domain.as_str()).collect();
+        assert_eq!(
+            domains.len(),
+            50,
+            "v2 sample covers all 50 domains, got {}",
+            domains.len()
+        );
+        for e in &set.examples {
+            assert!(!e.prompt.is_empty(), "example {} has empty prompt", e.id);
+            assert!(!e.code.is_empty(), "example {} has empty code", e.id);
+        }
+    }
+
+    #[test]
+    fn combined_rag_examples_include_all_three_sources() {
+        let set = combined_rag_examples().expect("combined RAG set must load");
+        assert_eq!(
+            set.examples.len(),
+            900,
+            "300 glb-assets + 300 v1 scenes + 300 v2 scenes"
+        );
+        assert_eq!(set.count, 900);
+        for source in ["glb-assets", "scenes", "scenes-v2"] {
+            assert!(
+                set.examples.iter().any(|e| e.source == source),
+                "combined set must contain {source}"
+            );
+        }
+        // A knowledge-oriented prompt only the v2 sample covers well:
+        // the top hit must be a scenes-v2 example.
+        let top = retrieve_examples(&set, "epithelial connective tissue basement membrane", 3);
+        assert!(!top.is_empty());
+        assert_eq!(
+            top[0].0.source, "scenes-v2",
+            "top hit for an epithelial prompt must come from Scenes-v2, got {:?}",
+            top[0].0.id
+        );
         assert!(top[0].1 > 0);
     }
 
@@ -1200,5 +1575,295 @@ mod tests {
         let ctx = glb_tab_context_with_basic(&idx, "INJECTED BASIC REFERENCE BODY");
         assert!(ctx.contains("INJECTED BASIC REFERENCE BODY"));
         assert!(ctx.contains(BASIC_REFERENCE_MARKER));
+    }
+
+    // --- Poisoned rows (Phase 2b, item 8) ---
+
+    #[test]
+    fn embedded_index_flags_exactly_the_three_poisoned_rows() {
+        let idx = embedded_index().expect("embedded index must parse");
+        assert_eq!(idx.assets.len(), 3_918);
+        let poisoned: Vec<&GlbAsset> = idx
+            .assets
+            .iter()
+            .filter(|a| a.mesh_unavailable_via_api)
+            .collect();
+        assert_eq!(
+            poisoned.len(),
+            3,
+            "exactly the 3 known poisoned rows must be flagged"
+        );
+        let ids: Vec<&str> = poisoned.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["asset-000515", "asset-001832", "asset-002042"]);
+        for a in &poisoned {
+            assert!(a.glb_url.is_none(), "{} must have no stored glb_url", a.id);
+            assert!(
+                a.glb_resolve_url.is_some(),
+                "{} keeps its resolve URL",
+                a.id
+            );
+            assert!(!a.is_available());
+            assert!(a.unavailable_reason().is_some());
+            assert!(a.check_importable().is_err());
+        }
+        // The flag is carried by serde, not dropped: a round-trip
+        // through JSON keeps it.
+        let json = serde_json::to_string(&poisoned[0]).unwrap();
+        assert!(json.contains("\"mesh_unavailable_via_api\":true"));
+        let back: GlbAsset = serde_json::from_str(&json).unwrap();
+        assert!(back.mesh_unavailable_via_api);
+    }
+
+    #[test]
+    fn search_never_surfaces_poisoned_rows_as_importable_hits() {
+        let idx = index();
+        for query in ["Campfire", "Hidden flame floor trap", "Flame hazard vent"] {
+            let hits = search(&idx, query, None, 50);
+            assert!(
+                hits.iter().all(|h| h.asset.is_available()),
+                "search({query:?}) surfaced a poisoned row"
+            );
+            assert!(
+                !hits.iter().any(|h| h.asset.mesh_unavailable_via_api),
+                "search({query:?}) surfaced a poisoned row"
+            );
+        }
+        // The poisoned rows themselves are never returned — other
+        // assets sharing a token (e.g. other "Flame …" assets) may
+        // still match, and that is fine: they are importable.
+        for (query, poisoned_id) in [
+            ("Hidden flame floor trap", "asset-001832"),
+            ("Flame hazard vent", "asset-002042"),
+            ("Campfire", "asset-000515"),
+        ] {
+            let hits = search(&idx, query, None, 50);
+            assert!(
+                !hits.iter().any(|h| h.asset.id == poisoned_id),
+                "search({query:?}) surfaced poisoned row {poisoned_id}"
+            );
+        }
+        // "Campfire" still returns the 8 valid campfires.
+        let campfires = search(&idx, "Campfire", None, 50);
+        assert_eq!(campfires.len(), 8);
+        // The including variant still finds the poisoned row, so a
+        // caller that wants to show it as unavailable can — but it
+        // must check before importing. (The query also matches
+        // other "Flame …" assets by token, so assert containment,
+        // not exact count.)
+        let all = search_including_unavailable(&idx, "Hidden flame floor trap", None, 50);
+        assert!(
+            all.iter().any(|h| h.asset.id == "asset-001832"),
+            "including search must still find the poisoned row"
+        );
+        assert!(
+            all.iter().any(|h| h.asset.mesh_unavailable_via_api),
+            "including search must surface the poisoned flag"
+        );
+    }
+
+    #[test]
+    fn import_guard_fails_cleanly_on_a_poisoned_row() {
+        let idx = index();
+        let poisoned = idx
+            .assets
+            .iter()
+            .find(|a| a.id == "asset-000515")
+            .expect("asset-000515 must exist");
+        let err = poisoned.check_importable().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("asset-000515"),
+            "error must name the asset: {msg}"
+        );
+        assert!(msg.contains("Campfire"), "error must name the title: {msg}");
+        assert!(
+            msg.contains("unavailable via the API"),
+            "error must say why, not just fail: {msg}"
+        );
+        // A normal row passes the guard.
+        let normal = idx
+            .assets
+            .iter()
+            .find(|a| a.id == "asset-000525")
+            .expect("asset-000525 must exist");
+        assert!(normal.check_importable().is_ok());
+    }
+
+    // --- GLB resolver (Phase 2b, item 9) ---
+    //
+    // The unit tests run a real local HTTP server (TcpListener) so
+    // resolve → download is exercised through the real reqwest
+    // code path with no internet. The live test below is
+    // #[ignore]d and runs against Hugging Face for real.
+
+    fn test_asset(resolve_url: &str) -> GlbAsset {
+        GlbAsset {
+            id: "asset-test".to_string(),
+            title: "Test Asset".to_string(),
+            domain: "test".to_string(),
+            split: "train".to_string(),
+            row_idx: 0,
+            size_bytes: None,
+            glb_url: None,
+            glb_resolve_url: Some(resolve_url.to_string()),
+            hf_dataset_url: String::new(),
+            mesh_unavailable_via_api: false,
+        }
+    }
+
+    /// Serve `rows_template` at /rows* and `glb_bytes` at /glb, up
+    /// to six requests, then stop. `{BASE}` in the template is
+    /// replaced with the server's own base URL (known only after
+    /// bind). Returns the base URL.
+    fn serve_rows_and_glb(rows_template: &str, glb_bytes: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let rows_json = rows_template.replace("{BASE}", &base);
+        std::thread::spawn(move || {
+            let mut served = 0;
+            for stream in listener.incoming().take(6) {
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body, ctype): (&str, Vec<u8>, &str) = if req.starts_with("GET /rows") {
+                    ("200 OK", rows_json.clone().into_bytes(), "application/json")
+                } else if req.starts_with("GET /glb") {
+                    ("200 OK", glb_bytes.clone(), "model/gltf-binary")
+                } else {
+                    ("404 Not Found", b"not found".to_vec(), "text/plain")
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+                served += 1;
+                if served >= 6 {
+                    break;
+                }
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn resolver_fetches_a_fresh_url_and_validates_the_download() {
+        let glb = make_minimal_glb(&serde_json::json!({"asset": {"version": "2.0"}}));
+        let rows_template = format!(
+            "{{\"rows\":[{{\"row\":{{\"mesh\":{{\"src\":\"{{BASE}}/glb\",\"size_bytes\":{}}}}}}}]}}",
+            glb.len()
+        );
+        let base = serve_rows_and_glb(&rows_template, glb.clone());
+        let asset = test_asset(&format!(
+            "{base}/rows?dataset=x&config=meshes&split=train&offset=0&length=1"
+        ));
+        let url = resolve_glb_url(&asset).expect("local resolve must succeed");
+        assert_eq!(url, format!("{base}/glb"));
+        let (bytes, info) = download_glb_bytes(&asset).expect("local download must succeed");
+        assert_eq!(bytes, glb);
+        assert_eq!(info.version, 2);
+        let dest =
+            std::env::temp_dir().join(format!("glb-resolver-test-{}.glb", std::process::id()));
+        let info = download_glb(&asset, &dest).expect("download_glb must write the file");
+        assert_eq!(info.version, 2);
+        assert_eq!(std::fs::read(&dest).unwrap(), glb);
+        let _ = std::fs::remove_file(dest);
+    }
+
+    #[test]
+    fn resolver_refuses_a_poisoned_row_before_any_fetch() {
+        // Unreachable resolve URL: if the resolver tried to fetch,
+        // the error would be a connection failure. It must instead
+        // refuse with the MeshUnavailable message.
+        let mut asset = test_asset("http://127.0.0.1:9/rows");
+        asset.mesh_unavailable_via_api = true;
+        let err = resolve_glb_url(&asset).unwrap_err();
+        assert!(
+            err.to_string().contains("unavailable via the API"),
+            "poisoned row must be refused pre-fetch, got: {err}"
+        );
+        assert!(download_glb_bytes(&asset).is_err());
+    }
+
+    #[test]
+    fn resolver_reports_a_rows_response_with_no_mesh_src() {
+        let base = serve_rows_and_glb(r#"{"rows":[{"row":{}}]}"#, Vec::new());
+        let asset = test_asset(&format!("{base}/rows"));
+        let err = resolve_glb_url(&asset).unwrap_err();
+        assert!(
+            err.to_string().contains("rows[0].row.mesh.src"),
+            "missing src must be a clear error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn download_refuses_invalid_glb_bytes_and_writes_nothing() {
+        let base = serve_rows_and_glb(
+            r#"{"rows":[{"row":{"mesh":{"src":"{BASE}/glb"}}}]}"#,
+            b"this is not a GLB at all".to_vec(),
+        );
+        let asset = test_asset(&format!("{base}/rows"));
+        let err = download_glb_bytes(&asset).unwrap_err();
+        assert!(
+            err.to_string().contains("failed validation"),
+            "non-GLB download must fail validation, got: {err}"
+        );
+        let dest =
+            std::env::temp_dir().join(format!("glb-resolver-bad-{}.glb", std::process::id()));
+        assert!(download_glb(&asset, &dest).is_err());
+        assert!(
+            !dest.exists(),
+            "a failed download must not leave a corrupt file"
+        );
+    }
+
+    /// Live-network test (#[ignore]: needs internet). Resolves and
+    /// downloads a REAL asset from Hugging Face through the real
+    /// code path and validates the module. Run explicitly:
+    ///   cargo test -p glb-tab --lib -- --ignored live_
+    /// Proven live 2026-12-04 in this VM (see the Phase 2b report
+    /// for the asset, size, and validation result).
+    #[test]
+    #[ignore]
+    fn live_resolver_downloads_a_real_asset_from_hugging_face() {
+        let idx = embedded_index().expect("embedded index must parse");
+        let asset = idx
+            .assets
+            .iter()
+            .find(|a| a.is_available() && a.glb_resolve_url.is_some())
+            .expect("index must contain an available, resolvable asset");
+        println!("live asset: {} ({})", asset.id, asset.title);
+        let url = resolve_glb_url(asset)
+            .unwrap_or_else(|e| panic!("live resolve of {} failed: {e}", asset.id));
+        assert!(
+            url.starts_with("https://"),
+            "resolved URL must be https: {url}"
+        );
+        let dest =
+            std::env::temp_dir().join(format!("glb-live-{}-{}.glb", asset.id, std::process::id()));
+        let info = download_glb(asset, &dest)
+            .unwrap_or_else(|e| panic!("live download of {} failed: {e}", asset.id));
+        let size = std::fs::metadata(&dest).unwrap().len();
+        println!(
+            "live download OK: {} bytes -> {}, version {}, json_len {}",
+            size,
+            dest.display(),
+            info.version,
+            info.json_length
+        );
+        assert!(size > 0);
+        assert_eq!(info.version, 2);
+        assert!(info.json.get("asset").is_some());
+        let _ = std::fs::remove_file(dest);
     }
 }

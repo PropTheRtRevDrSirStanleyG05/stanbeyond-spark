@@ -27,12 +27,20 @@
 //! timing, and audio; Android/Web decoder and editor-session wiring remain
 //! separate work.
 //!
-//! v0.1 drawing model (placeholders with correct transforms):
-//! * `Sprite2d` / `Text` objects are drawn as coloured quads in the
-//!   XY plane at their position/rotation/scale. Textures are NOT
-//!   loaded yet — the quad colour is a deterministic hash of the
-//!   object name, so each object is visually distinct. Real texture
-//!   loading (PNG via the `asset` path) is a later phase.
+//! Drawing model:
+//! * `Sprite2d` objects are drawn as textured quads in the XY
+//!   plane at their position/rotation/scale. When the sprite's
+//!   `asset` path is a readable PNG it is decoded
+//!   ([`decode_png_rgba8`]) and uploaded as a GPU texture, and the
+//!   quad samples it (instance colour is the material base colour
+//!   only, so the texture pixels show through; PNG alpha blends
+//!   through the quad pipeline). When the asset is missing, not a
+//!   PNG, or undecodable, the sprite falls back to the
+//!   deterministic hash colour of the object name (see
+//!   `object_colour`), so a broken asset never fails the frame.
+//!   `Text` objects are drawn as near-white quads (no texture).
+//!   Sprite textures are cached per asset path + content hash
+//!   (see [`Renderer::sprite_texture_stats`]).
 //! * `Model3d` objects load supported imported triangle geometry from
 //!   their asset path, preserve source normals when available (generating
 //!   them otherwise), and cache GPU buffers; absent assets fall back to
@@ -41,27 +49,46 @@
 //!   PBR factors, base-colour, metallic-roughness and tangent-space normal
 //!   maps, and OPAQUE/MASK/BLEND alpha modes are applied per primitive;
 //!   occlusion/emissive maps, skinning and animation are not.
-//! * `Light` and `Camera` objects are not drawn (they are not
-//!   visible geometry). Standard rendering resolves the selected scene
-//!   camera, or keeps the legacy default view if no camera is selected;
+//! * `Light` objects are drawn as small emissive gizmo cubes at
+//!   their position (see [`lighting::light_gizmos`]); `Camera`
+//!   objects are not drawn (they are not visible geometry).
+//!   Standard rendering resolves the selected scene camera, or
+//!   keeps the legacy default view if no camera is selected;
 //!   `render_to_image_with_camera` accepts an explicit view override.
 //!
 //! Automatic lighting (see [`lighting`]): every visible `Light`
 //! object in the scene is uploaded to the shader (up to 8) and
 //! evaluated per fragment against each object's material via the
 //! (light type × material kind) dispatch registry. Falloff,
-//! spot cones and PBR response are real. Lighting is tiered (see
-//! [`lighting::effective_tier`]): tier 1 is raster PBR with a real
-//! directional shadow map in v0.1; tiers 2–4 (ray tracing) are
-//! scaffolded — the adapter reports no ray tracing on this VM, so
-//! they fall back to tier 1 (see `lighting` docs + README).
+//! spot cones and Cook-Torrance PBR response are real. Lighting
+//! is tiered (see [`lighting::effective_tier`]): tier 1 is raster
+//! PBR with real directional + point/spot (cube) shadow maps,
+//! the directional frustum fitted to the scene bounds; tiers 2–4
+//! (ray tracing) are scaffolded — the adapter reports no ray
+//! tracing on this VM, so they fall back to tier 1 (see
+//! `lighting` docs + README). Light objects are drawn as small
+//! emissive gizmo cubes so they are visible in the viewport.
 //!
 //! Frame generation (see [`frame_gen`]): vendor + capability
 //! detection from the adapter info, resolved via
-//! `engine_core::frame_gen_for_mode`. In v0.1 neither FSR nor DLSS
-//! generates frames (no SDK integrated); the effective mode is
-//! always off — see `frame_gen` docs + README for the honest status
-//! and the licences.
+//! `engine_core::frame_gen_for_mode`. FSR 3: all 37 vendored
+//! passes load on a Vulkan device that grants the required
+//! features (patched SPIR-V + passthrough), proven by the
+//! construction-time probe ([`Renderer::fsr_support`]) — but
+//! the `FsrPipeline` module that dispatches the chain and
+//! generates frames is not built yet, so selecting FSR resolves
+//! in the dropdown without generating frames (see
+//! [`frame_gen::FSR3_MISSING_INPUTS`]). DLSS is selectable
+//! wherever the capability says so and activates through NGX
+//! (see [`dlss`]); the dropdown options the renderer reports
+//! ([`Renderer::frame_gen_options`]) label each mode honestly
+//! and carry the real DLSS probe status
+//! ([`Renderer::dlss_status`]). A separate, clearly-labelled generic frame
+//! interpolation pass (blend-based, NOT FSR) exists on the CPU
+//! ([`frame_gen::interpolate_frames_cpu`]) and as a wgpu
+//! compute pass ([`Renderer::interpolate_frames_gpu`]) — see
+//! `frame_gen` docs + README for the honest status and the
+//! licences.
 //!
 //! Backend preference — Vulkan first (Stanley's binding choice,
 //! 2026-11-27): `Renderer::new` tries adapters in the order
@@ -74,24 +101,42 @@
 //! so the Vulkan path wins: the adapter reports as
 //! `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`.
 
+pub mod dlss;
 pub mod frame_gen;
 pub mod lighting;
 mod math;
+pub mod stereo;
 pub mod vector_path;
+
+/// Re-exported so crates without a `wgpu` dependency (notably the
+/// editor, which installs the VR stereo submitter) can name the
+/// swapchain colour format [`Renderer::stereo_submitter`] takes.
+/// `wgpu` is a direct, non-optional dependency of this crate.
+pub use wgpu::TextureFormat;
 
 use anyhow::{bail, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_core::{
-    CameraProjection, FrameGenCapability, FrameGenMode, GameObject, LightingTier, ObjectKind, Scene,
+    CameraProjection, FrameGenCapability, FrameGenMode, GameObject, LightingTier, ObjectKind,
+    QualityMode, Scene,
 };
-use frame_gen::{detect_capabilities, FrameGenState};
+use dlss::{probe_dlss, DlssError, DlssFrameInputs, DlssStatus};
+#[cfg(not(target_family = "wasm"))]
+use dlss::{ngx_data_path, DlssHost, DlssSession};
+use frame_gen::{
+    apply_jitter_to_view_proj, detect_capabilities, frame_gen_options, halton_jitter,
+    probe_fsr_support, FrameGenInputs, FrameGenOption, FrameGenState, FrameGenUniforms,
+    FsrSupport, DEPTH_EXTRACT_SHADER, DEPTH_FORMAT, VELOCITY_FORMAT,
+};
 use importers::{
     ImportedAlphaMode, ImportedFilterMode, ImportedModel, ImportedPbrFactors, ImportedSampler,
     ImportedWrapMode,
 };
 use lighting::{
-    collect_lights, effective_tier, light_space_matrix, material_code, shadow_caster,
-    LightingUniforms, ShadowUniforms, SHADOW_MAP_SIZE,
+    collect_lights, effective_tier, light_gizmos, light_space_matrix_for_bounds, material_code,
+    omni_face_view_proj, omni_shadow_caster, quality_options, scene_bounds, shadow_caster,
+    LightingUniforms, QualityOption, ShadowUniforms, LIGHT_GIZMO_SIZE, OMNI_SHADOW_MAP_SIZE,
+    SHADOW_MAP_SIZE,
 };
 use math::Mat4;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
@@ -99,6 +144,7 @@ use softbody::DeformedSurfaceMesh;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::time::Instant;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -215,6 +261,62 @@ impl Vertex {
             tangent: [1.0, 0.0, 0.0, 1.0],
         }
     }
+
+    /// Quad vertex with texture coordinates: `u` runs left→right,
+    /// `v` runs top→bottom of the image (PNG row 0 is the top, and
+    /// the vertex at y = -0.5 is the bottom of the quad, so it
+    /// samples v = 1). The same UV is written to the base-colour,
+    /// metallic-roughness and normal-map coordinate slots.
+    const fn textured(
+        x: f32,
+        y: f32,
+        z: f32,
+        nx: f32,
+        ny: f32,
+        nz: f32,
+        shade: f32,
+        u: f32,
+        v: f32,
+    ) -> Self {
+        Self {
+            position: [x, y, z],
+            normal: [nx, ny, nz],
+            shade,
+            material_tex_coords: [u, v, u, v],
+            normal_tex_coords: [u, v],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+        }
+    }
+}
+
+/// Decode a PNG file's bytes to RGBA8 pixels (row 0 = image top).
+/// Palette, grayscale, RGB, RGBA, 8- and 16-bit sources are all
+/// normalized to 8-bit RGBA via `png::Transformations::normalize_to_color8`.
+/// Returns `(width, height, rgba8_bytes)`. APNG frames beyond the
+/// first are ignored (the first frame is the sprite).
+pub fn decode_png_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder
+        .read_info()
+        .context("PNG header is invalid or unsupported")?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .context("PNG pixel data could not be decoded")?;
+    let width = info.width;
+    let height = info.height;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .context("PNG dimensions overflow addressable memory")?;
+    if buf.len() != expected {
+        bail!(
+            "decoded PNG is {} bytes, expected {expected} for {width}x{height} RGBA8",
+            buf.len()
+        );
+    }
+    Ok((width, height, buf))
 }
 
 /// Build renderer vertices from imported triangle-list geometry. Source normals
@@ -432,13 +534,15 @@ fn imported_vertices(
 
 /// Unit quad in the XY plane, centred on the origin, 1x1 units.
 /// Two triangles, counter-clockwise when viewed from +Z. Normal +Z.
+/// Texture coordinates cover the full image: the bottom-left
+/// vertex samples the bottom-left texel (v = 1, PNG row order).
 const QUAD_VERTICES: &[Vertex] = &[
-    Vertex::new(-0.5, -0.5, 0.0, 0.0, 0.0, 1.0, 1.0),
-    Vertex::new(0.5, -0.5, 0.0, 0.0, 0.0, 1.0, 1.0),
-    Vertex::new(0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 1.0),
-    Vertex::new(-0.5, -0.5, 0.0, 0.0, 0.0, 1.0, 1.0),
-    Vertex::new(0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 1.0),
-    Vertex::new(-0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 1.0),
+    Vertex::textured(-0.5, -0.5, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0),
+    Vertex::textured(0.5, -0.5, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
+    Vertex::textured(0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0),
+    Vertex::textured(-0.5, -0.5, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0),
+    Vertex::textured(0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0),
+    Vertex::textured(-0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
 ];
 
 /// Unit cube centred on the origin, 1x1x1 units. 12 triangles with
@@ -490,7 +594,9 @@ const CUBE_VERTICES: &[Vertex] = &[
 
 /// Per-instance data: model + inverse-transpose normal matrices,
 /// albedo colour, and material params (metallic, roughness, emissive
-/// strength, material-kind code). 144 bytes.
+/// strength, material-kind code), plus the previous frame's model
+/// matrix for the velocity output (see `shader.wgsl`:
+/// `vs_velocity` reprojects each vertex with it). 224 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct Instance {
@@ -500,6 +606,9 @@ struct Instance {
     material: [f32; 4],
     // x = alpha mode, y = alpha cutoff, z = normal scale, w = use normal map.
     render_params: [f32; 4],
+    /// Previous frame's model matrix. First frame / new object:
+    /// identical to `model`, so the velocity is exactly zero.
+    prev_model: [f32; 16],
 }
 
 fn apply_imported_pbr_factors(
@@ -552,12 +661,18 @@ struct GpuDeformedSurface {
     index_count: u32,
 }
 
+#[derive(Clone)]
 struct GpuTexture {
     _texture: wgpu::Texture,
     srgb_view: wgpu::TextureView,
     linear_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
+    /// Pixel dimensions, for the grounded VRAM estimate.
+    width: u32,
+    height: u32,
+    /// Uploaded bytes (width × height × 4, RGBA8, one mip level).
+    byte_len: u64,
 }
 
 fn create_gpu_texture(
@@ -676,6 +791,9 @@ fn create_gpu_texture(
         linear_view,
         sampler,
         bind_group,
+        width,
+        height,
+        byte_len: (width as u64) * (height as u64) * 4,
     })
 }
 
@@ -721,6 +839,55 @@ fn create_material_texture_bind_group(
 struct GpuMesh {
     primitives: Vec<GpuMeshPrimitive>,
     _textures: Vec<GpuTexture>,
+    /// Total uploaded vertices across primitives, for the
+    /// grounded VRAM estimate.
+    vertex_count: u64,
+    /// Total uploaded indices across primitives.
+    index_count: u64,
+    /// Total uploaded texture bytes across the mesh's textures.
+    texture_bytes: u64,
+}
+
+/// One cached sprite texture: the uploaded GPU texture plus the
+/// content fingerprint that invalidates it when the file changes.
+struct CachedSpriteTexture {
+    fingerprint: AssetFingerprint,
+    texture: Arc<GpuTexture>,
+}
+
+/// Grounded GPU memory figures for a scene, read from the
+/// renderer's real caches — the input the profiler's grounded
+/// VRAM estimate is computed from (see `profiler`). Every figure
+/// here is measured from uploaded GPU resources, not assumed:
+/// imported-mesh vertices/indices/textures come from the mesh
+/// cache, sprite textures from the sprite cache, shadow maps
+/// from the active casters. The result is still labelled a
+/// *grounded estimate*, not a measured allocation, because wgpu
+/// exposes no GPU-allocated-bytes counter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SceneGpuStats {
+    /// Uploaded imported-mesh vertex bytes (vertices × 32) for
+    /// the scene's cached model assets.
+    pub mesh_vertex_bytes: u64,
+    /// Uploaded imported-mesh index bytes (indices × 4).
+    pub mesh_index_bytes: u64,
+    /// Uploaded imported-mesh texture bytes.
+    pub mesh_texture_bytes: u64,
+    /// Uploaded sprite texture bytes (real PNG dimensions).
+    pub sprite_texture_bytes: u64,
+    /// Number of distinct sprite textures in the cache for this scene.
+    pub sprite_texture_count: usize,
+    /// Shadow-map bytes for the active casters this frame:
+    /// 1024×1024×4 per directional map, 6 × 1024×1024×4 per
+    /// omni (cube) map.
+    pub shadow_map_bytes: u64,
+    /// Model3d/Box3d objects whose asset was NOT in the mesh
+    /// cache (fallback cubes) — the profiler must still assume
+    /// geometry for these, and this count says how many.
+    pub uncached_model_objects: usize,
+    /// Sprite2d objects whose PNG was missing/undecodable and
+    /// fell back to the hash colour (no texture uploaded).
+    pub untextured_sprite_objects: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -930,6 +1097,56 @@ const INSTANCE_ATTRIBUTES: &[wgpu::VertexAttribute] = &[
     },
 ];
 
+/// The velocity pass's per-instance attributes: only the current
+/// model matrix (offsets 0..64) and the previous frame's (offsets
+/// 160..224), read from the SAME interleaved instance buffer as
+/// the colour pass. The colour pass's attributes already fill all
+/// 16 vertex locations (0..15), so the previous model cannot live
+/// there — the velocity pass replays the geometry with this
+/// 8-location layout instead (position at location 0 + these 8).
+const VELOCITY_INSTANCE_ATTRIBUTES: &[wgpu::VertexAttribute] = &[
+    wgpu::VertexAttribute {
+        offset: 0,
+        shader_location: 1,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 16,
+        shader_location: 2,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 32,
+        shader_location: 3,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 48,
+        shader_location: 4,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 160,
+        shader_location: 5,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 176,
+        shader_location: 6,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 192,
+        shader_location: 7,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 208,
+        shader_location: 8,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+];
+
 /// The vertex buffer layouts for the scene shader (per-vertex +
 /// per-instance). One function so both `Renderer::new` and the
 /// surface-format pipeline rebuild use the identical layouts.
@@ -948,6 +1165,32 @@ fn vertex_buffer_layouts() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
     ]
 }
 
+/// The velocity pass's vertex buffer layouts: position only for
+/// the per-vertex buffer (the velocity shader needs nothing else
+/// from it) and the model/previous-model pair for the instance
+/// buffer — same buffers, same strides as the colour pass, fewer
+/// attributes. One function so `Renderer::new` builds the one
+/// velocity pipeline set (its only target is [`VELOCITY_FORMAT`],
+/// so it never depends on the colour format).
+fn velocity_vertex_buffer_layouts() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
+    [
+        Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x3,
+            }],
+        }),
+        Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Instance>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: VELOCITY_INSTANCE_ATTRIBUTES,
+        }),
+    ]
+}
+
 /// One colour-target pipeline per draw kind (quad / cube / overlay).
 /// The headless path uses the `Rgba8UnormSrgb` set; a surface whose
 /// format differs gets its own set (see
@@ -959,6 +1202,20 @@ struct ColorPipelines {
     overlay: wgpu::RenderPipeline,
 }
 
+/// The motion-vector pipelines: one per draw kind that replays
+/// scene geometry (quad / cube / mesh blend — the overlay has no
+/// motion vector). Same shader and bind-group layout as the
+/// colour pipelines, but `vs_velocity`/`fs_velocity` and a single
+/// [`VELOCITY_FORMAT`] target; depth-tested against the scene
+/// depth, depth write off. Built once in [`Renderer::new`]: the
+/// only target is the velocity format, so no per-colour-format
+/// set is ever needed.
+struct VelocityPipelines {
+    quad: wgpu::RenderPipeline,
+    cube: wgpu::RenderPipeline,
+    mesh_blend: wgpu::RenderPipeline,
+}
+
 struct VideoPipelines {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
@@ -967,7 +1224,10 @@ struct VideoPipelines {
 /// Build one colour pipeline for `format` (same shader, same layout,
 /// same vertex buffers; only the colour-target format and the depth
 /// test differ). Used by [`Renderer::new`] (headless format) and by
-/// [`Renderer::create_presenter`] (surface format).
+/// [`Renderer::create_presenter`] (surface format). The fragment
+/// stage is always `fs_main` (colour only): motion vectors are
+/// written by the separate velocity pass
+/// (`vs_velocity`/`fs_velocity`), not as a second colour target.
 #[allow(clippy::too_many_arguments)]
 fn make_color_pipeline(
     device: &wgpu::Device,
@@ -980,6 +1240,12 @@ fn make_color_pipeline(
     depth_write_enabled: bool,
     format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
+    let targets: Vec<Option<wgpu::ColorTargetState>> =
+        vec![Some(wgpu::ColorTargetState {
+            format,
+            blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
@@ -992,11 +1258,7 @@ fn make_color_pipeline(
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &targets,
             compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState {
@@ -1019,6 +1281,67 @@ fn make_color_pipeline(
         } else {
             None
         },
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Build one motion-vector pipeline: same shader and bind-group
+/// layout as the colour pipelines, but `vs_velocity`/
+/// `fs_velocity` and a single [`VELOCITY_FORMAT`] target, no
+/// blending, depth-tested against the scene depth with depth
+/// write off (the colour pass just wrote it). The vertex buffers
+/// are the velocity layouts — position only + model/previous-model
+/// — reading the same buffers the colour pass binds.
+fn make_velocity_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    vertex_buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    label: &str,
+    blend: bool,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_velocity"),
+            buffers: vertex_buffers,
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_velocity"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: VELOCITY_FORMAT,
+                blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth24Plus,
+            depth_write_enabled: Some(false),
+            // LessEqual, not Less: the velocity pass replays the
+            // identical geometry the colour pass just drew, so its
+            // fragments sit at exactly the stored depth — Less
+            // would reject every one of them and the velocity
+            // texture would stay cleared.
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
@@ -1329,6 +1652,26 @@ impl SceneRenderCamera {
 
 /// Headless wgpu renderer: renders a [`Scene`] to offscreen RGBA pixels.
 pub struct Renderer {
+    /// Live DLSS session (NGX initialised + DLSS-G feature
+    /// created), if DLSS is active. Declared FIRST so it drops
+    /// before the wgpu device below (Rust drops fields in
+    /// declaration order): the session's command pool + fence
+    /// must be destroyed while the `VkDevice` is still alive.
+    /// Non-wasm only — NGX has no wasm runtime.
+    #[cfg(not(target_family = "wasm"))]
+    dlss_session: Mutex<Option<DlssSession>>,
+    /// Last DLSS activation / evaluate error, if any — the clear,
+    /// step-naming message the editor and MCP surface to the
+    /// user (see [`Renderer::dlss_error`]).
+    #[cfg(not(target_family = "wasm"))]
+    dlss_error: Mutex<Option<String>>,
+    /// `(requested mode, width, height)` of the last failed DLSS
+    /// activation. [`Renderer::resolve_frame_gen`] does not retry
+    /// an activation with the same key — the failure is sticky
+    /// until the mode or the size changes (or the user
+    /// re-selects the mode, which clears it).
+    #[cfg(not(target_family = "wasm"))]
+    dlss_failed_key: Mutex<Option<(FrameGenMode, u32, u32)>>,
     /// Kept alive: the surface a [`Presenter`] wraps borrows its
     /// validity from this instance (dropping the instance would
     /// destroy the surface), and surface creation needs it.
@@ -1342,18 +1685,51 @@ pub struct Renderer {
     features: wgpu::Features,
     /// Frame-gen capability detected from the adapter info.
     frame_gen_caps: FrameGenCapability,
+    /// What the construction-time FSR probe found on this device
+    /// (see [`frame_gen::probe_fsr_support`]): `pipeline_ready`
+    /// is `true` exactly when every chain pass could be created
+    /// as a shader module on the actual device. `fsr_supported`
+    /// in [`Self::frame_gen_caps`] mirrors it.
+    fsr_support: FsrSupport,
+    /// DLSS NGX runtime probe for this adapter (probed once at
+    /// construction; see [`dlss::probe_dlss`]). Always
+    /// `NoNvidiaGpu` on this VM. `LibraryLoaded` means the runtime
+    /// is present — it does NOT mean frame generation runs.
+    dlss_status: DlssStatus,
     /// Draw commands recorded by the most recent rendered frame, including
     /// a fullscreen video pass when one was requested.
     last_draw_calls: AtomicU32,
     /// Colour pipelines for the headless format
     /// (`Rgba8UnormSrgb`) — used by `render_to_image`.
     headless_pipelines: ColorPipelines,
+    /// Motion-vector pipelines (one set only — their target is
+    /// always [`VELOCITY_FORMAT`]).
+    velocity_pipelines: VelocityPipelines,
     /// Depth-only pipeline for the tier-1 directional shadow map.
     shadow_pipeline: wgpu::RenderPipeline,
     quad_vertices: wgpu::Buffer,
     cube_vertices: wgpu::Buffer,
     /// Uploaded imported geometry, keyed by the scene object's asset path.
     mesh_cache: Mutex<HashMap<String, CachedGpuMesh>>,
+    /// Uploaded sprite (PNG) textures, keyed by the sprite's asset
+    /// path. Invalidated by content fingerprint on re-read.
+    sprite_cache: Mutex<HashMap<String, CachedSpriteTexture>>,
+    /// Lazily-built generic frame-interpolation compute pipeline
+    /// + its bind group layout (see `interpolate_frames_gpu`).
+    interp_pipeline: Mutex<Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>>,
+    /// Lazily-built REAL FSR 3 optical-flow prepare-luma compute
+    /// pipeline + its bind group layout (see
+    /// `fsr_optical_flow_prepare_luma`). The module is the vendored
+    /// AMD shader (`vendor/fidelityfx/spv/`), not the generic
+    /// interpolation shader above.
+    fsr_prepare_luma_pipeline: Mutex<Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>>,
+    /// Frame-generation input state: previous-frame history,
+    /// explicit exposure / jitter settings, and the latest
+    /// produced snapshot (see [`FrameGenHistory`]).
+    frame_gen: Mutex<FrameGenHistory>,
+    /// Lazily-built depth-extract compute pipeline + its bind
+    /// group layout (see [`frame_gen::DEPTH_EXTRACT_SHADER`]).
+    depth_extract_pipeline: Mutex<Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>>,
     /// Scene bind group layout (bindings 0–3: lighting uniforms,
     /// shadow uniforms, shadow map texture, comparison sampler).
     bind_group_layout: wgpu::BindGroupLayout,
@@ -1379,7 +1755,263 @@ pub struct Renderer {
     video_pipelines: Mutex<HashMap<wgpu::TextureFormat, VideoPipelines>>,
 }
 
+/// Frame-generation input state, kept behind a mutex on the
+/// renderer: the previous frame's history (view-projection,
+/// per-object model matrices, depth texture), the explicit
+/// exposure / jitter settings, and the latest snapshot handed to
+/// consumers (see [`frame_gen::FrameGenInputs`]).
+struct FrameGenHistory {
+    /// Index of the next frame to render (0-based).
+    frame_index: u64,
+    /// Previous frame's (jittered) view-projection matrix.
+    prev_view_proj: Option<Mat4>,
+    /// Previous frame's model matrix per drawn object id
+    /// (scene objects + light gizmos, keyed by object id).
+    prev_models: HashMap<String, Mat4>,
+    /// Previous frame's extracted depth texture
+    /// ([`frame_gen::DEPTH_FORMAT`]) and the size it was
+    /// rendered at.
+    prev_depth: Option<wgpu::Texture>,
+    prev_depth_size: (u32, u32),
+    /// Explicit exposure / pre-exposure uniform (default 1.0).
+    exposure: f32,
+    /// Whether sub-pixel camera jitter is applied (default off).
+    jitter_enabled: bool,
+    /// Game-loop frame-time override, when set.
+    frame_time_override: Option<f32>,
+    /// When the previous render began, for the measured frame time.
+    last_render: Option<Instant>,
+    /// Latest produced inputs, if any render has completed.
+    latest: Option<FrameGenInputs>,
+}
+
+impl Default for FrameGenHistory {
+    fn default() -> Self {
+        Self {
+            frame_index: 0,
+            prev_view_proj: None,
+            prev_models: HashMap::new(),
+            prev_depth: None,
+            prev_depth_size: (0, 0),
+            exposure: 1.0,
+            jitter_enabled: false,
+            frame_time_override: None,
+            last_render: None,
+            latest: None,
+        }
+    }
+}
+
+/// One frame's frame-gen context: what `encode_scene_frame` needs
+/// to write the velocity target (previous view-projection +
+/// previous model matrices + exposure + jitter) and what
+/// `frame_gen_finish` needs to snapshot the inputs (frame index,
+/// frame time, camera planes). Built by `frame_gen_begin` from
+/// the history at the start of a render; consumed by
+/// `frame_gen_finish` after the encoder work is recorded.
+struct FrameGenFrame {
+    frame_index: u64,
+    /// Jitter applied to this frame, in pixels (`[0, 0]` when off).
+    jitter: [f32; 2],
+    /// This frame's (jittered) view-projection.
+    view_proj: Mat4,
+    /// This frame's view-projection WITHOUT jitter (for the
+    /// snapshot's `view_proj` — DLSS wants the unjittered matrix).
+    view_proj_unjittered: Mat4,
+    /// Previous frame's (jittered) view-projection; this frame's
+    /// when there is no previous frame, so the velocity is zero.
+    prev_view_proj: Mat4,
+    /// Previous frame's model matrices by object id.
+    prev_models: HashMap<String, Mat4>,
+    exposure: f32,
+    frame_time_seconds: f32,
+    camera_near: f32,
+    camera_far: f32,
+    vertical_fov_degrees: Option<f32>,
+}
+
+impl FrameGenFrame {
+    /// A context with no history: previous view-projection and
+    /// previous models equal the current ones, so the velocity is
+    /// exactly zero. Used by the stereo path, which renders eyes
+    /// without frame-gen history (and never snapshots inputs, so
+    /// the frame-time / camera values here are never exposed).
+    fn neutral(view_proj: Mat4) -> Self {
+        Self {
+            frame_index: 0,
+            jitter: [0.0, 0.0],
+            view_proj,
+            view_proj_unjittered: view_proj,
+            prev_view_proj: view_proj,
+            prev_models: HashMap::new(),
+            exposure: 1.0,
+            frame_time_seconds: 1.0 / 60.0,
+            camera_near: 0.1,
+            camera_far: 100.0,
+            vertical_fov_degrees: None,
+        }
+    }
+}
+
+/// What `encode_scene_frame` recorded: the draw-call count plus
+/// the model matrix of every drawn object (by object id), for the
+/// next frame's velocity history.
+struct EncodedSceneFrame {
+    draw_calls: u32,
+    models: Vec<(String, Mat4)>,
+}
+
+/// Previous model matrix for one drawn object: last frame's, or
+/// the current one when the object is new / there is no previous
+/// frame — so new objects have exactly zero velocity.
+fn prev_model_for(prev_models: &HashMap<String, Mat4>, id: &str, current: Mat4) -> [f32; 16] {
+    prev_models.get(id).map(|m| m.0).unwrap_or(current.0)
+}
+
+/// Activation-aware frame-gen resolution, from
+/// [`Renderer::resolve_frame_gen`]: the scene's requested mode,
+/// the mode actually in effect after the DLSS activation attempt
+/// (and its fallback), and the clear activation error when DLSS
+/// was requested but could not activate. `effective` is `None`
+/// for plain rendering; `dlss_error` is `Some` only when DLSS
+/// was attempted and failed.
+#[derive(Debug, Clone)]
+pub struct FrameGenResolution {
+    pub requested: FrameGenMode,
+    pub effective: Option<FrameGenMode>,
+    pub dlss_error: Option<String>,
+}
+
 impl Renderer {
+    /// Device limits for this renderer: wgpu's defaults, except
+    /// `max_vertex_attributes` is raised to cover the scene
+    /// vertex layout (`VERTEX_ATTRIBUTES` + `INSTANCE_ATTRIBUTES`:
+    /// 6 per-vertex + 10 per-instance = 16, exactly the default
+    /// limit — the previous-frame model matrix lives only in the
+    /// instance buffer, read by the separate velocity pass's own
+    /// layout, so the colour layout never exceeds 16). The
+    /// request is clamped to what the adapter reports —
+    /// requesting more than the adapter supports fails device
+    /// creation outright.
+    fn device_limits_for(adapter: &wgpu::Adapter) -> wgpu::Limits {
+        let mut limits = wgpu::Limits::default();
+        let needed = (VERTEX_ATTRIBUTES.len() + INSTANCE_ATTRIBUTES.len()) as u32;
+        limits.max_vertex_attributes = limits
+            .max_vertex_attributes
+            .max(needed)
+            .min(adapter.limits().max_vertex_attributes);
+        limits
+    }
+
+    /// The FSR 3 features to request from `adapter`: the
+    /// intersection of what the pipeline needs with what the
+    /// adapter advertises. `SUBGROUP` gates the quad/elect
+    /// patched passes, `MEMORY_DECORATION_COHERENT` lets the
+    /// setup pass load unpatched (the patched copy loads without
+    /// it), `PASSTHROUGH_SHADERS` gates the image-atomic
+    /// passthrough passes, and `TEXTURE_ATOMIC` covers the
+    /// storage-image atomics the passthrough shaders execute.
+    /// Anything not advertised is simply not requested — FSR
+    /// then stays off with the reason recorded by the probe
+    /// ([`frame_gen::probe_fsr_support`]), never a crash.
+    fn fsr_wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+        adapter.features()
+            & (wgpu::Features::SUBGROUP
+                | wgpu::Features::MEMORY_DECORATION_COHERENT
+                | wgpu::Features::PASSTHROUGH_SHADERS
+                | wgpu::Features::TEXTURE_ATOMIC)
+    }
+
+    /// Request a device from `adapter`, asking for the
+    /// experimental ray-tracing pipelines feature ONLY when the
+    /// adapter reports it. Requesting it unconditionally would
+    /// fail device creation on hardware without RT; requesting
+    /// nothing at all made `rt_supported()` unable to ever be
+    /// true. The returned features are exactly what was requested.
+    ///
+    /// The FSR 3 features ([`Self::fsr_wanted_features`]) are
+    /// requested alongside, intersected with what the adapter
+    /// advertises — a device without them still creates fine,
+    /// and FSR then stays off with a recorded reason.
+    fn request_device_with_rt(
+        adapter: &wgpu::Adapter,
+    ) -> Result<(wgpu::Device, wgpu::Queue, wgpu::Features)> {
+        // Request the ray-tracing feature only when the adapter
+        // reports it — and, when it does, pass the experimental
+        // token wgpu 30 requires for any `EXPERIMENTAL_*`
+        // feature: without it the device request fails with
+        // "experimental features are not enabled" even on an
+        // adapter that advertises the feature (lavapipe does).
+        // SAFETY: the token only permits requesting the feature;
+        // no ray-tracing pipeline API is ever called (tiers 2-4
+        // are honestly scaffolded, no RT pipeline exists), so no
+        // experimental API surface is exercised.
+        let (mut wanted, experimental) = if adapter
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES)
+        {
+            (wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES, unsafe {
+                wgpu::ExperimentalFeatures::enabled()
+            })
+        } else {
+            (
+                wgpu::Features::empty(),
+                wgpu::ExperimentalFeatures::disabled(),
+            )
+        };
+        wanted |= Self::fsr_wanted_features(adapter);
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("stanbeyond-renderer-device"),
+                required_features: wanted,
+                required_limits: Self::device_limits_for(adapter),
+                experimental_features: experimental,
+                ..Default::default()
+            }))?;
+        Ok((device, queue, wanted))
+    }
+
+    /// Async version of [`Self::request_device_with_rt`] for
+    /// runtimes where `pollster::block_on` cannot drive async
+    /// WebGPU (notably the browser — see `Renderer::new_async`).
+    /// Requests the FSR 3 features alongside, exactly as the
+    /// sync version does.
+    async fn request_device_with_rt_async(
+        adapter: &wgpu::Adapter,
+    ) -> Result<(wgpu::Device, wgpu::Queue, wgpu::Features)> {
+        // Same experimental-token rule as
+        // `request_device_with_rt` (see its comment): wgpu 30
+        // rejects an `EXPERIMENTAL_*` feature request without
+        // the token, even from an adapter that advertises it.
+        let (mut wanted, experimental) = if adapter
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES)
+        {
+            (
+                wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES,
+                // SAFETY: token only; no ray-tracing pipeline
+                // API is ever called.
+                unsafe { wgpu::ExperimentalFeatures::enabled() },
+            )
+        } else {
+            (
+                wgpu::Features::empty(),
+                wgpu::ExperimentalFeatures::disabled(),
+            )
+        };
+        wanted |= Self::fsr_wanted_features(adapter);
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("stanbeyond-renderer-device"),
+                required_features: wanted,
+                required_limits: Self::device_limits_for(adapter),
+                experimental_features: experimental,
+                ..Default::default()
+            })
+            .await?;
+        Ok((device, queue, wanted))
+    }
+
     /// Initialise a headless wgpu device. Tries adapter strategies
     /// in the order from [`preferred_backend_order`] (Vulkan first,
     /// then DX12, then fallback/GL) and returns the first that
@@ -1410,13 +2042,8 @@ impl Renderer {
                     continue;
                 }
             };
-            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("stanbeyond-renderer-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                ..Default::default()
-            })) {
-                Ok((device, queue)) => {
+            match Self::request_device_with_rt(&adapter) {
+                Ok((device, queue, _)) => {
                     found = Some((instance, adapter, device, queue));
                     break;
                 }
@@ -1429,11 +2056,95 @@ impl Renderer {
         let (instance, adapter, device, queue) = found.with_context(|| {
             format!("no wgpu adapter/device available headless; last error: {last_err}")
         })?;
+        Self::from_parts(instance, adapter, device, queue)
+    }
+
+    /// Async version of [`Self::new`]: the same adapter
+    /// strategies, but adapter/device requests are awaited instead
+    /// of driven with `pollster::block_on`. This is the
+    /// wasm32-compatible construction path — `pollster::block_on`
+    /// cannot drive async WebGPU in a browser, so the web export
+    /// awaits this constructor from JS. Identical device
+    /// behaviour on native targets.
+    pub async fn new_async() -> Result<Self> {
+        let strategies = preferred_backend_order();
+        let mut last_err = String::new();
+        let mut found: Option<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue)> = None;
+        for (name, backends, force_fallback) in strategies {
+            let instance = wgpu::Instance::new(backend_instance_descriptor(*backends));
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::default(),
+                    compatible_surface: None,
+                    force_fallback_adapter: *force_fallback,
+                    apply_limit_buckets: false,
+                })
+                .await;
+            let adapter = match adapter {
+                Ok(adapter) => adapter,
+                Err(e) => {
+                    last_err = format!("{name}: {e}");
+                    continue;
+                }
+            };
+            match Self::request_device_with_rt_async(&adapter).await {
+                Ok((device, queue, _)) => {
+                    found = Some((instance, adapter, device, queue));
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("{name}: device request failed: {e}");
+                }
+            }
+        }
+        let (instance, adapter, device, queue) = found.with_context(|| {
+            format!("no wgpu adapter/device available headless; last error: {last_err}")
+        })?;
+        Self::from_parts(instance, adapter, device, queue)
+    }
+
+    /// Build a renderer from wgpu handles the caller already owns
+    /// (instance + adapter + device + queue). The web export uses
+    /// this: it creates its own instance/surface/adapter/device
+    /// against the browser canvas (async, via the browser event
+    /// loop) and hands the handles here so the renderer's surface
+    /// path (`create_presenter` / `render_presented`) draws the
+    /// scene. The caller keeps no obligations after the call —
+    /// the renderer owns the handles from here on.
+    pub fn from_device(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Result<Self> {
+        Self::from_parts(instance, adapter, device, queue)
+    }
+
+    /// Build the renderer's pipelines, caches and state from an
+    /// already-open wgpu instance/adapter/device/queue. Shared
+    /// by [`Self::new`], [`Self::new_async`] and
+    /// [`Self::from_device`].
+    fn from_parts(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Result<Self> {
         let adapter_info = adapter.get_info();
         // Adapter features drive the lighting-tier resolution (ray
         // tracing) and the frame-gen capability detection.
         let features = adapter.features();
-        let frame_gen_caps = detect_capabilities(&adapter_info);
+        // Construction-time FSR probe (creates every chain pass
+        // as a shader module; see frame_gen::probe_fsr_support)
+        // — its result is stored on the Renderer and feeds the
+        // capability detection.
+        let fsr_support =
+            probe_fsr_support(&device, adapter_info.backend == wgpu::Backend::Vulkan);
+        let frame_gen_caps = detect_capabilities(&adapter_info, &fsr_support);
+        // One NGX probe at construction (dlopen + symbol
+        // resolution only; nothing is retained, nothing is
+        // initialised — no RTX hardware here to initialise on).
+        let dlss_status = probe_dlss(frame_gen_caps.vendor);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("stanbeyond-shader"),
@@ -1441,8 +2152,12 @@ impl Renderer {
         });
 
         // Scene bind group layout: binding 0 = lighting uniforms,
-        // binding 1 = shadow uniforms, binding 2 = shadow map
-        // texture, binding 3 = comparison sampler.
+        // binding 1 = shadow uniforms, binding 2 = directional
+        // shadow map texture, binding 3 = comparison sampler,
+        // binding 4 = omni (point/spot cube) shadow map texture,
+        // binding 5 = its comparison sampler, binding 6 =
+        // frame-gen uniforms (previous view-projection + resolution
+        // + exposure + jitter; see frame_gen::FrameGenUniforms).
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene-bind-group-layout"),
             entries: &[
@@ -1480,6 +2195,32 @@ impl Renderer {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -1594,7 +2335,7 @@ impl Renderer {
                 &vertex_buffers,
                 "quad-pipeline",
                 true,
-                false,
+                true,
                 true,
                 headless_format,
             ),
@@ -1635,6 +2376,37 @@ impl Renderer {
                 false,
                 false,
                 headless_format,
+            ),
+        };
+
+        // The velocity pipelines are built once here: their only
+        // target is VELOCITY_FORMAT, so they never depend on the
+        // colour format and no surface-format set is needed.
+        let velocity_buffers = velocity_vertex_buffer_layouts();
+        let velocity_pipelines = VelocityPipelines {
+            quad: make_velocity_pipeline(
+                &device,
+                &shader,
+                &scene_pipeline_layout,
+                &velocity_buffers,
+                "velocity-quad-pipeline",
+                true,
+            ),
+            cube: make_velocity_pipeline(
+                &device,
+                &shader,
+                &scene_pipeline_layout,
+                &velocity_buffers,
+                "velocity-cube-pipeline",
+                false,
+            ),
+            mesh_blend: make_velocity_pipeline(
+                &device,
+                &shader,
+                &scene_pipeline_layout,
+                &velocity_buffers,
+                "velocity-mesh-blend-pipeline",
+                true,
             ),
         };
 
@@ -1688,6 +2460,12 @@ impl Renderer {
         });
 
         Ok(Self {
+            #[cfg(not(target_family = "wasm"))]
+            dlss_session: Mutex::new(None),
+            #[cfg(not(target_family = "wasm"))]
+            dlss_error: Mutex::new(None),
+            #[cfg(not(target_family = "wasm"))]
+            dlss_failed_key: Mutex::new(None),
             instance,
             adapter,
             device,
@@ -1695,12 +2473,20 @@ impl Renderer {
             adapter_info,
             features,
             frame_gen_caps,
+            fsr_support,
+            dlss_status,
             last_draw_calls: AtomicU32::new(0),
             headless_pipelines,
+            velocity_pipelines,
             shadow_pipeline,
             quad_vertices,
             cube_vertices,
             mesh_cache: Mutex::new(HashMap::new()),
+            sprite_cache: Mutex::new(HashMap::new()),
+            interp_pipeline: Mutex::new(None),
+            fsr_prepare_luma_pipeline: Mutex::new(None),
+            frame_gen: Mutex::new(FrameGenHistory::default()),
+            depth_extract_pipeline: Mutex::new(None),
             bind_group_layout,
             texture_bind_group_layout,
             white_texture,
@@ -1751,17 +2537,1511 @@ impl Renderer {
     }
 
     /// The frame-generation capability detected from the adapter
-    /// info (vendor real; `fsr_supported`/`dlss_supported` false
-    /// in v0.1 — see [`frame_gen`]).
+    /// info (vendor real; `fsr_supported` true exactly when the
+    /// construction-time probe could create every FSR chain pass
+    /// on the device, `dlss_supported` true on desktop
+    /// Windows/Linux x86_64 — "plumbing complete and selectable",
+    /// not a hardware claim; see [`frame_gen`]).
     pub fn frame_gen_capabilities(&self) -> FrameGenCapability {
         self.frame_gen_caps
     }
 
+    /// What the construction-time FSR probe found on this device
+    /// (see [`frame_gen::probe_fsr_support`]): whether the full
+    /// pipeline is loadable (`pipeline_ready`), which features
+    /// the device granted, and — when it is not ready — the exact
+    /// reasons in `unavailable_reasons`. The editor surfaces
+    /// these reasons instead of a bare "unsupported".
+    pub fn fsr_support(&self) -> &FsrSupport {
+        &self.fsr_support
+    }
+
     /// The frame-gen mode actually in effect for this scene
     /// (`Scene.frame_gen` resolved against the detected capability).
-    /// `None` = plain rendering. Always `None` in v0.1.
+    /// `None` = plain rendering. This is the PURE capability
+    /// resolver — it does not activate anything and never fails.
+    /// Use [`Renderer::resolve_frame_gen`] for the
+    /// activation-aware resolution (DLSS attempts activation and
+    /// falls back with a clear error on failure).
     pub fn effective_frame_gen(&self, scene: &Scene) -> Option<FrameGenMode> {
         FrameGenState::new(scene.frame_gen, self.frame_gen_caps).effective()
+    }
+
+    /// The DLSS NGX runtime probe for this adapter (see
+    /// [`dlss::DlssStatus`]). `NoNvidiaGpu` on this VM; on an
+    /// NVIDIA machine it reports whether the vendored NGX
+    /// DLSS-G runtime could be loaded. `LibraryLoaded` means the
+    /// runtime is present — frame generation activates when DLSS
+    /// is selected, via [`Renderer::resolve_frame_gen`].
+    pub fn dlss_status(&self) -> DlssStatus {
+        self.dlss_status
+    }
+
+    /// Capability-aware frame-gen dropdown options for the
+    /// editor: one entry per [`FrameGenMode`] with an honest
+    /// label and a `supported` flag. FSR is supported exactly
+    /// when the construction-time probe found the full pipeline
+    /// loadable on this adapter ([`Renderer::fsr_support`]) and
+    /// must be shown disabled otherwise — never as a working
+    /// mode where it cannot run. DLSS is selectable wherever the
+    /// capability says so; the note carries the real NGX probe
+    /// status ([`Renderer::dlss_status`]) and the activation-time
+    /// fallback. The last activation error, if any, is in
+    /// [`Renderer::dlss_error`].
+    pub fn frame_gen_options(&self) -> Vec<FrameGenOption> {
+        frame_gen_options(self.frame_gen_caps, self.dlss_status)
+    }
+
+    /// The raw Vulkan host the NGX session needs: the handles
+    /// out of [`Renderer::vulkan_handles`] plus the raw queue
+    /// the dedicated NGX command buffers submit on. `None`
+    /// when the renderer is not on the Vulkan backend (or on
+    /// wasm) — activation then fails as
+    /// [`DlssError::NotVulkanBackend`] instead of receiving
+    /// bogus handles.
+    #[cfg(not(target_family = "wasm"))]
+    fn dlss_host(&self) -> Option<DlssHost> {
+        let handles = self.vulkan_handles()?;
+        // SAFETY: `as_hal` only hands out a reference to the HAL
+        // device this renderer owns; `raw_queue` copies the
+        // queue handle value out — nothing is moved or freed.
+        let hal_device = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+        Some(DlssHost {
+            handles,
+            queue: hal_device.raw_queue(),
+        })
+    }
+
+    /// Activate DLSS at `width` x `height` (backbuffer format
+    /// as a raw `VkFormat` value — 43 = `R8G8B8A8_SRGB`, the
+    /// headless colour format). Runs the whole state machine —
+    /// core load → NGX init → requirements → parameters →
+    /// feature creation — via [`DlssSession::activate`]. On
+    /// success the session is stored and any recorded error is
+    /// cleared. On ANY failure the error (naming the step and
+    /// the reason) is recorded in [`Renderer::dlss_error`], the
+    /// failed key is set so
+    /// [`Renderer::resolve_frame_gen`] does not retry it, and
+    /// the failure is returned — never a panic, never a silent
+    /// pretend-DLSS. An existing session at a different size is
+    /// deactivated first.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn dlss_activate(
+        &self,
+        width: u32,
+        height: u32,
+        backbuffer_format_vk: u32,
+    ) -> Result<(), String> {
+        let host = self.dlss_host().ok_or_else(|| {
+            let e = DlssError::NotVulkanBackend.to_string();
+            self.record_dlss_error(&e);
+            e
+        })?;
+        // SAFETY: `as_hal` only hands out a reference to the HAL
+        // device this renderer owns; the session clones the
+        // `ash::Device` (function pointers + handle, no
+        // ownership) and must drop before the renderer does.
+        let hal_device = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }
+            .ok_or_else(|| {
+                let e = DlssError::NotVulkanBackend.to_string();
+                self.record_dlss_error(&e);
+                e
+            })?;
+        let raw_device = hal_device.raw_device();
+        self.dlss_deactivate();
+        match DlssSession::activate(
+            &host,
+            raw_device,
+            &ngx_data_path(),
+            width,
+            height,
+            backbuffer_format_vk,
+        ) {
+            Ok(session) => {
+                *self
+                    .dlss_session
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
+                *self
+                    .dlss_error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                *self
+                    .dlss_failed_key
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                Ok(())
+            }
+            Err(e) => {
+                let message = e.to_string();
+                self.record_dlss_error(&message);
+                Err(message)
+            }
+        }
+    }
+
+    /// Record a DLSS error message (and leave the failed key
+    /// for the caller to set — `dlss_activate` sets it from the
+    /// attempted mode/size; `dlss_evaluate` does not touch it,
+    /// since a failed frame is not a failed activation).
+    #[cfg(not(target_family = "wasm"))]
+    fn record_dlss_error(&self, message: &str) {
+        *self
+            .dlss_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message.to_string());
+    }
+
+    /// Deactivate DLSS: tear the session down (release feature
+    /// → destroy parameters → NGX shutdown) and clear the
+    /// recorded error and the failed key, so a later
+    /// re-selection retries activation fresh. A no-op when no
+    /// session is active.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn dlss_deactivate(&self) {
+        let session = self
+            .dlss_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(session) = session {
+            session.deactivate();
+        }
+        *self
+            .dlss_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .dlss_failed_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// True when a DLSS session is live (NGX initialised +
+    /// feature created). This is the "DLSS is running" signal —
+    /// never the probe, never the capability flag.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn dlss_active(&self) -> bool {
+        self.dlss_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|session| session.is_ready())
+    }
+
+    /// True when a DLSS session is live at exactly this size.
+    #[cfg(not(target_family = "wasm"))]
+    fn dlss_active_for(&self, width: u32, height: u32) -> bool {
+        self.dlss_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|session| session.is_ready() && session.matches_size(width, height))
+    }
+
+    /// The last DLSS activation / evaluate error, if any — the
+    /// clear, step-naming message the editor and MCP surface to
+    /// the user. `None` when DLSS is active or was never
+    /// attempted (or when the mode was switched away, which
+    /// clears it).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn dlss_error(&self) -> Option<String> {
+        self.dlss_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// No DLSS runtime exists on wasm — never active, never an
+    /// error.
+    #[cfg(target_family = "wasm")]
+    pub fn dlss_active(&self) -> bool {
+        false
+    }
+
+    /// No DLSS runtime exists on wasm — never an error.
+    #[cfg(target_family = "wasm")]
+    pub fn dlss_error(&self) -> Option<String> {
+        None
+    }
+
+    /// Evaluate one rendered frame through DLSS: the per-frame
+    /// call site for the active session. `inputs` is the
+    /// frame's [`DlssFrameInputs`] (built by
+    /// [`FrameGenInputs::to_dlss_inputs`]); the caller must
+    /// keep the backing textures/views alive for the call.
+    /// On success the interpolated frame is in the output the
+    /// inputs named. On failure the error is recorded in
+    /// [`Renderer::dlss_error`] and returned; a
+    /// `FeatureNotFound` / `NotInitialized` result also drops
+    /// the session (the feature is gone — only re-activation
+    /// brings it back), any other failure keeps the session
+    /// for retry and the caller presents the real frame.
+    /// `Err` without a session means DLSS is not active — call
+    /// [`Renderer::resolve_frame_gen`] first.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn dlss_evaluate(&self, inputs: &DlssFrameInputs) -> Result<(), String> {
+        let mut guard = self
+            .dlss_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(session) = guard.as_mut() else {
+            return Err(DlssError::NotActive.to_string());
+        };
+        match session.evaluate(inputs) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let message = e.to_string();
+                let feature_gone = matches!(
+                    e,
+                    DlssError::EvaluateFailed(code)
+                        if code == dlss::NGX_FAIL_FEATURE_NOT_FOUND
+                            || code == dlss::NGX_FAIL_NOT_INITIALIZED
+                );
+                if feature_gone {
+                    // Drop the dead session (its Drop tears NGX
+                    // down); the next resolve re-activates.
+                    let session = guard.take().expect("session was Some");
+                    drop(guard);
+                    session.deactivate();
+                } else {
+                    drop(guard);
+                }
+                self.record_dlss_error(&message);
+                Err(message)
+            }
+        }
+    }
+
+    /// Activation-aware frame-gen resolution for this scene at
+    /// `width` x `height`: the pure capability resolution, plus
+    /// the DLSS activation attempt and its fallback.
+    ///
+    /// * Requested DLSS (forced, or Auto resolving to it):
+    ///   activate when no session is live at this size (a
+    ///   failed activation with the same mode + size is NOT
+    ///   retried — the recorded error is returned instead).
+    ///   Success → `effective` is `Dlss`. Failure → the clear
+    ///   error is in `dlss_error`, and `effective` falls back
+    ///   to FSR when the mode is Auto and FSR is proven, else
+    ///   `None` (plain rendering).
+    /// * Anything else: the pure resolution, and any live DLSS
+    ///   session is deactivated (the mode was switched away).
+    ///
+    /// `backbuffer_format_vk` is the headless colour format
+    /// (43 = `R8G8B8A8_SRGB`); a create-time format mismatch
+    /// surfaces as a clear NGX error, never a silent fallback
+    /// to a wrong format.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn resolve_frame_gen(
+        &self,
+        scene: &Scene,
+        width: u32,
+        height: u32,
+    ) -> FrameGenResolution {
+        use engine_core::frame_gen_for_mode;
+        let requested = scene.frame_gen;
+        let resolved = frame_gen_for_mode(requested, self.frame_gen_caps);
+        match resolved {
+            Some(FrameGenMode::Dlss) => {
+                if self.dlss_active_for(width, height) {
+                    return FrameGenResolution {
+                        requested,
+                        effective: Some(FrameGenMode::Dlss),
+                        dlss_error: None,
+                    };
+                }
+                let failed_key = self
+                    .dlss_failed_key
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *failed_key == Some((requested, width, height)) {
+                    return FrameGenResolution {
+                        requested,
+                        effective: if requested == FrameGenMode::Auto
+                            && self.frame_gen_caps.fsr_supported
+                        {
+                            Some(FrameGenMode::Fsr)
+                        } else {
+                            None
+                        },
+                        dlss_error: self.dlss_error(),
+                    };
+                }
+                drop(failed_key);
+                // 43 = VK_FORMAT_R8G8B8A8_SRGB, the headless
+                // colour format (see `DlssSession::activate`).
+                match self.dlss_activate(width, height, 43) {
+                    Ok(()) => FrameGenResolution {
+                        requested,
+                        effective: Some(FrameGenMode::Dlss),
+                        dlss_error: None,
+                    },
+                    Err(message) => {
+                        *self
+                            .dlss_failed_key
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some((requested, width, height));
+                        FrameGenResolution {
+                            requested,
+                            effective: if requested == FrameGenMode::Auto
+                                && self.frame_gen_caps.fsr_supported
+                            {
+                                Some(FrameGenMode::Fsr)
+                            } else {
+                                None
+                            },
+                            dlss_error: Some(message),
+                        }
+                    }
+                }
+            }
+            other => {
+                self.dlss_deactivate();
+                FrameGenResolution {
+                    requested,
+                    effective: other,
+                    dlss_error: None,
+                }
+            }
+        }
+    }
+
+    /// Activation-aware frame-gen resolution on wasm: no NGX
+    /// runtime exists, so this is the pure capability
+    /// resolution (always `None` — `dlss_supported` is false
+    /// off desktop x86_64).
+    #[cfg(target_family = "wasm")]
+    pub fn resolve_frame_gen(
+        &self,
+        scene: &Scene,
+        _width: u32,
+        _height: u32,
+    ) -> FrameGenResolution {
+        use engine_core::frame_gen_for_mode;
+        FrameGenResolution {
+            requested: scene.frame_gen,
+            effective: frame_gen_for_mode(scene.frame_gen, self.frame_gen_caps),
+            dlss_error: None,
+        }
+    }
+
+    /// The latest frame-generation inputs, produced by the most
+    /// recent render ([`FrameGenInputs`]: motion vectors, current
+    /// + previous depth, HUD-less colour, exposure, jitter, frame
+    /// time). `None` until the first render completes. The
+    /// textures are handles to GPU resources owned by the
+    /// renderer; their contents are produced by the work the
+    /// render submitted, in queue order — a consumer that samples
+    /// them must run after that submission (same queue, or a
+    /// later submission), as the DLSS/FSR passes do.
+    pub fn frame_gen_inputs(&self) -> Option<FrameGenInputs> {
+        self.frame_gen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .latest
+            .clone()
+    }
+
+    /// The explicit exposure / pre-exposure value (default 1.0).
+    /// The engine has no exposure concept, so this is a chosen
+    /// uniform, never a measured value — see [`FrameGenInputs`].
+    pub fn exposure(&self) -> f32 {
+        self.frame_gen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .exposure
+    }
+
+    /// Set the exposure / pre-exposure value the next render
+    /// reports in [`FrameGenInputs::exposure`] and uploads to the
+    /// frame-gen uniforms. Non-finite or non-positive values are
+    /// ignored (the previous value stays); values are clamped to
+    /// `[1e-4, 1e4]`.
+    pub fn set_exposure(&self, exposure: f32) {
+        if !exposure.is_finite() || exposure <= 0.0 {
+            return;
+        }
+        self.frame_gen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .exposure = exposure.clamp(1e-4, 1e4);
+    }
+
+    /// Whether sub-pixel camera jitter is applied to renders
+    /// (default off — jitter shifts every rendered pixel by a
+    /// sub-pixel amount, so it stays off unless a DLSS/FSR
+    /// consumer needs it).
+    pub fn jitter_enabled(&self) -> bool {
+        self.frame_gen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .jitter_enabled
+    }
+
+    /// Enable or disable sub-pixel camera jitter. When enabled,
+    /// each render applies the deterministic Halton(2, 3) offset
+    /// for its frame index ([`frame_gen::halton_jitter`]) to the
+    /// projection and reports it in [`FrameGenInputs::jitter`].
+    pub fn set_jitter_enabled(&self, enabled: bool) {
+        self.frame_gen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .jitter_enabled = enabled;
+    }
+
+    /// Override the frame time the next renders report in
+    /// [`FrameGenInputs::frame_time_seconds`] with the game loop's
+    /// own delta (seconds). Non-finite or negative values are
+    /// ignored. The override persists until
+    /// [`Renderer::use_measured_frame_time`] clears it.
+    pub fn set_frame_time_seconds(&self, seconds: f32) {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return;
+        }
+        self.frame_gen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .frame_time_override = Some(seconds);
+    }
+
+    /// Clear the [`Renderer::set_frame_time_seconds`] override:
+    /// frame time goes back to the renderer's own measurement
+    /// (wall time between renders, `1/60` s for the first frame).
+    pub fn use_measured_frame_time(&self) {
+        self.frame_gen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .frame_time_override = None;
+    }
+
+    /// Build one frame's frame-gen context from the history, at
+    /// the start of a render: the jitter for this frame index
+    /// (when enabled), the jittered view-projection, the previous
+    /// frame's view-projection and model matrices, and the frame
+    /// time. Does not advance the frame index — that happens in
+    /// [`Renderer::frame_gen_finish`], so a failed render does
+    /// not consume a frame index.
+    fn frame_gen_begin(
+        &self,
+        camera: &SceneRenderCamera,
+        view_proj: Mat4,
+        width: u32,
+        height: u32,
+    ) -> FrameGenFrame {
+        let mut history = self
+            .frame_gen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        let frame_time_seconds = match history.frame_time_override {
+            Some(seconds) => seconds,
+            None => match history.last_render {
+                // Floor of 1e-4 s: back-to-back renders can measure
+                // a zero interval on a coarse clock, and a zero
+                // frame time is meaningless downstream (DLSS
+                // validation rejects it).
+                Some(previous) => now
+                    .duration_since(previous)
+                    .as_secs_f32()
+                    .max(1e-4),
+                // First frame: the conventional 1/60 s fallback,
+                // documented as such — not a measurement.
+                None => 1.0 / 60.0,
+            },
+        };
+        history.last_render = Some(now);
+        let jitter = if history.jitter_enabled {
+            halton_jitter(history.frame_index)
+        } else {
+            [0.0, 0.0]
+        };
+        let jittered = Mat4(apply_jitter_to_view_proj(view_proj.0, jitter, width, height));
+        let vertical_fov_degrees = match camera.projection {
+            SceneProjection::Perspective {
+                vertical_fov_degrees,
+            } => Some(vertical_fov_degrees),
+            SceneProjection::Orthographic { .. } => None,
+        };
+        FrameGenFrame {
+            frame_index: history.frame_index,
+            jitter,
+            view_proj: jittered,
+            view_proj_unjittered: view_proj,
+            prev_view_proj: history.prev_view_proj.unwrap_or(jittered),
+            prev_models: history.prev_models.clone(),
+            exposure: history.exposure,
+            frame_time_seconds,
+            camera_near: camera.near_plane,
+            camera_far: camera.far_plane,
+            vertical_fov_degrees,
+        }
+    }
+
+    /// Finish one frame's frame-gen inputs: encode the
+    /// depth-extract compute pass (main depth attachment ->
+    /// `R32Float`), then snapshot the inputs and roll the history
+    /// forward (this frame's view-projection and model matrices
+    /// become the next frame's "previous", this frame's depth
+    /// becomes the next frame's previous depth, frame index + 1).
+    /// Must be called with the render's encoder before submit.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_gen_finish(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: FrameGenFrame,
+        models: Vec<(String, Mat4)>,
+        depth_view: &wgpu::TextureView,
+        hudless: &wgpu::Texture,
+        velocity: &wgpu::Texture,
+        colour_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let depth_current = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("frame-gen-depth-current"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let (pipeline, layout) = {
+            let mut cache = self
+                .depth_extract_pipeline
+                .lock()
+                .map_err(|_| anyhow::anyhow!("depth-extract pipeline cache poisoned"))?;
+            match &*cache {
+                Some(cached) => cached.clone(),
+                None => {
+                    let shader =
+                        self.device
+                            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                                label: Some("frame-gen-depth-extract-shader"),
+                                source: wgpu::ShaderSource::Wgsl(
+                                    DEPTH_EXTRACT_SHADER.into(),
+                                ),
+                            });
+                    let layout = self
+                        .device
+                        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some("frame-gen-depth-extract-bind-group-layout"),
+                            entries: &[
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 0,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::Texture {
+                                        sample_type: wgpu::TextureSampleType::Depth,
+                                        view_dimension: wgpu::TextureViewDimension::D2,
+                                        multisampled: false,
+                                    },
+                                    count: None,
+                                },
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 1,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::StorageTexture {
+                                        access: wgpu::StorageTextureAccess::WriteOnly,
+                                        format: DEPTH_FORMAT,
+                                        view_dimension: wgpu::TextureViewDimension::D2,
+                                    },
+                                    count: None,
+                                },
+                            ],
+                        });
+                    let pipeline_layout =
+                        self.device
+                            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                                label: Some("frame-gen-depth-extract-pipeline-layout"),
+                                bind_group_layouts: &[Some(&layout)],
+                                immediate_size: 0,
+                            });
+                    let pipeline =
+                        self.device
+                            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                                label: Some("frame-gen-depth-extract-pipeline"),
+                                layout: Some(&pipeline_layout),
+                                module: &shader,
+                                entry_point: Some("main"),
+                                compilation_options: Default::default(),
+                                cache: None,
+                            });
+                    let built = (pipeline, layout);
+                    *cache = Some(built.clone());
+                    built
+                }
+            }
+        };
+        let depth_current_view =
+            depth_current.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame-gen-depth-extract-bind-group"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&depth_current_view),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("frame-gen-depth-extract-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
+        let mut history = self
+            .frame_gen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Previous depth: last frame's, when it exists at this
+        // size; otherwise the current depth (the "no previous
+        // frame means no motion" convention — same as velocity).
+        let depth_previous = match &history.prev_depth {
+            Some(previous)
+                if history.prev_depth_size == (width, height) =>
+            {
+                previous.clone()
+            }
+            _ => depth_current.clone(),
+        };
+        history.prev_depth = Some(depth_current.clone());
+        history.prev_depth_size = (width, height);
+        history.prev_view_proj = Some(frame.view_proj);
+        history.prev_models = models.into_iter().collect();
+        history.frame_index = frame.frame_index + 1;
+        history.latest = Some(FrameGenInputs {
+            width,
+            height,
+            frame_index: frame.frame_index,
+            velocity: velocity.clone(),
+            depth_current,
+            depth_previous,
+            hudless_colour: hudless.clone(),
+            colour_format,
+            exposure: frame.exposure,
+            jitter: frame.jitter,
+            frame_time_seconds: frame.frame_time_seconds,
+            camera_near: frame.camera_near,
+            camera_far: frame.camera_far,
+            vertical_fov_degrees: frame.vertical_fov_degrees,
+            view_proj: frame.view_proj_unjittered.0,
+            prev_view_proj: frame.prev_view_proj.0,
+        });
+        Ok(())
+    }
+
+    /// Blit one texture onto a colour target with a fullscreen
+    /// triangle (the video pipeline machinery, nearest sampler —
+    /// a 1:1 copy, no filtering). Used to composite the HUD-less
+    /// scene texture onto the presented target before the UI
+    /// overlay pass. Sampling an sRGB texture and writing to an
+    /// sRGB target round-trips through the sRGB transfer
+    /// function; the existing pixel tests pin the result.
+    fn blit_texture(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::Texture,
+        dst_view: &wgpu::TextureView,
+        dst_format: wgpu::TextureFormat,
+    ) -> Result<()> {
+        let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("frame-gen-blit-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let mut cache = self
+            .video_pipelines
+            .lock()
+            .map_err(|_| anyhow::anyhow!("video pipeline cache poisoned"))?;
+        let pipelines = cache
+            .entry(dst_format)
+            .or_insert_with(|| make_video_pipelines(&self.device, dst_format));
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame-gen-blit-bind-group"),
+            layout: &pipelines.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("frame-gen-blit-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipelines.pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+        Ok(())
+    }
+
+    /// Capability-aware RT-quality dropdown options for the
+    /// editor: one entry per [`QualityMode`] with an honest
+    /// label and a `supported` flag. Ray-Traced / Full Path
+    /// Tracing are labelled unsupported in this build (no RT
+    /// pipeline exists yet) and must be shown disabled.
+    pub fn quality_options(&self) -> Vec<QualityOption> {
+        quality_options(self.features)
+    }
+
+    /// True when the generic frame-interpolation compute pass
+    /// can run on this device. It is always true for a wgpu
+    /// device (the pass is a plain compute shader, not an SDK);
+    /// it says nothing about FSR/DLSS, which remain unsupported.
+    pub fn generic_interpolation_supported(&self) -> bool {
+        true
+    }
+
+    /// Generic frame interpolation on the GPU (NOT FSR): blend
+    /// the previous and current RGBA8 frames with factor `alpha`
+    /// (0 = previous, 1 = current) through the compute shader in
+    /// [`frame_gen::INTERP_SHADER`] and return the blended
+    /// RGBA8 frame. Motion-agnostic blending — no optical flow.
+    /// Both frames must be `width * height * 4` bytes.
+    pub fn interpolate_frames_gpu(
+        &self,
+        prev: &[u8],
+        curr: &[u8],
+        width: u32,
+        height: u32,
+        alpha: f32,
+    ) -> Result<Vec<u8>> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .context("interpolation frame dimensions overflow addressable memory")?;
+        if prev.len() != expected || curr.len() != expected {
+            bail!("interpolation frames must each be {expected} bytes for {width}x{height} RGBA8");
+        }
+        if width == 0 || height == 0 {
+            bail!("interpolation frame dimensions must be > 0");
+        }
+        let (pipeline, layout) = {
+            let mut cache = self
+                .interp_pipeline
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = &*cache {
+                (cached.0.clone(), cached.1.clone())
+            } else {
+                let layout =
+                    self.device
+                        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some("interp-bind-group-layout"),
+                            entries: &[
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 0,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::Texture {
+                                        sample_type: wgpu::TextureSampleType::Float {
+                                            filterable: false,
+                                        },
+                                        view_dimension: wgpu::TextureViewDimension::D2,
+                                        multisampled: false,
+                                    },
+                                    count: None,
+                                },
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 1,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::Texture {
+                                        sample_type: wgpu::TextureSampleType::Float {
+                                            filterable: false,
+                                        },
+                                        view_dimension: wgpu::TextureViewDimension::D2,
+                                        multisampled: false,
+                                    },
+                                    count: None,
+                                },
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 2,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::StorageTexture {
+                                        access: wgpu::StorageTextureAccess::WriteOnly,
+                                        format: wgpu::TextureFormat::Rgba8Unorm,
+                                        view_dimension: wgpu::TextureViewDimension::D2,
+                                    },
+                                    count: None,
+                                },
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 3,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::Buffer {
+                                        ty: wgpu::BufferBindingType::Uniform,
+                                        has_dynamic_offset: false,
+                                        min_binding_size: None,
+                                    },
+                                    count: None,
+                                },
+                            ],
+                        });
+                let shader = self
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("generic-interp-shader"),
+                        source: wgpu::ShaderSource::Wgsl(frame_gen::INTERP_SHADER.into()),
+                    });
+                let pipeline_layout =
+                    self.device
+                        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("interp-pipeline-layout"),
+                            bind_group_layouts: &[Some(&layout)],
+                            immediate_size: 0,
+                        });
+                let pipeline =
+                    self.device
+                        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some("generic-interp-pipeline"),
+                            layout: Some(&pipeline_layout),
+                            module: &shader,
+                            entry_point: Some("main"),
+                            compilation_options: Default::default(),
+                            cache: None,
+                        });
+                let pair = (pipeline.clone(), layout.clone());
+                *cache = Some(pair);
+                (pipeline, layout)
+            }
+        };
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        // `write_texture` and `copy_texture_to_buffer` require
+        // bytes_per_row to be a multiple of 256
+        // (`COPY_BYTES_PER_ROW_ALIGNMENT`); a tight row of
+        // `width * 4` bytes is only valid when the width happens
+        // to be a multiple of 64 texels, so rows are padded to
+        // 256 bytes on upload and stripped again on readback.
+        let bytes_per_row_unpadded = width
+            .checked_mul(4)
+            .context("interpolation frame width overflows")?;
+        let padded_bytes_per_row = bytes_per_row_unpadded.div_ceil(256) * 256;
+        let padded_len = padded_bytes_per_row as usize * height as usize;
+        let pad_rows = |data: &[u8]| -> Vec<u8> {
+            let mut padded = vec![0u8; padded_len];
+            for y in 0..height as usize {
+                let src = y * bytes_per_row_unpadded as usize;
+                let dst = y * padded_bytes_per_row as usize;
+                padded[dst..dst + bytes_per_row_unpadded as usize]
+                    .copy_from_slice(&data[src..src + bytes_per_row_unpadded as usize]);
+            }
+            padded
+        };
+        let upload = |label: &str, data: &[u8]| -> wgpu::Texture {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let padded = pad_rows(data);
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &padded,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+                size,
+            );
+            texture
+        };
+        let prev_tex = upload("interp-prev", prev);
+        let curr_tex = upload("interp-curr", curr);
+        let out_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("interp-output"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let params = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("interp-params"),
+                contents: bytemuck::cast_slice(&[alpha.clamp(0.0, 1.0), 0.0, 0.0, 0.0]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("interp-bind-group"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &prev_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        &curr_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        &out_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        });
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("interp-readback"),
+            size: padded_len as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("interp-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("generic-interp-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &out_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            size,
+        );
+        self.queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .context("wgpu device poll failed during interpolation readback")?;
+        rx.recv()
+            .context("interpolation readback callback never fired")?
+            .context("failed to map interpolation readback buffer")?;
+        let mapped = slice.get_mapped_range()?;
+        // Strip the 256-byte row padding: callers get the tight
+        // `width * 4` bytes per row they passed in.
+        let mut data = Vec::with_capacity(expected);
+        for y in 0..height as usize {
+            let start = y * padded_bytes_per_row as usize;
+            data.extend_from_slice(&mapped[start..start + bytes_per_row_unpadded as usize]);
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok(data)
+    }
+
+    /// Run the REAL AMD FSR 3 optical-flow prepare-luma pass
+    /// (`ffx_opticalflow_prepare_luma_pass`, FidelityFX SDK 2.4.0,
+    /// MIT, vendored in `vendor/fidelityfx/spv/`) over one RGBA8
+    /// frame and return one luma value per pixel, row-major.
+    ///
+    /// This is the entry point of FSR 3 optical flow: each thread
+    /// reads a 2x2 block of the current colour frame, computes
+    /// Rec.709 luma (`0.2126R + 0.7152G + 0.0722B`, linear LDR
+    /// transfer function 0), and stores `trunc(luma * 255)` as a
+    /// `uint` into a full-resolution `R32Uint` texture. It was
+    /// the first FSR 3 pass wired end to end, because it was the
+    /// only one whose inputs the renderer already had: the
+    /// current colour frame. The full chain is NOT wired yet —
+    /// the `FsrPipeline` module is not built (see
+    /// [`frame_gen::FSR3_MISSING_INPUTS`]) — but every chain
+    /// pass now loads on a feature-enabled device, so this
+    /// method remains as the single-pass entry point and as the
+    /// chain's first dispatch. It does NOT generate frames on
+    /// its own — it is one stage of the optical-flow chain.
+    ///
+    /// The pass is honestly gated by its inputs, not by a flag:
+    /// it runs whenever it is called (the shader is real and the
+    /// inputs are real), but calling it does not enable FSR frame
+    /// generation — `fsr_supported` stays `false` because the rest
+    /// of the pipeline (motion vectors, depth, exposure, the other
+    /// 12 frame-interpolation passes, swapchain pacing) is missing;
+    /// see [`frame_gen::FSR3_MISSING_INPUTS`].
+    pub fn fsr_optical_flow_prepare_luma(
+        &self,
+        curr: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u32>> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .context("prepare-luma frame dimensions overflow addressable memory")?;
+        if curr.len() != expected {
+            bail!("prepare-luma frame must be {expected} bytes for {width}x{height} RGBA8");
+        }
+        if width == 0 || height == 0 {
+            bail!("prepare-luma frame dimensions must be > 0");
+        }
+        let (pipeline, layout) = {
+            let mut cache = self
+                .fsr_prepare_luma_pipeline
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = &*cache {
+                (cached.0.clone(), cached.1.clone())
+            } else {
+                // Bindings come from the compiled SPIR-V (DXC with
+                // -fvk-b-shift 0 / -fvk-t-shift 100 / -fvk-u-shift 200):
+                // cbOF = 0, r_input_color = 100, rw_optical_flow_input = 200.
+                let layout =
+                    self.device
+                        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some("fsr-prepare-luma-bind-group-layout"),
+                            entries: &[
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: frame_gen::FSR3_PREPARE_LUMA_BIND_CB,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::Buffer {
+                                        ty: wgpu::BufferBindingType::Uniform,
+                                        has_dynamic_offset: false,
+                                        min_binding_size: None,
+                                    },
+                                    count: None,
+                                },
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: frame_gen::FSR3_PREPARE_LUMA_BIND_SRV_COLOR,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::Texture {
+                                        sample_type: wgpu::TextureSampleType::Float {
+                                            filterable: false,
+                                        },
+                                        view_dimension: wgpu::TextureViewDimension::D2,
+                                        multisampled: false,
+                                    },
+                                    count: None,
+                                },
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: frame_gen::FSR3_PREPARE_LUMA_BIND_UAV_LUMA,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::StorageTexture {
+                                        access: wgpu::StorageTextureAccess::ReadWrite,
+                                        format: wgpu::TextureFormat::R32Uint,
+                                        view_dimension: wgpu::TextureViewDimension::D2,
+                                    },
+                                    count: None,
+                                },
+                            ],
+                        });
+                let shader = frame_gen::fsr3_shader_module(
+                    &self.device,
+                    frame_gen::FSR3_PREPARE_LUMA_PASS,
+                )
+                .context("vendored FSR 3 prepare-luma SPIR-V pass is missing")?;
+                let pipeline_layout =
+                    self.device
+                        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("fsr-prepare-luma-pipeline-layout"),
+                            bind_group_layouts: &[Some(&layout)],
+                            immediate_size: 0,
+                        });
+                let pipeline =
+                    self.device
+                        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some("fsr-prepare-luma-pipeline"),
+                            layout: Some(&pipeline_layout),
+                            module: &shader,
+                            entry_point: Some("CS"),
+                            compilation_options: Default::default(),
+                            cache: None,
+                        });
+                let pair = (pipeline.clone(), layout.clone());
+                *cache = Some(pair);
+                (pipeline, layout)
+            }
+        };
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        // Same 256-byte row-padding rule as `interpolate_frames_gpu`.
+        let bytes_per_row_unpadded = width
+            .checked_mul(4)
+            .context("prepare-luma frame width overflows")?;
+        let padded_bytes_per_row = bytes_per_row_unpadded.div_ceil(256) * 256;
+        let padded_len = padded_bytes_per_row as usize * height as usize;
+        let pad_rows = |data: &[u8]| -> Vec<u8> {
+            let mut padded = vec![0u8; padded_len];
+            for y in 0..height as usize {
+                let src = y * bytes_per_row_unpadded as usize;
+                let dst = y * padded_bytes_per_row as usize;
+                padded[dst..dst + bytes_per_row_unpadded as usize]
+                    .copy_from_slice(&data[src..src + bytes_per_row_unpadded as usize]);
+            }
+            padded
+        };
+        let curr_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fsr-prepare-luma-input"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &curr_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pad_rows(curr),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bytes_per_row),
+                rows_per_image: Some(height),
+            },
+            size,
+        );
+        let out_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fsr-prepare-luma-output"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let cb = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("fsr-prepare-luma-cbOF"),
+                contents: &frame_gen::fsr3_prepare_luma_cb(width, height, 0),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fsr-prepare-luma-bind-group"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: frame_gen::FSR3_PREPARE_LUMA_BIND_CB,
+                    resource: cb.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: frame_gen::FSR3_PREPARE_LUMA_BIND_SRV_COLOR,
+                    resource: wgpu::BindingResource::TextureView(
+                        &curr_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: frame_gen::FSR3_PREPARE_LUMA_BIND_UAV_LUMA,
+                    resource: wgpu::BindingResource::TextureView(
+                        &out_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+            ],
+        });
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fsr-prepare-luma-readback"),
+            size: padded_len as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("fsr-prepare-luma-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fsr-prepare-luma-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            // 16x16 threads, each covering a 2x2 block: 32 pixels
+            // per workgroup dimension.
+            let span = frame_gen::FSR3_PREPARE_LUMA_THREAD_GROUP
+                * frame_gen::FSR3_PREPARE_LUMA_PIXELS_PER_THREAD;
+            pass.dispatch_workgroups(width.div_ceil(span), height.div_ceil(span), 1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &out_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            size,
+        );
+        self.queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .context("wgpu device poll failed during prepare-luma readback")?;
+        rx.recv()
+            .context("prepare-luma readback callback never fired")?
+            .context("failed to map prepare-luma readback buffer")?;
+        let mapped = slice.get_mapped_range()?;
+        let mut data = Vec::with_capacity((width as usize) * (height as usize));
+        for y in 0..height as usize {
+            let start = y * padded_bytes_per_row as usize;
+            let row = &mapped[start..start + bytes_per_row_unpadded as usize];
+            data.extend(row.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok(data)
+    }
+
+    /// Grounded GPU memory figures for `scene`, read from this
+    /// renderer's real caches (see [`SceneGpuStats`]). The
+    /// profiler turns these into its grounded VRAM estimate;
+    /// this method is the renderer's side of that seam. Reading
+    /// a sprite PNG from disk happens here (a cache miss uploads
+    /// it, exactly as a frame render would).
+    pub fn gpu_stats_for_scene(&self, scene: &Scene) -> Result<SceneGpuStats> {
+        let mut stats = SceneGpuStats::default();
+        let mut seen_meshes: HashMap<String, Arc<GpuMesh>> = HashMap::new();
+        let mut seen_sprites: HashMap<String, ()> = HashMap::new();
+        for obj in &scene.objects {
+            if !obj.visible {
+                continue;
+            }
+            match obj.kind {
+                ObjectKind::Model3d => {
+                    if let Some(asset) = obj.asset.as_deref() {
+                        let mesh = match seen_meshes.get(asset) {
+                            Some(mesh) => Some(Arc::clone(mesh)),
+                            None => {
+                                let mesh = self.gpu_mesh_for_asset(asset)?;
+                                if let Some(mesh) = &mesh {
+                                    seen_meshes.insert(asset.to_string(), Arc::clone(mesh));
+                                }
+                                mesh
+                            }
+                        };
+                        if let Some(mesh) = mesh {
+                            stats.mesh_vertex_bytes = stats
+                                .mesh_vertex_bytes
+                                .saturating_add(mesh.vertex_count.saturating_mul(32));
+                            stats.mesh_index_bytes = stats
+                                .mesh_index_bytes
+                                .saturating_add(mesh.index_count.saturating_mul(4));
+                            stats.mesh_texture_bytes =
+                                stats.mesh_texture_bytes.saturating_add(mesh.texture_bytes);
+                        } else {
+                            stats.uncached_model_objects += 1;
+                        }
+                    } else {
+                        stats.uncached_model_objects += 1;
+                    }
+                }
+                ObjectKind::Box3d => {
+                    // Fallback cube: 36 vertices, 0 indices
+                    // (non-indexed). Its real cost is counted here,
+                    // so it is NOT an uncached-model object.
+                    stats.mesh_vertex_bytes = stats.mesh_vertex_bytes.saturating_add(36 * 32);
+                }
+                ObjectKind::Sprite2d => {
+                    if let Some(asset) = obj.asset.as_deref() {
+                        if seen_sprites.insert(asset.to_string(), ()).is_some() {
+                            // Already counted for this scene.
+                        } else if let Some(texture) = self.sprite_texture_for_asset(asset)? {
+                            stats.sprite_texture_bytes =
+                                stats.sprite_texture_bytes.saturating_add(texture.byte_len);
+                            stats.sprite_texture_count += 1;
+                        } else {
+                            stats.untextured_sprite_objects += 1;
+                        }
+                    } else {
+                        stats.untextured_sprite_objects += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if shadow_caster(scene).is_some() {
+            stats.shadow_map_bytes = stats
+                .shadow_map_bytes
+                .saturating_add((SHADOW_MAP_SIZE as u64) * (SHADOW_MAP_SIZE as u64) * 4);
+        }
+        if omni_shadow_caster(scene).is_some() {
+            stats.shadow_map_bytes = stats.shadow_map_bytes.saturating_add(
+                6 * (OMNI_SHADOW_MAP_SIZE as u64) * (OMNI_SHADOW_MAP_SIZE as u64) * 4,
+            );
+        }
+        Ok(stats)
+    }
+
+    /// Sprite texture cache contents: `(asset path, width, height,
+    /// bytes)` per cached texture, for diagnostics and tests.
+    pub fn sprite_texture_stats(&self) -> Vec<(String, u32, u32, u64)> {
+        let cache = self
+            .sprite_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out: Vec<(String, u32, u32, u64)> = cache
+            .iter()
+            .map(|(asset, cached)| {
+                (
+                    asset.clone(),
+                    cached.texture.width,
+                    cached.texture.height,
+                    cached.texture.byte_len,
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Load (or fetch from cache) the GPU texture for a sprite
+    /// asset path. Returns `Ok(None)` — never an error — when the
+    /// asset is missing, not a `.png`, or undecodable, so a broken
+    /// sprite asset falls back to the hash colour instead of
+    /// failing the frame. Only PNG is supported in this phase
+    /// (other formats fall back the same way). The cache is
+    /// keyed by path + content fingerprint, so editing the PNG
+    /// outside the engine re-uploads it on the next frame.
+    fn sprite_texture_for_asset(&self, asset: &str) -> Result<Option<Arc<GpuTexture>>> {
+        let is_png = Path::new(asset)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("png"));
+        if !is_png {
+            return Ok(None);
+        }
+        let contents = match std::fs::read(asset) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading sprite asset {asset:?}"));
+            }
+        };
+        let fingerprint = AssetFingerprint::from_contents(&contents, None, &[]);
+        {
+            let cache = self
+                .sprite_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = cache.get(asset) {
+                if cached.fingerprint == fingerprint {
+                    return Ok(Some(Arc::clone(&cached.texture)));
+                }
+            }
+        }
+        let (width, height, rgba8) = match decode_png_rgba8(&contents) {
+            Ok(decoded) => decoded,
+            Err(_) => return Ok(None),
+        };
+        let texture = match create_gpu_texture(
+            &self.device,
+            &self.queue,
+            &self.texture_bind_group_layout,
+            width,
+            height,
+            &rgba8,
+            ImportedSampler::default(),
+        ) {
+            Ok(texture) => Arc::new(texture),
+            Err(_) => return Ok(None),
+        };
+        let mut cache = self
+            .sprite_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert(
+            asset.to_string(),
+            CachedSpriteTexture {
+                fingerprint,
+                texture: Arc::clone(&texture),
+            },
+        );
+        Ok(Some(texture))
     }
 
     fn gpu_mesh_for_asset(&self, asset: &str) -> Result<Option<Arc<GpuMesh>>> {
@@ -1844,6 +4124,8 @@ impl Renderer {
 
     fn upload_imported_model(&self, model: &ImportedModel) -> Result<GpuMesh> {
         let mut primitives = Vec::new();
+        let mut total_vertex_count: u64 = 0;
+        let mut total_index_count: u64 = 0;
         let textures = model
             .textures
             .iter()
@@ -1885,6 +4167,8 @@ impl Renderer {
             }
             let index_count = u32::try_from(primitive.indices.len())
                 .context("imported primitive has more than u32::MAX indices")?;
+            total_vertex_count = total_vertex_count.saturating_add(vertices.len() as u64);
+            total_index_count = total_index_count.saturating_add(primitive.indices.len() as u64);
             let vertex_buffer = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1939,9 +4223,13 @@ impl Renderer {
                 use_normal_map,
             });
         }
+        let texture_bytes = textures.iter().map(|t| t.byte_len).sum();
         Ok(GpuMesh {
             primitives,
             _textures: textures,
+            vertex_count: total_vertex_count,
+            index_count: total_index_count,
+            texture_bytes,
         })
     }
 
@@ -2162,8 +4450,23 @@ impl Renderer {
     }
 
     /// Record the shadow + scene + overlay passes for one frame
-    /// into `encoder`, targeting `target_view` (colour) +
-    /// `depth_view`. Shared by the headless readback path
+    /// into `encoder`. The scene (no HUD) renders into
+    /// `scene_texture`; when `split_hud` is true the scene is
+    /// then blitted onto `present_texture` and the UI overlay
+    /// pass draws on top of that — so `scene_texture` stays
+    /// HUD-less for the frame-gen inputs. When `split_hud` is
+    /// false (the stereo path) the scene renders straight into
+    /// `present_texture` and `scene_texture` is ignored (pass the
+    /// same texture for both). The scene pass also writes the
+    /// motion-vector target (`velocity_view`, always supplied)
+    /// and keeps the depth attachment (`Store`, for the
+    /// depth-extract pass). `frame` carries the jittered
+    /// view-projection and the previous frame's history for the
+    /// velocity computation. Returns the draw-call count plus
+    /// every drawn object's model matrix (by object id), for the
+    /// next frame's history.
+    ///
+    /// Shared by the headless readback path
     /// ([`Renderer::render_to_image_with_overlay`]) and the
     /// surface-present path ([`Renderer::render_presented`]). Both use
     /// this encoder; surface presentation and existing image APIs use the
@@ -2172,10 +4475,14 @@ impl Renderer {
     fn encode_scene_frame(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        target_view: &wgpu::TextureView,
+        scene_texture: &wgpu::Texture,
+        present_texture: &wgpu::Texture,
+        present_format: wgpu::TextureFormat,
+        split_hud: bool,
         depth_view: &wgpu::TextureView,
+        velocity_view: &wgpu::TextureView,
         scene: &Scene,
-        view_proj: Mat4,
+        frame: &FrameGenFrame,
         camera_position: [f32; 3],
         overlay: &[UiRect],
         vector_paths: &[UiPath],
@@ -2185,8 +4492,10 @@ impl Renderer {
         width: u32,
         height: u32,
         pipelines: &ColorPipelines,
-    ) -> Result<u32> {
+    ) -> Result<EncodedSceneFrame> {
         let mut draw_calls = 0;
+        let mut models: Vec<(String, Mat4)> = Vec::new();
+        let view_proj = frame.view_proj;
         let deformed_surface_draw = match deformed_surface {
             Some((surface, object)) if object.visible => {
                 let transform_values = [
@@ -2224,6 +4533,7 @@ impl Renderer {
                     object.scale.y,
                     object.scale.z,
                 );
+                models.push((object.id.clone(), model));
                 let instance = Instance {
                     model: model.0,
                     normal: model.normal_matrix(),
@@ -2240,6 +4550,7 @@ impl Renderer {
                         material_code(object.material.kind),
                     ],
                     render_params: [0.0; 4],
+                    prev_model: prev_model_for(&frame.prev_models, &object.id, model),
                 };
                 let instance_buffer =
                     self.device
@@ -2263,11 +4574,31 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&[uniforms]),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+        // Frame-gen uniforms: previous frame's (jittered)
+        // view-projection + resolution + exposure + jitter, for
+        // the velocity computation (binding 6 of the scene layout).
+        let frame_gen_uniforms = FrameGenUniforms {
+            prev_view_proj: frame.prev_view_proj.0,
+            resolution: [width as f32, height as f32],
+            exposure: frame.exposure,
+            _pad0: 0.0,
+            jitter: frame.jitter,
+            _pad1: [0.0; 2],
+        };
+        let frame_gen_uniform_buffer =
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("frame-gen-uniform"),
+                    contents: bytemuck::cast_slice(&[frame_gen_uniforms]),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
 
-        // Tier-1 shadow map (directional light only): render scene
-        // depth from the light into a 1024x1024 depth texture. When
-        // there is no shadow caster, bind a 1x1 dummy depth texture
-        // and mark the shadow map inactive.
+        // Tier-1 shadow maps: a directional light with `shadows`
+        // on gets a 1024x1024 depth texture, its frustum fitted to
+        // the scene bounds; the first point/spot light with
+        // `shadows` on gets a 6-face cube depth texture. When
+        // there is no caster of a kind, a dummy texture is bound
+        // and the map is marked inactive.
         let shadow_sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -2279,6 +4610,8 @@ impl Renderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
+        let bounds = scene_bounds(scene);
+        let omni_caster = omni_shadow_caster(scene);
         let (shadow_view, shadow_uniforms, shadow_caster_light) = match shadow_caster(scene) {
             Some(caster) => {
                 let shadow_tex = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -2296,10 +4629,16 @@ impl Renderer {
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 });
-                let vp = light_space_matrix(&caster);
+                let vp = light_space_matrix_for_bounds(&caster, &bounds);
+                let uniforms = match &omni_caster {
+                    Some(omni) => {
+                        ShadowUniforms::with_omni(vp, true, omni.light.position, omni.far)
+                    }
+                    None => ShadowUniforms::active(vp),
+                };
                 (
                     shadow_tex.create_view(&wgpu::TextureViewDescriptor::default()),
-                    ShadowUniforms::active(vp),
+                    uniforms,
                     Some(caster),
                 )
             }
@@ -2318,12 +4657,63 @@ impl Renderer {
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 });
+                let uniforms = match &omni_caster {
+                    Some(omni) => ShadowUniforms::with_omni(
+                        Mat4::identity(),
+                        false,
+                        omni.light.position,
+                        omni.far,
+                    ),
+                    None => ShadowUniforms::inactive(),
+                };
                 (
                     dummy.create_view(&wgpu::TextureViewDescriptor::default()),
-                    ShadowUniforms::inactive(),
+                    uniforms,
                     None,
                 )
             }
+        };
+        // Omni (point/spot cube) shadow texture: 6 layers, one
+        // per cube face; the scene bind group samples it as a
+        // cube. A 1x1x6 dummy stands in when there is no caster.
+        let omni_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("omni-shadow-map"),
+            size: wgpu::Extent3d {
+                width: OMNI_SHADOW_MAP_SIZE,
+                height: OMNI_SHADOW_MAP_SIZE,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let omni_dummy_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("omni-shadow-dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let omni_view = if omni_caster.is_some() {
+            omni_tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::Cube),
+                ..Default::default()
+            })
+        } else {
+            omni_dummy_tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::Cube),
+                ..Default::default()
+            })
         };
         let shadow_uniform_buffer =
             self.device
@@ -2336,7 +4726,7 @@ impl Renderer {
         // view-projection in binding 0. Its layout has only binding
         // 0 (it must not bind the shadow map it renders into).
         let shadow_uniforms_for_light = if let Some(caster) = shadow_caster_light {
-            let vp = light_space_matrix(&caster);
+            let vp = light_space_matrix_for_bounds(&caster, &bounds);
             LightingUniforms::new(vp, camera_position, &lights)
         } else {
             uniforms
@@ -2376,11 +4766,44 @@ impl Renderer {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&omni_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: frame_gen_uniform_buffer.as_entire_binding(),
+                },
             ],
         });
 
         // Split visible objects into quads, placeholder cubes and imported meshes.
-        let mut quad_instances: Vec<Instance> = Vec::new();
+        // Quads are grouped by texture (one draw per texture): textured
+        // sprites sample their PNG, everything else samples the white
+        // fallback texture. The map key is the asset path, or "" for
+        // the white texture.
+        let mut quad_groups: Vec<(Arc<GpuTexture>, Vec<Instance>)> = Vec::new();
+        let mut quad_group_indices: HashMap<String, usize> = HashMap::new();
+        let push_quad = |groups: &mut Vec<(Arc<GpuTexture>, Vec<Instance>)>,
+                         indices: &mut HashMap<String, usize>,
+                         key: String,
+                         texture: Arc<GpuTexture>,
+                         inst: Instance| {
+            let index = match indices.get(&key) {
+                Some(&index) => index,
+                None => {
+                    let index = groups.len();
+                    indices.insert(key, index);
+                    groups.push((texture, Vec::new()));
+                    index
+                }
+            };
+            groups[index].1.push(inst);
+        };
         let mut cube_instances: Vec<Instance> = Vec::new();
         let mut mesh_batches: Vec<MeshBatch> = Vec::new();
         let mut mesh_batch_indices: HashMap<String, usize> = HashMap::new();
@@ -2418,6 +4841,7 @@ impl Renderer {
                     material_code(obj.material.kind),
                 ],
                 render_params: [0.0; 4],
+                prev_model: prev_model_for(&frame.prev_models, &obj.id, model),
             };
             let sort_depth = camera_distance(
                 obj.position.x,
@@ -2426,8 +4850,42 @@ impl Renderer {
                 camera_position,
             );
             match obj.kind {
-                ObjectKind::Sprite2d | ObjectKind::Text => quad_instances.push(inst),
+                ObjectKind::Sprite2d | ObjectKind::Text => {
+                    models.push((obj.id.clone(), model));
+                    // Textured sprite: sample its PNG (instance
+                    // colour is the material base colour only, so
+                    // the texture pixels show through; render
+                    // params select BLEND so PNG alpha is honoured
+                    // by the quad pipeline). Anything without a
+                    // usable texture keeps the hash colour on the
+                    // white texture.
+                    if obj.kind == ObjectKind::Sprite2d {
+                        if let Some(asset) = obj.asset.as_deref() {
+                            if let Some(texture) = self.sprite_texture_for_asset(asset)? {
+                                inst.colour = [base[0], base[1], base[2], 1.0];
+                                inst.render_params = [2.0, 0.0, 0.0, 0.0];
+                                push_quad(
+                                    &mut quad_groups,
+                                    &mut quad_group_indices,
+                                    asset.to_string(),
+                                    texture,
+                                    inst,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    let white = Arc::new(self.white_texture.clone());
+                    push_quad(
+                        &mut quad_groups,
+                        &mut quad_group_indices,
+                        String::new(),
+                        white,
+                        inst,
+                    );
+                }
                 ObjectKind::Model3d => {
+                    models.push((obj.id.clone(), model));
                     let mesh = match obj.asset.as_deref() {
                         Some(asset) => {
                             if let Some(mesh) = resolved_meshes.get(asset) {
@@ -2464,9 +4922,59 @@ impl Renderer {
                         cube_instances.push(inst);
                     }
                 }
-                ObjectKind::Box3d => cube_instances.push(inst),
-                ObjectKind::Light | ObjectKind::Camera => {}
+                ObjectKind::Box3d => {
+                    models.push((obj.id.clone(), model));
+                    cube_instances.push(inst)
+                }
+                // Light objects are not drawn as geometry — their
+                // gizmo is (see below). Record the gizmo's model
+                // (same TRS the gizmo loop builds) so its velocity
+                // tracks the light, not the untransformed object.
+                ObjectKind::Light => {
+                    models.push((
+                        obj.id.clone(),
+                        Mat4::trs(
+                            obj.position.x,
+                            obj.position.y,
+                            obj.position.z,
+                            0.0,
+                            0.0,
+                            0.0,
+                            LIGHT_GIZMO_SIZE,
+                            LIGHT_GIZMO_SIZE,
+                            LIGHT_GIZMO_SIZE,
+                        ),
+                    ));
+                }
+                ObjectKind::Camera => {}
             }
+        }
+
+        // Light gizmos: a small unlit cube at each visible light
+        // object's position, coloured by the light, so lights are
+        // visible in the viewport. They ride the cube batch (no
+        // extra draw call) and cast the same quad-shaped shadow
+        // as any other cube when a shadow pass runs.
+        for gizmo in light_gizmos(scene) {
+            let model = Mat4::trs(
+                gizmo.position[0],
+                gizmo.position[1],
+                gizmo.position[2],
+                0.0,
+                0.0,
+                0.0,
+                gizmo.size,
+                gizmo.size,
+                gizmo.size,
+            );
+            cube_instances.push(Instance {
+                model: model.0,
+                normal: model.normal_matrix(),
+                colour: [gizmo.colour[0], gizmo.colour[1], gizmo.colour[2], 1.0],
+                material: [0.0, 1.0, 0.0, 1.0],
+                render_params: [0.0; 4],
+                prev_model: prev_model_for(&frame.prev_models, &gizmo.object_id, model),
+            });
         }
 
         let mut prepared_mesh_batches = Vec::with_capacity(mesh_batches.len());
@@ -2549,7 +5057,19 @@ impl Renderer {
                 )
             }
         };
-        let quad_instance_buffer = instance_buffer(&quad_instances);
+        // One instance buffer per quad texture group (a group
+        // with no instances cannot exist — groups are only
+        // created when an instance is pushed).
+        let quad_group_buffers: Vec<(Arc<GpuTexture>, wgpu::Buffer, usize)> = quad_groups
+            .iter()
+            .map(|(texture, instances)| {
+                (
+                    Arc::clone(texture),
+                    instance_buffer(instances).expect("quad group is non-empty"),
+                    instances.len(),
+                )
+            })
+            .collect();
         let cube_instance_buffer = instance_buffer(&cube_instances);
 
         // Tier-1 shadow pass (directional light only): render scene
@@ -2574,13 +5094,10 @@ impl Renderer {
             shadow_pass.set_pipeline(&self.shadow_pipeline);
             shadow_pass.set_bind_group(0, &shadow_bind_group, &[]);
             shadow_pass.set_bind_group(1, &self.white_texture.bind_group, &[]);
-            if let Some(buf) = &quad_instance_buffer {
+            for (_, buf, count) in &quad_group_buffers {
                 shadow_pass.set_vertex_buffer(0, self.quad_vertices.slice(..));
                 shadow_pass.set_vertex_buffer(1, buf.slice(..));
-                shadow_pass.draw(
-                    0..QUAD_VERTICES.len() as u32,
-                    0..quad_instances.len() as u32,
-                );
+                shadow_pass.draw(0..QUAD_VERTICES.len() as u32, 0..*count as u32);
                 draw_calls += 1;
             }
             if let Some(buf) = &cube_instance_buffer {
@@ -2622,49 +5139,141 @@ impl Renderer {
                 draw_calls += 1;
             }
         }
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scene-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: scene.background[0] as f64,
-                            g: scene.background[1] as f64,
-                            b: scene.background[2] as f64,
-                            a: 1.0,
+        // Tier-1 omni shadow pass (point/spot cube): render scene
+        // depth from the light into each of the six cube faces.
+        // Skipped entirely when there is no omni caster.
+        if let Some(omni) = &omni_caster {
+            for face in 0..6 {
+                let vp = omni_face_view_proj(omni, face);
+                let face_uniforms = LightingUniforms::new(vp, camera_position, &lights);
+                let face_buffer =
+                    self.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("omni-shadow-face-uniform"),
+                            contents: bytemuck::cast_slice(&[face_uniforms]),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        });
+                let face_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("omni-shadow-face-bind-group"),
+                    layout: &self.shadow_bind_group_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: face_buffer.as_entire_binding(),
+                    }],
+                });
+                let face_view = omni_tex.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: face as u32,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+                let mut omni_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("omni-shadow-pass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &face_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
                         }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
+                        stencil_ops: None,
                     }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-                multiview_mask: None,
-            });
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                omni_pass.set_pipeline(&self.shadow_pipeline);
+                omni_pass.set_bind_group(0, &face_bind_group, &[]);
+                omni_pass.set_bind_group(1, &self.white_texture.bind_group, &[]);
+                for (_, buf, count) in &quad_group_buffers {
+                    omni_pass.set_vertex_buffer(0, self.quad_vertices.slice(..));
+                    omni_pass.set_vertex_buffer(1, buf.slice(..));
+                    omni_pass.draw(0..QUAD_VERTICES.len() as u32, 0..*count as u32);
+                    draw_calls += 1;
+                }
+                if let Some(buf) = &cube_instance_buffer {
+                    omni_pass.set_vertex_buffer(0, self.cube_vertices.slice(..));
+                    omni_pass.set_vertex_buffer(1, buf.slice(..));
+                    omni_pass.draw(
+                        0..CUBE_VERTICES.len() as u32,
+                        0..cube_instances.len() as u32,
+                    );
+                    draw_calls += 1;
+                }
+                for batch in &prepared_mesh_batches {
+                    for (primitive_index, primitive) in batch.mesh.primitives.iter().enumerate() {
+                        if primitive.alpha_mode == ImportedAlphaMode::Blend {
+                            continue;
+                        }
+                        omni_pass.set_bind_group(1, &primitive.texture_bind_group, &[]);
+                        let instance_buffer_index =
+                            batch.primitive_instance_buffer_indices[primitive_index];
+                        omni_pass.set_vertex_buffer(
+                            1,
+                            batch.primitive_instance_buffers[instance_buffer_index].slice(..),
+                        );
+                        omni_pass.set_vertex_buffer(0, primitive.vertex_buffer.slice(..));
+                        omni_pass.set_index_buffer(
+                            primitive.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        omni_pass.draw_indexed(
+                            0..primitive.index_count,
+                            0,
+                            0..batch.instance_count,
+                        );
+                        draw_calls += 1;
+                    }
+                }
+                if let Some((surface, instance_buffer)) = &deformed_surface_draw {
+                    omni_pass.set_vertex_buffer(0, surface.vertex_buffer.slice(..));
+                    omni_pass.set_vertex_buffer(1, instance_buffer.slice(..));
+                    omni_pass.set_index_buffer(
+                        surface.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    omni_pass.draw_indexed(0..surface.index_count, 0, 0..1);
+                    draw_calls += 1;
+                }
+            }
+        }
+        // The scene pass renders into the HUD-less texture (or
+        // straight into the presented target when the HUD is not
+        // split, e.g. stereo). Colour only — the motion vectors
+        // come from the separate velocity pass below, which
+        // replays the same geometry. Depth is STORED (not
+        // discarded) so the depth-extract pass can read it
+        // afterwards, and so the velocity pass can depth-test
+        // against it.
+        let scene_view = scene_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let present_view =
+            present_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // The scene geometry, drawn by both the colour pass and
+        // the velocity pass with their own pipeline triple: same
+        // buffers, same draw calls, only the pipelines (and hence
+        // the vertex layout + fragment stage) differ. The velocity
+        // pipelines' layout reads position + model + previous
+        // model from the same interleaved instance buffers.
+        let mut draw_scene_geometry = |pass: &mut wgpu::RenderPass<'_>,
+                                       quad: &wgpu::RenderPipeline,
+                                       cube: &wgpu::RenderPipeline,
+                                       mesh_blend: &wgpu::RenderPipeline| {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.set_bind_group(1, &self.white_texture.bind_group, &[]);
-            if let Some(buf) = &quad_instance_buffer {
-                pass.set_pipeline(&pipelines.quad);
+            for (texture, buf, count) in &quad_group_buffers {
+                pass.set_pipeline(quad);
+                pass.set_bind_group(1, &texture.bind_group, &[]);
                 pass.set_vertex_buffer(0, self.quad_vertices.slice(..));
                 pass.set_vertex_buffer(1, buf.slice(..));
-                pass.draw(
-                    0..QUAD_VERTICES.len() as u32,
-                    0..quad_instances.len() as u32,
-                );
+                pass.draw(0..QUAD_VERTICES.len() as u32, 0..*count as u32);
                 draw_calls += 1;
             }
             if let Some(buf) = &cube_instance_buffer {
-                pass.set_pipeline(&pipelines.cube);
+                // Cubes (and light gizmos) are untextured: rebind
+                // the white texture — the quad loop above leaves
+                // the last sprite's texture bound in group 1.
+                pass.set_bind_group(1, &self.white_texture.bind_group, &[]);
+                pass.set_pipeline(cube);
                 pass.set_vertex_buffer(0, self.cube_vertices.slice(..));
                 pass.set_vertex_buffer(1, buf.slice(..));
                 pass.draw(
@@ -2673,7 +5282,7 @@ impl Renderer {
                 );
                 draw_calls += 1;
             }
-            pass.set_pipeline(&pipelines.cube);
+            pass.set_pipeline(cube);
             for batch in &prepared_mesh_batches {
                 for (primitive_index, primitive) in batch.mesh.primitives.iter().enumerate() {
                     if primitive.alpha_mode == ImportedAlphaMode::Blend {
@@ -2696,7 +5305,7 @@ impl Renderer {
                 }
             }
             if let Some((surface, instance_buffer)) = &deformed_surface_draw {
-                pass.set_pipeline(&pipelines.cube);
+                pass.set_pipeline(cube);
                 pass.set_bind_group(1, &self.white_texture.bind_group, &[]);
                 pass.set_vertex_buffer(0, surface.vertex_buffer.slice(..));
                 pass.set_vertex_buffer(1, instance_buffer.slice(..));
@@ -2704,7 +5313,7 @@ impl Renderer {
                 pass.draw_indexed(0..surface.index_count, 0, 0..1);
                 draw_calls += 1;
             }
-            pass.set_pipeline(&pipelines.mesh_blend);
+            pass.set_pipeline(mesh_blend);
             for draw in &transparent_draws {
                 let batch = &prepared_mesh_batches[draw.batch_index];
                 let primitive = &batch.mesh.primitives[draw.primitive_index];
@@ -2724,6 +5333,88 @@ impl Renderer {
                 );
                 draw_calls += 1;
             }
+        };
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: if split_hud { &scene_view } else { &present_view },
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: scene.background[0] as f64,
+                            g: scene.background[1] as f64,
+                            b: scene.background[2] as f64,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            draw_scene_geometry(&mut pass, &pipelines.quad, &pipelines.cube, &pipelines.mesh_blend);
+        }
+
+        // The velocity pass replays the scene geometry with the
+        // motion-vector pipelines, depth-testing against the scene
+        // depth the colour pass just wrote (depth write off), so
+        // only the front-most visible surface writes a velocity.
+        // Uncovered pixels stay (0, 0) from the clear.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("velocity-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: velocity_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            draw_scene_geometry(
+                &mut pass,
+                &self.velocity_pipelines.quad,
+                &self.velocity_pipelines.cube,
+                &self.velocity_pipelines.mesh_blend,
+            );
+        }
+
+        // Composite the HUD-less scene onto the presented target
+        // (split_hud only — the stereo path renders straight into
+        // the presented target). The UI overlay pass below then
+        // draws on top of the presented target, leaving the
+        // HUD-less texture untouched for the frame-gen inputs.
+        if split_hud {
+            self.blit_texture(encoder, scene_texture, &present_view, present_format)?;
         }
 
         // Tessellate bounded vector overlays on the CPU, then upload their
@@ -2787,6 +5478,9 @@ impl Renderer {
                 colour,
                 material: [0.0, 1.0, 0.0, 1.0],
                 render_params: [0.0; 4],
+                // UI vector paths draw in the overlay pass, which
+                // never writes velocity: previous == current.
+                prev_model: identity.0,
             };
             let instance_buffer =
                 self.device
@@ -2834,6 +5528,21 @@ impl Renderer {
                         binding: 3,
                         resource: wgpu::BindingResource::Sampler(&shadow_sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&omni_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                    },
+                    // The overlay shader never reads the frame-gen
+                    // uniforms, but the scene layout requires the
+                    // entry to be present.
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: frame_gen_uniform_buffer.as_entire_binding(),
+                    },
                 ],
             });
             let rect_instances: Vec<Instance> = overlay
@@ -2856,6 +5565,10 @@ impl Renderer {
                         colour: r.colour,
                         material: [0.0, 1.0, 0.0, 1.0],
                         render_params: [0.0; 4],
+                        // Overlay rects draw in the overlay pass,
+                        // which never writes velocity: previous ==
+                        // current.
+                        prev_model: model.0,
                     }
                 })
                 .collect();
@@ -2874,7 +5587,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("overlay-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
+                    view: &present_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -2918,7 +5631,7 @@ impl Renderer {
                 }
             }
         }
-        Ok(draw_calls)
+        Ok(EncodedSceneFrame { draw_calls, models })
     }
 
     /// Like [`Renderer::render_to_image`], but draws solid-colour
@@ -3104,6 +5817,10 @@ impl Renderer {
             bail!("render_to_image: max dimension is 4096");
         }
         let view_proj = camera.view_projection(width as f32 / height as f32)?;
+        // Frame-gen context: jitter (when enabled) is applied to
+        // the projection here, so the scene renders jittered and
+        // the velocity includes the jitter displacement.
+        let frame = self.frame_gen_begin(camera, view_proj, width, height);
 
         let size = wgpu::Extent3d {
             width,
@@ -3124,6 +5841,39 @@ impl Renderer {
         });
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
+        // HUD-less scene target: the scene pass renders here; the
+        // result is blitted onto `target` before the UI overlay
+        // pass, so this texture stays free of UI/HUD/video for
+        // the frame-gen inputs.
+        let hudless = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen-hudless"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+
+        // Motion-vector target: written by the velocity pass
+        // (`vs_velocity`/`fs_velocity`), read by the FSR/DLSS passes.
+        let velocity = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen-velocity"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: VELOCITY_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let velocity_view = velocity.create_view(&wgpu::TextureViewDescriptor::default());
+
         let depth = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen-depth"),
             size,
@@ -3131,7 +5881,11 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth24Plus,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // TEXTURE_BINDING: the depth-extract pass samples it
+            // (the scene pass now STORES depth instead of
+            // discarding it).
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
@@ -3141,12 +5895,16 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("offscreen-encoder"),
             });
-        let mut draw_calls = self.encode_scene_frame(
+        let encoded = self.encode_scene_frame(
             &mut encoder,
-            &target_view,
+            &hudless,
+            &target,
+            format,
+            true,
             &depth_view,
+            &velocity_view,
             scene,
-            view_proj,
+            &frame,
             camera.position,
             overlay,
             vector_paths,
@@ -3157,10 +5915,25 @@ impl Renderer {
             height,
             &self.headless_pipelines,
         )?;
-        if let Some(frame) = video_frame {
-            self.encode_video_frame(&mut encoder, &target_view, format, frame)?;
+        let mut draw_calls = encoded.draw_calls;
+        if let Some(video) = video_frame {
+            self.encode_video_frame(&mut encoder, &target_view, format, video)?;
             draw_calls += 1;
         }
+        // Extract the depth input + snapshot the frame-gen inputs
+        // before submit, so `frame_gen_inputs()` is populated by
+        // the time this call returns.
+        self.frame_gen_finish(
+            &mut encoder,
+            frame,
+            encoded.models,
+            &depth_view,
+            &hudless,
+            &velocity,
+            format,
+            width,
+            height,
+        )?;
 
         // Copy the texture to a staging buffer. Rows must be padded
         // to a multiple of COPY_BYTES_PER_ROW_ALIGNMENT (256).
@@ -3232,7 +6005,7 @@ impl Renderer {
                 &vertex_buffers,
                 "quad-pipeline",
                 true,
-                false,
+                true,
                 true,
                 format,
             ),
@@ -3338,6 +6111,33 @@ impl Renderer {
                 })
         }
         .context("wgpu surface creation from raw window handle failed")?;
+        self.presenter_for_surface(surface, width, height)
+    }
+
+    /// Configure a [`Presenter`] around an already-created
+    /// `surface` (e.g. a browser canvas surface from
+    /// `SurfaceTarget::Canvas`, which the caller created so the
+    /// adapter request could be surface-compatible). Same format
+    /// / present-mode selection and errors as
+    /// [`create_presenter`]; the caller keeps the window/canvas
+    /// alive for the `Presenter`'s lifetime.
+    pub fn create_presenter_from_surface(
+        &mut self,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<Presenter> {
+        validate_surface_size(width, height, self.device.limits().max_texture_dimension_2d)
+            .context("create_presenter_from_surface: invalid surface size")?;
+        self.presenter_for_surface(surface, width, height)
+    }
+
+    fn presenter_for_surface(
+        &mut self,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<Presenter> {
         let caps = surface.get_capabilities(&self.adapter);
         if caps.formats.is_empty() {
             bail!(
@@ -3580,18 +6380,50 @@ impl Renderer {
         let pipelines = self.pipelines_for(presenter.config.format)?;
         let camera = scene_camera_or_default(scene)?;
         let view_proj = camera.view_projection(width as f32 / height as f32)?;
+        let fg_frame = self.frame_gen_begin(&camera, view_proj, width, height);
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        // HUD-less scene target in the surface format (same
+        // split as the headless path: scene renders here, is
+        // blitted onto the swapchain texture, UI draws on top).
+        let hudless = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("surface-hudless"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: presenter.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let velocity = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("surface-velocity"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: VELOCITY_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let velocity_view = velocity.create_view(&wgpu::TextureViewDescriptor::default());
         let depth = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("surface-depth"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+            size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth24Plus,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // TEXTURE_BINDING: the depth-extract pass samples it.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
@@ -3603,12 +6435,16 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("surface-encoder"),
             });
-        let mut draw_calls = self.encode_scene_frame(
+        let encoded = self.encode_scene_frame(
             &mut encoder,
-            &frame_view,
+            &hudless,
+            &frame.texture,
+            presenter.config.format,
+            true,
             &depth_view,
+            &velocity_view,
             scene,
-            view_proj,
+            &fg_frame,
             camera.position,
             overlay,
             vector_paths,
@@ -3619,6 +6455,7 @@ impl Renderer {
             height,
             pipelines,
         )?;
+        let mut draw_calls = encoded.draw_calls;
         if let Some(video_frame) = video_frame {
             self.encode_video_frame(
                 &mut encoder,
@@ -3628,6 +6465,17 @@ impl Renderer {
             )?;
             draw_calls += 1;
         }
+        self.frame_gen_finish(
+            &mut encoder,
+            fg_frame,
+            encoded.models,
+            &depth_view,
+            &hudless,
+            &velocity,
+            presenter.config.format,
+            width,
+            height,
+        )?;
         self.queue.submit(std::iter::once(encoder.finish()));
         self.last_draw_calls.store(draw_calls, Ordering::Relaxed);
         self.queue.present(frame);
@@ -3700,6 +6548,7 @@ mod tests {
             background: [0.1, 0.12, 0.18],
             lighting_quality: engine_core::QualityMode::Auto,
             frame_gen: engine_core::FrameGenMode::Auto,
+            respawn_point: None,
         }
     }
 
@@ -3878,8 +6727,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             renderer.last_draw_calls(),
-            1,
-            "the FEM surface replaces its scene object"
+            2,
+            "the FEM surface replaces its scene object: one colour \
+             call plus one velocity-pass call for the same geometry"
         );
         assert!(
             changed_pixel_count(&blank_pixels, &first_pixels) > 100,
@@ -3898,7 +6748,11 @@ mod tests {
             changed_pixel_count(&first_pixels, &deformed_pixels) > 20,
             "a valid FEM deformation should update the uploaded GPU surface"
         );
-        assert_eq!(renderer.last_draw_calls(), 1);
+        assert_eq!(
+            renderer.last_draw_calls(),
+            2,
+            "one colour call plus one velocity-pass call for the deformed surface"
+        );
     }
 
     fn glb_with_red_base_color_factor() -> Vec<u8> {
@@ -4240,6 +7094,7 @@ mod tests {
             colour: [0.8, 0.6, 0.4, 1.0],
             material: [0.8, 0.5, 0.2, 3.0],
             render_params: [0.0; 4],
+            prev_model: [0.0; 16],
         };
         apply_imported_pbr_factors(
             &mut instance,
@@ -4768,8 +7623,10 @@ mod tests {
         renderer.render_to_image(&scene, 64, 64).unwrap();
         assert_eq!(
             renderer.last_draw_calls(),
-            2,
-            "one call per batched geometry group"
+            4,
+            "one colour call per batched geometry group, plus one \
+             velocity-pass call per group (the velocity pass replays \
+             the same geometry)"
         );
 
         renderer
@@ -4780,7 +7637,12 @@ mod tests {
                 &[UiRect::new(0.0, 0.0, 16.0, 16.0, [0.2, 0.4, 0.6, 1.0])],
             )
             .unwrap();
-        assert_eq!(renderer.last_draw_calls(), 3, "overlay adds one draw call");
+        assert_eq!(
+            renderer.last_draw_calls(),
+            5,
+            "overlay adds one draw call to the four geometry calls \
+             (two colour + two velocity-pass)"
+        );
     }
 
     #[test]
@@ -4970,26 +7832,92 @@ mod tests {
     }
 
     #[test]
-    fn frame_gen_is_off_on_this_adapter() {
+    fn frame_gen_resolves_on_this_adapter() {
         let renderer = Renderer::new().unwrap();
-        // v0.1: neither FSR nor DLSS is integrated, so the effective
-        // mode is always off — the vendor is still detected.
+        // Capability: DLSS plumbing is complete on desktop
+        // x86_64 (selectable), and FSR is proven on this VM's
+        // lavapipe — the construction-time probe created every
+        // chain pass (patched SPIR-V + Vulkan passthrough). The
+        // vendor is lavapipe (not NVIDIA), so Auto resolves to
+        // FSR here, not DLSS.
         let caps = renderer.frame_gen_capabilities();
-        assert!(!caps.fsr_supported && !caps.dlss_supported);
-        for mode in [
-            engine_core::FrameGenMode::Off,
-            engine_core::FrameGenMode::Auto,
-            engine_core::FrameGenMode::Fsr,
-            engine_core::FrameGenMode::Dlss,
-        ] {
-            let mut scene = blank_scene();
-            scene.frame_gen = mode;
-            assert_eq!(
-                renderer.effective_frame_gen(&scene),
-                None,
-                "mode {mode:?} must resolve to off in v0.1"
-            );
-        }
+        assert!(
+            caps.fsr_supported,
+            "FSR probe must pass on lavapipe: {:?}",
+            renderer.fsr_support().unavailable_reasons
+        );
+        assert_eq!(
+            caps.dlss_supported,
+            cfg!(all(
+                any(target_os = "windows", target_os = "linux"),
+                target_arch = "x86_64"
+            )),
+            "DLSS is selectable exactly where NGX ships a driver core"
+        );
+        // The PURE resolver (no activation): forced DLSS resolves
+        // because the capability says selectable; Auto resolves
+        // to FSR on this non-NVIDIA adapter; forced FSR resolves.
+        let mut scene = blank_scene();
+        scene.frame_gen = engine_core::FrameGenMode::Dlss;
+        assert_eq!(
+            renderer.effective_frame_gen(&scene),
+            Some(engine_core::FrameGenMode::Dlss),
+            "forced DLSS resolves in the pure resolver"
+        );
+        scene.frame_gen = engine_core::FrameGenMode::Auto;
+        assert_eq!(
+            renderer.effective_frame_gen(&scene),
+            Some(engine_core::FrameGenMode::Fsr),
+            "Auto resolves to FSR on non-NVIDIA lavapipe"
+        );
+        scene.frame_gen = engine_core::FrameGenMode::Fsr;
+        assert_eq!(
+            renderer.effective_frame_gen(&scene),
+            Some(engine_core::FrameGenMode::Fsr)
+        );
+        // The ACTIVATION-aware resolution: DLSS cannot activate
+        // on lavapipe — a clear, step-naming error, fallback to
+        // off, no panic, no session.
+        assert!(!renderer.dlss_active());
+        assert_eq!(renderer.dlss_error(), None);
+        let mut scene = blank_scene();
+        scene.frame_gen = engine_core::FrameGenMode::Dlss;
+        let resolution = renderer.resolve_frame_gen(&scene, 128, 128);
+        assert_eq!(resolution.requested, engine_core::FrameGenMode::Dlss);
+        assert_eq!(resolution.effective, None, "lavapipe must fall back to off");
+        let error = resolution
+            .dlss_error
+            .expect("activation must name its failure");
+        assert!(
+            error.contains("DLSS failed at"),
+            "error must name the step: {error}"
+        );
+        assert!(
+            error.contains("Frame generation is off"),
+            "error must say frame generation is off: {error}"
+        );
+        assert!(!renderer.dlss_active(), "no session after a failed activation");
+        assert_eq!(renderer.dlss_error(), Some(error.clone()));
+        // The failure is sticky: a second resolve with the same
+        // mode + size returns the recorded error without
+        // re-attempting activation.
+        let again = renderer.resolve_frame_gen(&scene, 128, 128);
+        assert_eq!(again.effective, None);
+        assert_eq!(again.dlss_error, Some(error));
+        // Switching away clears the error; a different size
+        // retries (and fails the same clean way on lavapipe).
+        let mut off = blank_scene();
+        off.frame_gen = engine_core::FrameGenMode::Off;
+        let off_resolution = renderer.resolve_frame_gen(&off, 128, 128);
+        assert_eq!(off_resolution.effective, None);
+        assert_eq!(off_resolution.dlss_error, None);
+        assert_eq!(renderer.dlss_error(), None);
+        let retry = renderer.resolve_frame_gen(&scene, 64, 64);
+        assert_eq!(retry.effective, None);
+        assert!(
+            retry.dlss_error.is_some(),
+            "a new size retries activation and fails cleanly"
+        );
     }
     #[test]
     fn adding_a_point_light_changes_rendered_pixels() {
@@ -5329,8 +8257,13 @@ mod tests {
         );
     }
 
-    fn render_metallic_roughness_asset(renderer: &Renderer, asset: &std::path::Path) -> Vec<u8> {
-        use engine_core::{Light, Vec3};
+    fn render_metallic_roughness_asset(
+        renderer: &Renderer,
+        asset: &std::path::Path,
+        light_position: engine_core::Vec3,
+        camera_position: Option<engine_core::Vec3>,
+    ) -> Vec<u8> {
+        use engine_core::Light;
 
         let mut scene = blank_scene();
         scene.background = [0.0, 0.0, 0.0];
@@ -5338,9 +8271,19 @@ mod tests {
         object.material.metallic = 1.0;
         object.material.roughness = 1.0;
         scene.objects.push(object);
+        // `Some` places a scene camera on the surface normal
+        // (default rotation looks down -Z), so the view, light
+        // and half-vector can all align with the normal; `None`
+        // keeps the default camera.
+        if let Some(position) = camera_position {
+            let mut camera = GameObject::camera_object("mr-camera", "MR test camera");
+            camera.position = position;
+            scene.objects.push(camera);
+            scene.active_camera_id = Some("mr-camera".to_string());
+        }
         let mut point =
             GameObject::light_object("mr-light", "MR test light", Light::point(1.0, 0.0));
-        point.position = Vec3::new(4.0, 0.0, 5.0);
+        point.position = light_position;
         scene.objects.push(point);
         renderer.render_to_image(&scene, 192, 192).unwrap()
     }
@@ -5354,6 +8297,7 @@ mod tests {
 
     #[test]
     fn gltf_metallic_roughness_channels_affect_surface_response() {
+        use engine_core::Vec3;
         let uv = [[0.5, 0.5]; 3];
         let paths = [
             write_texture_test_asset(
@@ -5374,9 +8318,23 @@ mod tests {
             ),
         ];
         let renderer = Renderer::new().unwrap();
+        // Off-axis light (the historical setup): the specular
+        // lobe is weak away from the reflection direction.
+        let off_axis = Vec3::new(4.0, 0.0, 5.0);
         let rendered: Vec<_> = paths
             .iter()
-            .map(|path| render_metallic_roughness_asset(&renderer, path))
+            .map(|path| render_metallic_roughness_asset(&renderer, path, off_axis, None))
+            .collect();
+        // On-normal light and camera (both on the surface normal,
+        // so light, view and half-vector align with it): the
+        // specular lobe is at its peak and dominates the
+        // dielectric's diffuse term.
+        let on_normal = Vec3::new(0.0, 0.0, 9.0);
+        let metallic_on_axis: Vec<_> = paths[2..]
+            .iter()
+            .map(|path| {
+                render_metallic_roughness_asset(&renderer, path, on_normal, Some(on_normal))
+            })
             .collect();
         for path in &paths {
             let _ = std::fs::remove_file(path);
@@ -5386,9 +8344,20 @@ mod tests {
             rgb_sum(&rendered[0]) < rgb_sum(&rendered[1]),
             "green channel (roughness) should widen the highlight as it increases"
         );
+        // Cook-Torrance is energy-conserving: a metal has no
+        // diffuse term, so off-axis — where the broad specular
+        // lobe is weak — the metal is DARKER than the dielectric,
+        // even though its specular response is stronger. The
+        // v0.1 assertion (metal always brighter) encoded the old
+        // Lambert + Blinn-Phong model, which kept the full
+        // diffuse term under the metallic specular.
         assert!(
-            rgb_sum(&rendered[2]) < rgb_sum(&rendered[3]),
-            "blue channel (metallic) should scale the specular response as it increases"
+            rgb_sum(&rendered[3]) < rgb_sum(&rendered[2]),
+            "off-axis, the metal must be darker: Cook-Torrance removes its diffuse term"
+        );
+        assert!(
+            rgb_sum(&metallic_on_axis[0]) < rgb_sum(&metallic_on_axis[1]),
+            "on-normal, blue channel (metallic) should scale the specular response as it increases"
         );
     }
 
@@ -5405,8 +8374,10 @@ mod tests {
             &glb_with_metallic_roughness_texture(PNG_WHITE_TRANSPARENT, uv, half, half),
         );
         let renderer = Renderer::new().unwrap();
-        let encoded_pixels = render_metallic_roughness_asset(&renderer, &encoded_half);
-        let factor_pixels = render_metallic_roughness_asset(&renderer, &equivalent_factors);
+        let light = engine_core::Vec3::new(4.0, 0.0, 5.0);
+        let encoded_pixels = render_metallic_roughness_asset(&renderer, &encoded_half, light, None);
+        let factor_pixels =
+            render_metallic_roughness_asset(&renderer, &equivalent_factors, light, None);
         let _ = std::fs::remove_file(encoded_half);
         let _ = std::fs::remove_file(equivalent_factors);
 
@@ -5429,8 +8400,9 @@ mod tests {
             &glb_with_metallic_roughness_texture(PNG_RED_BLUE_TWO_TEXELS, right_uv1, 1.0, 1.0),
         );
         let renderer = Renderer::new().unwrap();
-        let left_pixels = render_metallic_roughness_asset(&renderer, &left);
-        let right_pixels = render_metallic_roughness_asset(&renderer, &right);
+        let light = engine_core::Vec3::new(4.0, 0.0, 5.0);
+        let left_pixels = render_metallic_roughness_asset(&renderer, &left, light, None);
+        let right_pixels = render_metallic_roughness_asset(&renderer, &right, light, None);
         let _ = std::fs::remove_file(left);
         let _ = std::fs::remove_file(right);
 
@@ -5931,5 +8903,1091 @@ mod tests {
                 "present count must track rendered frames exactly"
             );
         }
+    }
+
+    /// Encode a tiny RGBA PNG in memory (2x2, all `pixel`).
+    fn encode_test_png(pixel: [u8; 4]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(std::io::Cursor::new(&mut bytes), 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        let data: Vec<u8> = (0..4).flat_map(|_| pixel).collect();
+        writer.write_image_data(&data).unwrap();
+        writer.finish().unwrap();
+        bytes
+    }
+
+    /// Write `bytes` to a unique temp file; the caller removes it.
+    fn write_temp_png(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "stanbeyond-spark-{name}-{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn png_decode_normalizes_to_rgba8() {
+        let bytes = encode_test_png([255, 0, 0, 255]);
+        let (width, height, rgba) = decode_png_rgba8(&bytes).unwrap();
+        assert_eq!((width, height), (2, 2));
+        assert_eq!(rgba, vec![255, 0, 0, 255].repeat(4));
+        assert!(decode_png_rgba8(b"not a png").is_err());
+        assert!(decode_png_rgba8(&bytes[..20]).is_err(), "truncated PNG");
+    }
+
+    #[test]
+    fn sprite_renders_its_texture_pixels_not_the_hash_colour() {
+        let renderer = Renderer::new().unwrap();
+        let bytes = encode_test_png([255, 0, 0, 255]);
+        let path = write_temp_png("sprite-red", &bytes);
+        let mut scene = blank_scene();
+        let mut sprite = GameObject::sprite_2d("s1", "Hero", path.to_str().unwrap());
+        // Unlit + white base colour so the centre pixel is the
+        // texel itself, not lighting or the hash colour.
+        sprite.material.kind = engine_core::MaterialKind::Unlit;
+        sprite.material.base_colour = [1.0, 1.0, 1.0];
+        scene.objects.push(sprite);
+        let pixels = renderer.render_to_image(&scene, 64, 64).unwrap();
+        let centre = (32 * 64 + 32) * 4;
+        assert_eq!(
+            &pixels[centre..centre + 4],
+            &[255, 0, 0, 255],
+            "centre pixel must be the sprite's red texel"
+        );
+        // The hash colour for "Hero" is not pure red: the pixel
+        // proves the texture path ran, not the fallback.
+        let hash = object_colour("Hero", ObjectKind::Sprite2d);
+        assert_ne!(
+            [hash[0], hash[1], hash[2]],
+            [1.0, 0.0, 0.0],
+            "test would be vacuous if the hash colour were red"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn sprite_with_missing_asset_falls_back_to_the_hash_colour() {
+        let renderer = Renderer::new().unwrap();
+        let mut scene = blank_scene();
+        let mut sprite = GameObject::sprite_2d("s1", "Hero", "sprites/does-not-exist.png");
+        sprite.material.kind = engine_core::MaterialKind::Unlit;
+        sprite.material.base_colour = [1.0, 1.0, 1.0];
+        scene.objects.push(sprite);
+        // Must render (not error) and must not be background:
+        // the fallback quad is drawn.
+        let pixels = renderer.render_to_image(&scene, 64, 64).unwrap();
+        let bg = expected_background_bytes(scene.background);
+        assert!(
+            count_non_background_pixels(&pixels, bg, 4) > 0,
+            "missing-asset sprite must still draw its fallback quad"
+        );
+    }
+
+    #[test]
+    fn device_creation_succeeds_on_llvmpipe_and_rt_flag_is_consistent() {
+        // The RT feature is requested only when the adapter
+        // reports it, so device creation must succeed on hardware
+        // without RT (this VM's llvmpipe) — and rt_supported()
+        // must agree with the hardware tier.
+        let renderer = Renderer::new().unwrap();
+        let scene = blank_scene();
+        if renderer.rt_supported() {
+            assert_eq!(
+                renderer.hardware_lighting_tier(&scene),
+                LightingTier::RayTracedShadowsReflections
+            );
+        } else {
+            assert_eq!(
+                renderer.hardware_lighting_tier(&scene),
+                LightingTier::RasterPbr
+            );
+        }
+        // No RT pipeline exists yet, so the rendered tier is
+        // always raster regardless of the hardware flag.
+        assert_eq!(
+            renderer.effective_lighting_tier(&scene),
+            LightingTier::RasterPbr
+        );
+    }
+
+    #[test]
+    fn renderer_reports_dlss_probe_status_for_this_adapter() {
+        // Wiring check: the Renderer probes NGX once at
+        // construction and surfaces it. On this VM (llvmpipe, no
+        // NVIDIA GPU) the probe must be NoNvidiaGpu and the DLSS
+        // dropdown entry must say an RTX GPU is needed — never a
+        // claim that DLSS works. The entry is selectable (the
+        // capability says the plumbing is complete); hardware
+        // absence is an activation-time failure, not a gate.
+        let renderer = Renderer::new().unwrap();
+        assert_eq!(
+            renderer.dlss_status(),
+            dlss::DlssStatus::NoNvidiaGpu,
+            "llvmpipe VM must probe NoNvidiaGpu"
+        );
+        assert!(!renderer.dlss_status().can_generate_frames());
+        let dlss = renderer
+            .frame_gen_options()
+            .into_iter()
+            .find(|o| o.mode == FrameGenMode::Dlss)
+            .expect("DLSS option exists");
+        assert_eq!(
+            dlss.supported,
+            cfg!(all(
+                any(target_os = "windows", target_os = "linux"),
+                target_arch = "x86_64"
+            ))
+        );
+        assert_eq!(dlss.label, "NVIDIA DLSS Frame Gen");
+        assert!(
+            dlss.note.contains("RTX"),
+            "DLSS note must name the RTX requirement: {}",
+            dlss.note
+        );
+        assert!(
+            dlss.note.contains("falls back to Off"),
+            "DLSS note must name the activation fallback: {}",
+            dlss.note
+        );
+    }
+
+    #[test]
+    fn renderer_options_label_fsr_and_rt_modes_unsupported_dlss_selectable() {
+        let renderer = Renderer::new().unwrap();
+        let caps = renderer.frame_gen_capabilities();
+        let frame_gen = renderer.frame_gen_options();
+        assert_eq!(frame_gen.len(), 4);
+        for option in &frame_gen {
+            match option.mode {
+                FrameGenMode::Off | FrameGenMode::Auto => assert!(option.supported),
+                // FSR follows the construction-time pipeline probe
+                // (`caps.fsr_supported`): supported exactly when
+                // the full chain loaded on this adapter, with a
+                // plain label then and an "unsupported" label
+                // otherwise. DLSS is selectable wherever the
+                // capability says the plumbing is complete — its
+                // label is plain, never "unsupported".
+                FrameGenMode::Fsr => {
+                    assert_eq!(
+                        option.supported, caps.fsr_supported,
+                        "FSR support must follow the capability probe"
+                    );
+                    if caps.fsr_supported {
+                        assert_eq!(option.label, "AMD FSR Frame Gen");
+                    } else {
+                        assert!(option.label.contains("unsupported"));
+                    }
+                }
+                FrameGenMode::Dlss => {
+                    assert_eq!(
+                        option.supported,
+                        cfg!(all(
+                            any(target_os = "windows", target_os = "linux"),
+                            target_arch = "x86_64"
+                        ))
+                    );
+                    assert_eq!(option.label, "NVIDIA DLSS Frame Gen");
+                }
+            }
+        }
+        let quality = renderer.quality_options();
+        assert_eq!(quality.len(), 4);
+        for option in &quality {
+            match option.mode {
+                QualityMode::Auto | QualityMode::Raster => assert!(option.supported),
+                QualityMode::RayTraced | QualityMode::FullPathTracing => {
+                    assert!(
+                        !option.supported,
+                        "mode {:?} must be unsupported",
+                        option.mode
+                    );
+                    assert!(option.label.contains("unsupported"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generic_interpolation_gpu_matches_the_cpu_reference() {
+        let renderer = Renderer::new().unwrap();
+        assert!(renderer.generic_interpolation_supported());
+        let prev = vec![0u8; 4 * 4 * 4];
+        let curr = vec![255u8; 4 * 4 * 4];
+        let at_zero = renderer
+            .interpolate_frames_gpu(&prev, &curr, 4, 4, 0.0)
+            .unwrap();
+        assert_eq!(at_zero, prev, "alpha 0 returns the previous frame");
+        let at_one = renderer
+            .interpolate_frames_gpu(&prev, &curr, 4, 4, 1.0)
+            .unwrap();
+        assert_eq!(at_one, curr, "alpha 1 returns the current frame");
+        let mid = renderer
+            .interpolate_frames_gpu(&prev, &curr, 4, 4, 0.5)
+            .unwrap();
+        assert!(
+            mid.iter().all(|&b| (127..=128).contains(&b)),
+            "alpha 0.5 must be the midpoint, got {:?}",
+            &mid[..4]
+        );
+        assert!(renderer
+            .interpolate_frames_gpu(&prev, &curr[..8], 4, 4, 0.5)
+            .is_err());
+    }
+
+    #[test]
+    fn fsr3_all_vendored_shaders_load_as_wgpu_modules() {
+        // The vendored set partitions exactly: the 19 passes in
+        // FSR3_WGPU_LOADABLE_PASSES must each create a wgpu shader
+        // module on the headless device (this proves the real AMD
+        // shaders survive naga's SPIR-V frontend, not just DXC —
+        // the 19th is the setup pass, which loads only because
+        // the device requests MEMORY_DECORATION_COHERENT), and
+        // the 18 in FSR3_WGPU_REJECTED_PASSES must each FAIL to
+        // create one — `create_shader_module` panics on invalid
+        // SPIR-V, so each pass is created under `catch_unwind`.
+        // Every pass in FSR3_PASSES must appear in exactly one of
+        // the two lists, so a future naga/wgpu that accepts more
+        // shaders fails this test loudly instead of silently
+        // changing what is wired. On top of that, every rejected
+        // pass must load through exactly one of the two escape
+        // routes — the 8 patched passes through naga, the 11
+        // passthrough passes through raw SPIR-V — so all 37
+        // passes are loadable on a feature-enabled Vulkan device.
+        let renderer = Renderer::new().unwrap();
+        let mut loadable: Vec<&str> = frame_gen::FSR3_WGPU_LOADABLE_PASSES.to_vec();
+        let mut rejected: Vec<&str> = frame_gen::FSR3_WGPU_REJECTED_PASSES
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        loadable.sort_unstable();
+        rejected.sort_unstable();
+        let mut all: Vec<&str> = frame_gen::FSR3_PASSES
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        all.sort_unstable();
+        let mut partitioned = loadable.clone();
+        partitioned.extend(rejected.iter().copied());
+        partitioned.sort_unstable();
+        assert_eq!(
+            partitioned, all,
+            "loadable + rejected must partition all 37 vendored passes exactly"
+        );
+        assert_eq!(loadable.len(), 19, "19 passes load through naga on a feature-enabled device");
+        assert_eq!(rejected.len(), 18, "18 passes are rejected by naga");
+        let loads = |name: &str| -> bool {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                frame_gen::fsr3_shader_module(&renderer.device, name)
+            }))
+            .map(|m| m.is_some())
+            .unwrap_or(false)
+        };
+        let loads_patched = |name: &str| -> bool {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                frame_gen::fsr3_patched_shader_module(&renderer.device, name)
+            }))
+            .map(|m| m.is_some())
+            .unwrap_or(false)
+        };
+        let loads_passthrough = |name: &str| -> bool {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                frame_gen::fsr3_passthrough_shader_module(&renderer.device, name)
+            }))
+            .map(|m| m.is_some())
+            .unwrap_or(false)
+        };
+        let mut failures = Vec::new();
+        for name in frame_gen::FSR3_WGPU_LOADABLE_PASSES {
+            if !loads(name) {
+                failures.push(format!("{name}: should load but did not"));
+            }
+        }
+        for (name, reason) in frame_gen::FSR3_WGPU_REJECTED_PASSES {
+            if loads(name) {
+                failures.push(format!(
+                    "{name}: should be rejected by naga ({reason}) but now loads — update the lists"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "FSR 3 SPIR-V / wgpu partition mismatch:\n{}",
+            failures.join("\n")
+        );
+        // The escape routes: every rejected pass loads through
+        // exactly one of them, and no loadable pass claims one.
+        let mut route_failures = Vec::new();
+        for name in frame_gen::FSR3_PATCHED_PASSES {
+            if !loads_patched(name) {
+                route_failures.push(format!("{name}: patched copy should load but did not"));
+            }
+            if loads_passthrough(name) {
+                route_failures.push(format!("{name}: patched pass must not also be passthrough"));
+            }
+        }
+        for name in frame_gen::FSR3_PASSTHROUGH_PASSES {
+            if !loads_passthrough(name) {
+                route_failures.push(format!("{name}: passthrough should load but did not"));
+            }
+            if loads_patched(name) {
+                route_failures.push(format!("{name}: passthrough pass must not also be patched"));
+            }
+        }
+        for (name, _) in frame_gen::FSR3_WGPU_REJECTED_PASSES {
+            let patched = frame_gen::FSR3_PATCHED_PASSES.contains(name);
+            let passthrough = frame_gen::FSR3_PASSTHROUGH_PASSES.contains(name);
+            if patched == passthrough {
+                route_failures.push(format!(
+                    "{name}: rejected pass must be covered by exactly one escape route"
+                ));
+            }
+        }
+        assert!(
+            route_failures.is_empty(),
+            "FSR 3 patch/passthrough coverage mismatch:\n{}",
+            route_failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn fsr_optical_flow_prepare_luma_matches_rec709() {
+        // The real AMD prepare-luma pass (not the generic blend):
+        // per-pixel luma must be trunc(Rec709 * 255) of the input
+        // colour, within ±1 for float rounding.
+        let renderer = Renderer::new().unwrap();
+        let (w, h) = (32u32, 32u32);
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let (r, g, b) = match (x >= 16, y >= 16) {
+                    (false, false) => (0, 0, 0),
+                    (true, false) => (255, 255, 255),
+                    (false, true) => (255, 0, 0),
+                    (true, true) => (0, 255, 0),
+                };
+                frame[i] = r;
+                frame[i + 1] = g;
+                frame[i + 2] = b;
+                frame[i + 3] = 255;
+            }
+        }
+        let luma = renderer
+            .fsr_optical_flow_prepare_luma(&frame, w, h)
+            .unwrap();
+        assert_eq!(luma.len(), (w * h) as usize);
+        let expect = |r: u8, g: u8, b: u8| -> u32 {
+            let f = 0.2126 * (r as f32 / 255.0)
+                + 0.7152 * (g as f32 / 255.0)
+                + 0.0722 * (b as f32 / 255.0);
+            (f * 255.0) as u32 // trunc, like the shader's uint cast
+        };
+        let check = |luma: &[u32], x: u32, y: u32, r: u8, g: u8, b: u8| {
+            let got = luma[(y * w + x) as usize];
+            let want = expect(r, g, b);
+            assert!(
+                (got as i64 - want as i64).abs() <= 1,
+                "pixel ({x},{y}): got {got}, want {want}"
+            );
+        };
+        check(&luma, 0, 0, 0, 0, 0);
+        check(&luma, 15, 15, 0, 0, 0);
+        check(&luma, 16, 0, 255, 255, 255);
+        check(&luma, 31, 15, 255, 255, 255);
+        check(&luma, 0, 16, 255, 0, 0);
+        check(&luma, 15, 31, 255, 0, 0);
+        check(&luma, 16, 16, 0, 255, 0);
+        check(&luma, 31, 31, 0, 255, 0);
+        // Pure blue, whole frame: 0.0722 * 255 = 18.
+        let blue = vec![0u8, 0, 255, 255]
+            .into_iter()
+            .cycle()
+            .take((w * h * 4) as usize)
+            .collect::<Vec<u8>>();
+        let blue_luma = renderer
+            .fsr_optical_flow_prepare_luma(&blue, w, h)
+            .unwrap();
+        assert!(
+            blue_luma.iter().all(|&v| (17..=19).contains(&v)),
+            "pure blue luma must be ~18, got {:?}",
+            &blue_luma[..4]
+        );
+        // Error paths, never silent truncation.
+        assert!(renderer
+            .fsr_optical_flow_prepare_luma(&frame[..8], w, h)
+            .is_err());
+        assert!(renderer
+            .fsr_optical_flow_prepare_luma(&[], 0, 0)
+            .is_err());
+    }
+
+    #[test]
+    fn point_light_shadow_map_renders_and_adds_shadow_passes() {
+        use engine_core::Light;
+        let renderer = Renderer::new().unwrap();
+        let mut plain = blank_scene();
+        plain
+            .objects
+            .push(GameObject::sprite_2d("s1", "Hero", "sprites/hero.png"));
+        let plain_calls = {
+            renderer.render_to_image(&plain, 64, 64).unwrap();
+            renderer.last_draw_calls()
+        };
+        let mut lit = blank_scene();
+        lit.objects
+            .push(GameObject::sprite_2d("s1", "Hero", "sprites/hero.png"));
+        let mut lamp = GameObject::light_object("l1", "Lamp", Light::point(2.0, 10.0));
+        lamp.position = engine_core::Vec3::new(2.0, 2.0, 3.0);
+        lamp.light.as_mut().unwrap().shadows = true;
+        lit.objects.push(lamp);
+        let pixels = renderer.render_to_image(&lit, 64, 64).unwrap();
+        assert_eq!(pixels.len(), 64 * 64 * 4);
+        // The omni cube pass renders the scene into 6 faces, so
+        // the shadowed scene records strictly more draws than
+        // the same scene without the shadow-casting light.
+        assert!(
+            renderer.last_draw_calls() > plain_calls,
+            "omni shadow pass must add draws ({} vs {plain_calls})",
+            renderer.last_draw_calls()
+        );
+    }
+
+    #[test]
+    fn light_gizmo_draws_at_the_light_position() {
+        use engine_core::Light;
+        let renderer = Renderer::new().unwrap();
+        let mut scene = blank_scene();
+        // A red point light at the origin: its gizmo cube sits
+        // at the centre of the default view.
+        let mut lamp = GameObject::light_object("l1", "Lamp", Light::point(1.0, 5.0));
+        lamp.position = engine_core::Vec3::new(0.0, 0.5, 0.0);
+        lamp.light.as_mut().unwrap().colour = [1.0, 0.0, 0.0];
+        scene.objects.push(lamp);
+        let pixels = renderer.render_to_image(&scene, 64, 64).unwrap();
+        let centre = (32 * 64 + 32) * 4;
+        assert_eq!(
+            &pixels[centre..centre + 4],
+            &[255, 0, 0, 255],
+            "centre pixel must be the red light gizmo"
+        );
+    }
+
+    // --- Frame-gen inputs: texture readback helpers + tests ---
+    //
+    // The velocity/depth/hudless textures are GPU-side, so these
+    // tests read them back through a staging buffer. 64x64 is
+    // used everywhere: at 4 bytes/pixel the row is 256 bytes,
+    // already aligned to COPY_BYTES_PER_ROW_ALIGNMENT, so no
+    // padding stripping is needed.
+
+    fn f16_to_f32(bits: u16) -> f32 {
+        let sign = ((bits >> 15) & 1) as u32;
+        let exp = ((bits >> 10) & 0x1f) as u32;
+        let mant = (bits & 0x3ff) as u32;
+        let f32_bits = if exp == 0 {
+            // Zero, or a subnormal (< 6e-5 px) — zero for the
+            // purposes of these tests.
+            sign << 31
+        } else if exp == 31 {
+            (sign << 31) | (0xff << 23) | (mant << 13)
+        } else {
+            (sign << 31) | ((exp + 112) << 23) | (mant << 13)
+        };
+        f32::from_bits(f32_bits)
+    }
+
+    fn read_texture_bytes(
+        renderer: &Renderer,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        bytes_per_pixel: u32,
+    ) -> Vec<u8> {
+        let bytes_per_row = width * bytes_per_pixel;
+        let padded_row = bytes_per_row
+            .div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let staging = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame-gen-test-readback"),
+            size: (padded_row * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder =
+            renderer
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("frame-gen-test-readback-encoder"),
+                });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        renderer.queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        renderer
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+        let mut data = Vec::with_capacity((bytes_per_row * height) as usize);
+        {
+            let mapped = slice.get_mapped_range().unwrap();
+            for y in 0..height as usize {
+                let start = y * padded_row as usize;
+                data.extend_from_slice(&mapped[start..start + bytes_per_row as usize]);
+            }
+        }
+        staging.unmap();
+        data
+    }
+
+    fn velocity_pixels(renderer: &Renderer, inputs: &FrameGenInputs) -> Vec<[f32; 2]> {
+        let bytes = read_texture_bytes(
+            renderer,
+            &inputs.velocity,
+            inputs.width,
+            inputs.height,
+            4,
+        );
+        bytes
+            .chunks_exact(4)
+            .map(|c| {
+                [
+                    f16_to_f32(u16::from_le_bytes([c[0], c[1]])),
+                    f16_to_f32(u16::from_le_bytes([c[2], c[3]])),
+                ]
+            })
+            .collect()
+    }
+
+    fn depth_values(
+        renderer: &Renderer,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> Vec<f32> {
+        let bytes = read_texture_bytes(renderer, texture, width, height, 4);
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn box_scene() -> Scene {
+        let mut scene = blank_scene();
+        let mut cube = GameObject::model_3d("b1", "Crate", "models/crate.glb");
+        cube.kind = ObjectKind::Box3d;
+        cube.scale = engine_core::Vec3::new(2.0, 2.0, 2.0);
+        scene.objects.push(cube);
+        scene
+    }
+
+    fn render_camera_at(x: f32) -> RenderCamera {
+        RenderCamera {
+            position: [x, 0.0, 5.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            vertical_fov_degrees: 55.0,
+            near_plane: 0.1,
+            far_plane: 100.0,
+        }
+    }
+
+    /// The view-projection a 64x64 render uses for a `RenderCamera`
+    /// (aspect 1.0).
+    fn render_view_proj(camera: &RenderCamera) -> Mat4 {
+        SceneRenderCamera::from(*camera)
+            .view_projection(1.0)
+            .expect("a valid camera builds a view-projection")
+    }
+
+    fn ortho_camera_at(x: f32) -> SceneRenderCamera {
+        SceneRenderCamera {
+            position: [x, 0.0, 5.0],
+            target: [x, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            projection: SceneProjection::Orthographic {
+                vertical_height: 4.0,
+            },
+            near_plane: 0.1,
+            far_plane: 100.0,
+        }
+    }
+
+    /// Transform a world point to clip space with a column-major
+    /// `Mat4` (the renderer's math has no Vec4 type — plain
+    /// arrays, `m[col * 4 + row]`).
+    fn transform_clip(view_proj: Mat4, point: [f32; 3]) -> [f32; 4] {
+        let m = &view_proj.0;
+        [
+            m[0] * point[0] + m[4] * point[1] + m[8] * point[2] + m[12],
+            m[1] * point[0] + m[5] * point[1] + m[9] * point[2] + m[13],
+            m[2] * point[0] + m[6] * point[1] + m[10] * point[2] + m[14],
+            m[3] * point[0] + m[7] * point[1] + m[11] * point[2] + m[15],
+        ]
+    }
+
+    /// Project a world point through a view-projection to NDC.
+    fn project_ndc(view_proj: Mat4, point: [f32; 3]) -> [f32; 3] {
+        let clip = transform_clip(view_proj, point);
+        [
+            clip[0] / clip[3],
+            clip[1] / clip[3],
+            clip[2] / clip[3],
+        ]
+    }
+
+    #[test]
+    fn frame_gen_static_scene_velocity_is_zero_and_depth_is_sane() {
+        let renderer = Renderer::new().unwrap();
+        let scene = box_scene();
+        let camera = render_camera_at(0.0);
+        renderer
+            .render_to_image_with_camera(&scene, 64, 64, &camera)
+            .unwrap();
+        let first = renderer.frame_gen_inputs().expect("inputs after a render");
+        assert_eq!(
+            first.frame_time_seconds,
+            1.0 / 60.0,
+            "first frame has no measurement yet, so it falls back to 1/60 s"
+        );
+        let pixels = renderer
+            .render_to_image_with_camera(&scene, 64, 64, &camera)
+            .unwrap();
+        let inputs = renderer.frame_gen_inputs().expect("inputs after a render");
+        assert_eq!(inputs.width, 64);
+        assert_eq!(inputs.height, 64);
+        assert_eq!(inputs.frame_index, 1, "second render is frame 1");
+        assert_eq!(inputs.colour_format, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let velocity = velocity_pixels(&renderer, &inputs);
+        let max_speed = velocity
+            .iter()
+            .map(|v| v[0].abs().max(v[1].abs()))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_speed < 1e-3,
+            "static scene + static camera must be ~zero velocity, max was {max_speed}"
+        );
+        let depths = depth_values(&renderer, &inputs.depth_current, 64, 64);
+        let centre = depths[32 * 64 + 32];
+        let corner = depths[0];
+        assert!(centre < 1.0, "centre pixel is on the box, depth {centre}");
+        assert_eq!(corner, 1.0, "background corner is at the far plane");
+        let expected = project_ndc(render_view_proj(&camera), [0.0, 0.0, 1.0]);
+        assert!(
+            (centre - expected[2]).abs() < 1e-3,
+            "centre depth {centre} must match analytic NDC z {}",
+            expected[2]
+        );
+        // The rendered image itself is the box on the background.
+        assert_eq!(pixels.len(), 64 * 64 * 4);
+    }
+
+    #[test]
+    fn frame_gen_ortho_camera_translation_velocity_is_constant() {
+        let renderer = Renderer::new().unwrap();
+        let scene = box_scene();
+        // Orthographic camera, vertical height 4 over 64 px: 16 px
+        // per world unit. Translating the camera +1 in X (target
+        // follows, so this is a pure translation) must shift every
+        // on-box velocity by exactly (+16, 0) px.
+        renderer
+            .render_to_image_internal(
+                &scene, 64, 64, &[], &[], &[], None, None, &ortho_camera_at(0.0),
+            )
+            .unwrap();
+        renderer
+            .render_to_image_internal(
+                &scene, 64, 64, &[], &[], &[], None, None, &ortho_camera_at(1.0),
+            )
+            .unwrap();
+        let inputs = renderer.frame_gen_inputs().expect("inputs after a render");
+        let velocity = velocity_pixels(&renderer, &inputs);
+        let centre = velocity[32 * 64 + 32];
+        assert!(
+            (centre[0] - 16.0).abs() < 0.5 && centre[1].abs() < 0.5,
+            "centre velocity must be (16, 0) px, was {centre:?}"
+        );
+        let corner = velocity[0];
+        assert!(
+            corner[0].abs() < 1e-3 && corner[1].abs() < 1e-3,
+            "background velocity must be zero, was {corner:?}"
+        );
+        // The same number from the pure CPU helper: clip
+        // positions of the front-face centre through both
+        // orthographic view-projections.
+        let mv = frame_gen::motion_vector_pixels(
+            transform_clip(ortho_camera_at(1.0).view_projection(1.0).unwrap(), [0.0, 0.0, 1.0]),
+            transform_clip(ortho_camera_at(0.0).view_projection(1.0).unwrap(), [0.0, 0.0, 1.0]),
+            64.0,
+            64.0,
+        );
+        assert_eq!(mv, [16.0, 0.0]);
+    }
+
+    #[test]
+    fn frame_gen_perspective_camera_translation_velocity_is_analytic() {
+        let renderer = Renderer::new().unwrap();
+        let scene = box_scene();
+        let camera0 = render_camera_at(0.0);
+        let camera1 = render_camera_at(0.5);
+        renderer
+            .render_to_image_with_camera(&scene, 64, 64, &camera0)
+            .unwrap();
+        renderer
+            .render_to_image_with_camera(&scene, 64, 64, &camera1)
+            .unwrap();
+        let inputs = renderer.frame_gen_inputs().expect("inputs after a render");
+        let velocity = velocity_pixels(&renderer, &inputs);
+        // The front-face centre (0, 0, 1) projected through both
+        // view-projections gives the analytic motion vector.
+        let prev = project_ndc(render_view_proj(&camera0), [0.0, 0.0, 1.0]);
+        let curr = project_ndc(render_view_proj(&camera1), [0.0, 0.0, 1.0]);
+        let expected = [
+            (prev[0] - curr[0]) * 0.5 * 64.0,
+            (curr[1] - prev[1]) * 0.5 * 64.0,
+        ];
+        let px = ((curr[0] + 1.0) * 0.5 * 64.0).round() as usize;
+        let py = ((1.0 - curr[1]) * 0.5 * 64.0).round() as usize;
+        let sampled = velocity[py * 64 + px];
+        assert!(
+            (sampled[0] - expected[0]).abs() < 1.5
+                && (sampled[1] - expected[1]).abs() < 1.5,
+            "sampled velocity {sampled:?} at ({px}, {py}) must match analytic {expected:?}"
+        );
+        assert!(
+            sampled[0].abs() + sampled[1].abs() > 5.0,
+            "the velocity must be non-vacuous, was {sampled:?}"
+        );
+    }
+
+    #[test]
+    fn frame_gen_object_motion_velocity_is_nonzero_on_the_object() {
+        let renderer = Renderer::new().unwrap();
+        let camera = render_camera_at(0.0);
+        let mut scene = box_scene();
+        renderer
+            .render_to_image_with_camera(&scene, 64, 64, &camera)
+            .unwrap();
+        // Move the box +0.5 in X; the centre pixel stays on its
+        // front face, and its velocity must point left (prev -
+        // current is negative when the surface moves right).
+        scene.objects[0].position.x = 0.5;
+        renderer
+            .render_to_image_with_camera(&scene, 64, 64, &camera)
+            .unwrap();
+        let inputs = renderer.frame_gen_inputs().expect("inputs after a render");
+        let velocity = velocity_pixels(&renderer, &inputs);
+        let centre = velocity[32 * 64 + 32];
+        assert!(
+            centre[0] < -5.0 && centre[1].abs() < 1.0,
+            "centre velocity must point left and be large, was {centre:?}"
+        );
+        let corner = velocity[0];
+        assert!(
+            corner[0].abs() < 1e-3 && corner[1].abs() < 1e-3,
+            "background velocity must stay zero, was {corner:?}"
+        );
+    }
+
+    #[test]
+    fn frame_gen_depth_current_and_previous_track_the_scene() {
+        let renderer = Renderer::new().unwrap();
+        let camera = render_camera_at(0.0);
+        let mut scene = box_scene();
+        renderer
+            .render_to_image_with_camera(&scene, 64, 64, &camera)
+            .unwrap();
+        let first = renderer.frame_gen_inputs().expect("inputs after first render");
+        let first_depths = depth_values(&renderer, &first.depth_current, 64, 64);
+        let first_centre = first_depths[32 * 64 + 32];
+        // Move the box away from the camera (the camera is at
+        // z = 5 looking down -z, so away is -z): its front face
+        // goes from z = 1 to z = 0.5, so depth grows, and the new
+        // previous depth must equal the old current depth.
+        scene.objects[0].position.z = -0.5;
+        renderer
+            .render_to_image_with_camera(&scene, 64, 64, &camera)
+            .unwrap();
+        let second = renderer
+            .frame_gen_inputs()
+            .expect("inputs after second render");
+        let second_depths = depth_values(&renderer, &second.depth_current, 64, 64);
+        let second_centre = second_depths[32 * 64 + 32];
+        assert!(
+            second_centre > first_centre,
+            "farther box must be deeper: {first_centre} -> {second_centre}"
+        );
+        let expected = project_ndc(render_view_proj(&camera), [0.0, 0.0, 0.5]);
+        assert!(
+            (second_centre - expected[2]).abs() < 1e-3,
+            "second centre depth {second_centre} must match analytic {}",
+            expected[2]
+        );
+        let prev_depths = depth_values(&renderer, &second.depth_previous, 64, 64);
+        assert!(
+            (prev_depths[32 * 64 + 32] - first_centre).abs() < 1e-6,
+            "previous depth must be the first frame's current depth"
+        );
+        assert_eq!(
+            prev_depths[0], 1.0,
+            "previous depth background stays at the far plane"
+        );
+    }
+
+    #[test]
+    fn frame_gen_hudless_colour_excludes_overlay() {
+        let renderer = Renderer::new().unwrap();
+        let scene = box_scene();
+        let rects = vec![UiRect::new(16.0, 16.0, 32.0, 32.0, [1.0, 0.0, 0.0, 1.0])];
+        let pixels = renderer
+            .render_to_image_with_overlay(&scene, 64, 64, &rects)
+            .unwrap();
+        let centre = 32 * 64 * 4 + 32 * 4;
+        assert!(
+            pixels[centre] > 200 && pixels[centre + 1] < 50 && pixels[centre + 2] < 50,
+            "the presented frame must show the red HUD rect, got {:?}",
+            &pixels[centre..centre + 4]
+        );
+        let inputs = renderer.frame_gen_inputs().expect("inputs after a render");
+        let hudless = read_texture_bytes(&renderer, &inputs.hudless_colour, 64, 64, 4);
+        // The centre pixel is on the box, not the background — so
+        // the HUD-less centre must equal the same pixel of a
+        // render of the same scene with no overlay (same default
+        // camera), not the background colour.
+        let plain = renderer.render_to_image(&scene, 64, 64).unwrap();
+        assert_eq!(
+            &hudless[centre..centre + 4],
+            &plain[centre..centre + 4],
+            "the HUD-less texture must show the scene (box), not the HUD"
+        );
+        assert!(
+            hudless[centre] < 200 || hudless[centre + 1] > 50,
+            "the HUD-less centre must not be the red rect, got {:?}",
+            &hudless[centre..centre + 4]
+        );
+        // A background pixel (corner, outside the rect and the
+        // box) is the scene background in both.
+        let expected_bg = expected_background_bytes(scene.background);
+        assert!(
+            (hudless[0] as i32 - expected_bg[0] as i32).abs() <= 4
+                && (hudless[1] as i32 - expected_bg[1] as i32).abs() <= 4
+                && (hudless[2] as i32 - expected_bg[2] as i32).abs() <= 4,
+            "the HUD-less corner must be the scene background, got {:?} vs {expected_bg:?}",
+            &hudless[0..4]
+        );
+        assert_eq!(
+            inputs.hudless_colour.format(),
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        );
+    }
+
+    #[test]
+    fn frame_gen_exposure_jitter_and_frame_index_are_exposed() {
+        let renderer = Renderer::new().unwrap();
+        assert!(
+            renderer.frame_gen_inputs().is_none(),
+            "no inputs before the first render"
+        );
+        let scene = box_scene();
+        let camera = render_camera_at(0.0);
+        renderer.set_exposure(2.5);
+        renderer
+            .render_to_image_with_camera(&scene, 64, 64, &camera)
+            .unwrap();
+        let first = renderer.frame_gen_inputs().expect("inputs after a render");
+        assert_eq!(first.exposure, 2.5);
+        assert_eq!(first.jitter, [0.0, 0.0], "jitter off by default");
+        assert_eq!(first.frame_index, 0);
+        assert_eq!(first.camera_near, 0.1);
+        assert_eq!(first.camera_far, 100.0);
+        assert_eq!(first.vertical_fov_degrees, Some(55.0));
+        assert_eq!(first.frame_time_seconds, 1.0 / 60.0);
+        // Invalid exposure values are ignored, not clamped into
+        // something surprising.
+        renderer.set_exposure(f32::NAN);
+        renderer.set_exposure(0.0);
+        renderer.set_exposure(-1.0);
+        assert_eq!(renderer.exposure(), 2.5);
+        // Jitter on: the second frame carries the deterministic
+        // Halton offset for its index, and the index advances.
+        renderer.set_jitter_enabled(true);
+        renderer
+            .render_to_image_with_camera(&scene, 64, 64, &camera)
+            .unwrap();
+        let second = renderer.frame_gen_inputs().expect("inputs after a render");
+        assert_eq!(second.frame_index, 1);
+        assert_eq!(second.jitter, frame_gen::halton_jitter(1));
+        // Halton in f32 arithmetic is 1 ulp off the exact 1/6 —
+        // pin it approximately, exactly as the unit test does.
+        assert!(
+            (second.jitter[0] - -0.25).abs() < 1e-6
+                && (second.jitter[1] - 1.0 / 6.0).abs() < 1e-6,
+            "frame 1 jitter must be Halton(2,3) - 0.5, was {:?}",
+            second.jitter
+        );
+        // A caller-supplied frame time overrides the measured one.
+        renderer.set_frame_time_seconds(0.033);
+        renderer
+            .render_to_image_with_camera(&scene, 64, 64, &camera)
+            .unwrap();
+        let third = renderer.frame_gen_inputs().expect("inputs after a render");
+        assert_eq!(third.frame_time_seconds, 0.033);
+        assert_eq!(third.frame_index, 2);
+    }
+
+    #[test]
+    fn frame_gen_to_dlss_inputs_validates() {
+        let renderer = Renderer::new().unwrap();
+        let scene = box_scene();
+        let camera = render_camera_at(0.0);
+        renderer.set_frame_time_seconds(1.0 / 60.0);
+        renderer.set_jitter_enabled(true);
+        renderer
+            .render_to_image_with_camera(&scene, 64, 64, &camera)
+            .unwrap();
+        let inputs = renderer.frame_gen_inputs().expect("inputs after a render");
+        let colour = renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dlss-test-colour"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let output = renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dlss-test-output"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let bundle = inputs
+            .to_dlss_inputs(&colour, &output)
+            .expect("DLSS inputs on the lavapipe Vulkan backend");
+        let dlss_inputs = &bundle.inputs;
+        assert!(
+            dlss_inputs.validate().is_ok(),
+            "the bridged DLSS inputs must validate: {:?}",
+            dlss_inputs.validate().err()
+        );
+        assert_eq!(dlss_inputs.width, 64);
+        assert_eq!(dlss_inputs.height, 64);
+        assert_eq!(dlss_inputs.mvec_scale_x, 1.0);
+        assert_eq!(dlss_inputs.mvec_scale_y, 1.0);
+        assert!(dlss_inputs.reset, "first frame has no history");
+        assert_eq!(dlss_inputs.backbuffer_frame_id, 0);
+        assert!(dlss_inputs.hud_less.is_some());
+        assert!(dlss_inputs.camera_motion_included);
+        assert!(!dlss_inputs.color_buffers_hdr);
+        assert!(!dlss_inputs.depth_inverted);
+        assert!(!dlss_inputs.ortho_projection);
+        // Pixel jitter -> clip-space jitter: 2*jx/width, -2*jy/height.
+        let jitter = frame_gen::halton_jitter(0);
+        assert_eq!(
+            dlss_inputs.jitter_x,
+            2.0 * jitter[0] / 64.0,
+            "jitter x in clip space"
+        );
+        assert_eq!(
+            dlss_inputs.jitter_y,
+            -2.0 * jitter[1] / 64.0,
+            "jitter y in clip space, flipped for NDC"
+        );
+        // The camera matrix is the unjittered view-projection,
+        // transposed to row-major.
+        assert_eq!(
+            dlss_inputs.camera_view_to_clip,
+            Some(frame_gen::transpose_4x4(inputs.view_proj))
+        );
+        // A mismatched colour size is rejected rather than bridged.
+        let small = renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dlss-test-small"),
+            size: wgpu::Extent3d {
+                width: 32,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        assert!(
+            inputs.to_dlss_inputs(&small, &output).is_none(),
+            "mismatched colour size must not bridge"
+        );
+    }
+
+    #[test]
+    fn gpu_stats_for_scene_come_from_the_real_caches() {
+        let renderer = Renderer::new().unwrap();
+        let bytes = encode_test_png([0, 255, 0, 255]);
+        let path = write_temp_png("sprite-green", &bytes);
+        let mut scene = blank_scene();
+        scene
+            .objects
+            .push(GameObject::sprite_2d("s1", "Leaf", path.to_str().unwrap()));
+        scene
+            .objects
+            .push(GameObject::sprite_2d("s2", "Ghost", "sprites/missing.png"));
+        let mut cube = GameObject::model_3d("b1", "Crate", "models/crate.glb");
+        cube.kind = ObjectKind::Box3d;
+        scene.objects.push(cube);
+        let stats = renderer.gpu_stats_for_scene(&scene).unwrap();
+        assert_eq!(stats.sprite_texture_bytes, 2 * 2 * 4, "real 2x2 PNG bytes");
+        assert_eq!(stats.sprite_texture_count, 1);
+        assert_eq!(stats.untextured_sprite_objects, 1, "missing PNG");
+        assert_eq!(
+            stats.mesh_vertex_bytes,
+            36 * 32,
+            "fallback cube is 36 real vertices"
+        );
+        assert_eq!(
+            stats.uncached_model_objects, 0,
+            "Box3d cost is counted, not assumed"
+        );
+        assert_eq!(stats.shadow_map_bytes, 0, "no shadow caster");
+        std::fs::remove_file(&path).ok();
     }
 }

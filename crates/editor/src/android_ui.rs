@@ -385,27 +385,37 @@ impl AndroidLayout {
     }
 
     /// The chat input field rect (bottom of the content area, left
-    /// of the Send button).
+    /// of the Send button). THREE rows tall (3 × 48dp): a
+    /// multi-line draft fits without restructuring the Android
+    /// layout — the message rows above start at the top of the
+    /// content area, so on a 360x640dp phone (472dp of content)
+    /// 3 message rows + 3 input rows (288dp) still leave room.
+    /// Note: the glyph text renderer (`android_chat_ui.rs`,
+    /// `push_text`) draws one line — a draft with newlines shows
+    /// as one clipped line until that renderer wraps text, so
+    /// the 3 rows are tap target + room today, not wrapped text.
     pub fn chat_input_rect(&self) -> PxRect {
         let row_h = LIST_ROW_DP * self.density;
         let send_w = 56.0 * self.density;
         PxRect {
             x: self.content.x,
-            y: self.content.y + self.content.h - row_h,
+            y: self.content.y + self.content.h - 3.0 * row_h,
             w: (self.content.w - send_w - 8.0 * self.density).max(0.0),
-            h: row_h,
+            h: 3.0 * row_h,
         }
     }
 
-    /// The chat Send button rect (bottom-right, >= 44dp).
+    /// The chat Send button rect (bottom-right, >= 44dp). Same
+    /// 3-row height as the input field, so the whole input row
+    /// stays one tap target.
     pub fn chat_send_rect(&self) -> PxRect {
         let row_h = LIST_ROW_DP * self.density;
         let send_w = 56.0 * self.density;
         PxRect {
             x: self.content.x + self.content.w - send_w,
-            y: self.content.y + self.content.h - row_h,
+            y: self.content.y + self.content.h - 3.0 * row_h,
             w: send_w,
-            h: row_h,
+            h: 3.0 * row_h,
         }
     }
 
@@ -2660,6 +2670,27 @@ mod tests {
         assert!(u.layout.chat_input_rect().h >= u.layout.min_tap_px());
         assert!(u.layout.chat_send_rect().h >= u.layout.min_tap_px());
         assert!(u.layout.chat_send_rect().w >= u.layout.min_tap_px());
+    }
+
+    #[test]
+    fn chat_input_is_three_rows_and_clears_the_message_rows() {
+        let u = ui();
+        let row_h = LIST_ROW_DP * u.layout.density;
+        // 3 rows tall, same height as the Send button, bottomed
+        // on the content area.
+        assert_eq!(u.layout.chat_input_rect().h, 3.0 * row_h);
+        assert_eq!(u.layout.chat_send_rect().h, 3.0 * row_h);
+        assert_eq!(u.layout.chat_send_rect().y, u.layout.chat_input_rect().y);
+        assert_eq!(
+            u.layout.chat_input_rect().y + u.layout.chat_input_rect().h,
+            u.layout.content.y + u.layout.content.h
+        );
+        // The 3 message rows above do not overlap the input: on
+        // this 360x640dp phone the content is 472dp, 3 message
+        // rows (144dp) + 3 input rows (144dp) = 288dp.
+        let rows = u.layout.chat_message_rows(3);
+        let last = rows.last().unwrap();
+        assert!(last.y + last.h <= u.layout.chat_input_rect().y);
     }
 
     #[test]

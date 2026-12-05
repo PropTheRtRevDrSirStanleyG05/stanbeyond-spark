@@ -45,6 +45,13 @@
 //!   reports added / removed / modified scripts (polling-based, the
 //!   same mechanism as the Mods panel's watcher); [`hot_reload`]
 //!   re-runs added + changed scripts, like the engine's loader.
+//! * **Context help.** [`ScriptPanelState::context_help_at_cursor`]
+//!   / [`ScriptPanelState::context_help_for_token`] look the token
+//!   under the cursor (or a selected token) up in the bundled
+//!   offline docs via `panels::docs` — local only, no model call,
+//!   and `None` (show nothing) when no doc covers the token, never
+//!   invented help. The shell renders the returned section once it
+//!   tracks the cursor; the panel side is wired now.
 //! * **Chat handoff.** [`ScriptPanelState::open_generated`] opens a
 //!   script the chat AI generated (a ```lua or ```basic block from
 //!   [`crate::chat::extract_lua_blocks`] / `extract_basic_blocks`)
@@ -447,6 +454,20 @@ pub struct ScriptPanelState {
     /// project JSON (`Project::script_breakpoints`); the shell
     /// writes this snapshot on Save and restores it on Load.
     breakpoints: BreakpointMap,
+    /// Condition expression per breakpoint line, keyed the same
+    /// way as `breakpoints` (absent = unconditional). A
+    /// condition is evaluated in the debuggee in the paused
+    /// frame's scope; a false / nil / erroring condition does
+    /// not stop. In-memory only in v0.1 (the project JSON has no
+    /// field for conditions — see `Project::script_breakpoints`).
+    conditions: HashMap<String, HashMap<usize, String>>,
+    /// Hit counts per breakpoint line, keyed like `breakpoints`,
+    /// pulled from the debug engine after every pause / finish /
+    /// failure and kept for display after the session ends.
+    breakpoint_hits: HashMap<String, HashMap<usize, u64>>,
+    /// The latest conditional-breakpoint evaluation error, if
+    /// any (a condition that errors never pauses).
+    last_condition_error: Option<String>,
     /// Live debug session, if a script is paused mid-run.
     debug: Option<DebugSession>,
     /// Watch expressions the user added (evaluated live against
@@ -493,6 +514,9 @@ impl ScriptPanelState {
             last_run: None,
             last_batch: Vec::new(),
             breakpoints: HashMap::new(),
+            conditions: HashMap::new(),
+            breakpoint_hits: HashMap::new(),
+            last_condition_error: None,
             debug: None,
             watches: Vec::new(),
             last_debug_logs: Vec::new(),
@@ -748,6 +772,32 @@ impl ScriptPanelState {
         }
     }
 
+    /// Context help for the token under a byte offset in the open
+    /// buffer: the identifier at / just before the offset (see
+    /// [`crate::panels::docs::word_at`]) looked up in the bundled
+    /// offline docs ([`crate::panels::docs::context_help_for_token`]).
+    /// Local only — no model call, no network. Returns `None`
+    /// when nothing is open, when the offset is not on an
+    /// identifier, or when no bundled doc covers the token: the
+    /// shell shows nothing in those cases, never invented help.
+    /// The shell calls this once it tracks the cursor (cursor
+    /// tracking is shell follow-up; this is the panel-side seam).
+    pub fn context_help_at_cursor(&self, cursor_byte: usize) -> Option<docs::DocSection> {
+        let open = self.open.as_ref()?;
+        let word = crate::panels::docs::word_at(&open.contents, cursor_byte)?;
+        crate::panels::docs::context_help_for_token(&word)
+    }
+
+    /// Context help for a selected token (e.g. a word the user
+    /// highlighted / clicked in the open buffer): the bundled
+    /// offline doc section for a Lua global (`create_object`), a
+    /// Basic statement (`SET PHYSICS`) or a property key (`mass`),
+    /// or `None` when no doc covers it. Local only — no model
+    /// call, no network.
+    pub fn context_help_for_token(&self, token: &str) -> Option<docs::DocSection> {
+        crate::panels::docs::context_help_for_token(token)
+    }
+
     /// Run the open buffer's contents (unsaved edits included)
     /// against the editor scene. A successful run writes the
     /// engine's scene back into the editor; a FAILED run leaves the
@@ -959,6 +1009,97 @@ impl ScriptPanelState {
         &self.watches
     }
 
+    /// Snapshot the watches (for the shell to write into
+    /// `Project::script_watches` on Save).
+    pub fn watches_snapshot(&self) -> Vec<String> {
+        self.watches.clone()
+    }
+
+    /// Replace the watches (for the shell to restore from
+    /// `Project::script_watches` on Load).
+    pub fn restore_watches(&mut self, watches: Vec<String>) {
+        self.watches = watches
+            .into_iter()
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>();
+        self.watches.dedup();
+    }
+
+    /// Set (or clear, with `None`) the condition expression for
+    /// the breakpoint on `line` of script `key`. Returns false
+    /// when there is no breakpoint on that line — a condition
+    /// without a breakpoint is meaningless.
+    pub fn set_breakpoint_condition(
+        &mut self,
+        key: &str,
+        line: usize,
+        condition: Option<String>,
+    ) -> bool {
+        if !self.has_breakpoint(key, line) {
+            return false;
+        }
+        match condition {
+            Some(expr) if !expr.trim().is_empty() => {
+                self.conditions
+                    .entry(key.to_string())
+                    .or_default()
+                    .insert(line, expr.trim().to_string());
+            }
+            _ => {
+                if let Some(per_script) = self.conditions.get_mut(key) {
+                    per_script.remove(&line);
+                    if per_script.is_empty() {
+                        self.conditions.remove(key);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// The condition expression for the breakpoint on `line` of
+    /// script `key`, if one is set.
+    pub fn breakpoint_condition(&self, key: &str, line: usize) -> Option<&str> {
+        self.conditions
+            .get(key)
+            .and_then(|m| m.get(&line))
+            .map(String::as_str)
+    }
+
+    /// Breakpoint lines of script `key` with their conditions,
+    /// for the debug engine (`None` = unconditional).
+    pub fn conditions_for(&self, key: &str) -> HashMap<usize, Option<String>> {
+        self.breakpoints_for(key)
+            .iter()
+            .map(|line| {
+                (
+                    *line,
+                    self.conditions
+                        .get(key)
+                        .and_then(|m| m.get(line))
+                        .cloned(),
+                )
+            })
+            .collect()
+    }
+
+    /// Hit count for the breakpoint on `line` of script `key`
+    /// (0 when it has never been hit this session).
+    pub fn hit_count(&self, key: &str, line: usize) -> u64 {
+        self.breakpoint_hits
+            .get(key)
+            .and_then(|m| m.get(&line))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The latest conditional-breakpoint evaluation error, if
+    /// any (a condition that errors never pauses).
+    pub fn last_condition_error(&self) -> Option<&str> {
+        self.last_condition_error.as_deref()
+    }
+
     /// Current watch values: (expression, value or `"error: ..."`).
     /// Only live while a session is paused; otherwise each value
     /// is `"(not paused)"`.
@@ -1047,7 +1188,7 @@ impl ScriptPanelState {
                 "a debug session is already running — stop it first".to_string(),
             )));
         }
-        let breakpoints = self.breakpoints_for(key).clone();
+        let breakpoints = self.conditions_for(key);
         let engine = ScriptEngine::with_scene(editor.scene.clone())?;
         let session = DebugSession {
             engine,
@@ -1057,7 +1198,7 @@ impl ScriptPanelState {
         };
         let outcome = session
             .engine
-            .debug_start(name, language, source, &breakpoints)?;
+            .debug_start_with_conditions(name, language, source, &breakpoints)?;
         Ok(self.settle_debug(editor, session, outcome))
     }
 
@@ -1100,7 +1241,7 @@ impl ScriptPanelState {
         editor: &mut EditorState,
         resume: impl FnOnce(&ScriptEngine) -> Result<DebugOutcome, scripting::ScriptError>,
     ) -> Result<DebugOutcome, ScriptPanelError> {
-        let mut session = match self.debug.take() {
+        let session = match self.debug.take() {
             Some(s) => s,
             None => {
                 return Err(ScriptPanelError::Script(scripting::ScriptError::Debug(
@@ -1115,7 +1256,7 @@ impl ScriptPanelState {
     /// Stop the session and drop the coroutine. The partial run is
     /// discarded — the editor scene is untouched (atomicity).
     pub fn debug_stop(&mut self) {
-        if let Some(mut session) = self.debug.take() {
+        if let Some(session) = self.debug.take() {
             session.engine.debug_stop();
         }
         self.debug_message = Some("Debug stopped — partial run discarded".to_string());
@@ -1123,18 +1264,36 @@ impl ScriptPanelState {
 
     /// Settle a debug outcome: keep the session while paused,
     /// commit the scene on a clean finish, discard on failure.
+    /// Hit counts and the latest condition error are pulled from
+    /// the engine here — after the session drops they would be
+    /// gone, but the panel keeps them for display.
     fn settle_debug(
         &mut self,
         editor: &mut EditorState,
         mut session: DebugSession,
         outcome: DebugOutcome,
     ) -> DebugOutcome {
+        let hits = session.engine.debug_hit_counts();
+        if !hits.is_empty() {
+            self.breakpoint_hits
+                .insert(session.key.clone(), hits);
+        }
+        if let Some(error) = session.engine.debug_last_condition_error() {
+            self.last_condition_error = Some(error);
+        }
         match &outcome {
             DebugOutcome::Paused(pause) => {
-                self.debug_message = Some(format!(
-                    "Debug paused at line {} ({:?})",
-                    pause.line, pause.reason
-                ));
+                self.debug_message = Some(if pause.deferred {
+                    format!(
+                        "Debug paused at line {} ({:?}, deferred breakpoint — landed at the next yieldable line)",
+                        pause.line, pause.reason
+                    )
+                } else {
+                    format!(
+                        "Debug paused at line {} ({:?})",
+                        pause.line, pause.reason
+                    )
+                });
                 session.last_pause = Some(pause.clone());
                 self.debug = Some(session);
             }
@@ -1877,6 +2036,65 @@ mod tests {
     }
 
     #[test]
+    fn watches_snapshot_and_restore_round_trip() {
+        let dir = tmp_scripts_dir();
+        let mut panel = ScriptPanelState::new(&dir);
+        panel.add_watch("player.health");
+        panel.add_watch("score");
+        panel.add_watch("score");
+        panel.add_watch("  ");
+        assert_eq!(panel.watches(), ["player.health", "score"]);
+        // What the shell does on Save / Load via
+        // Project::script_watches.
+        let snap = panel.watches_snapshot();
+        let mut panel2 = ScriptPanelState::new(&dir);
+        panel2.restore_watches(snap);
+        assert_eq!(panel2.watches(), ["player.health", "score"]);
+        // Restore trims, drops empties and dedups.
+        panel2.restore_watches(vec![
+            "  x  ".to_string(),
+            "".to_string(),
+            "x".to_string(),
+        ]);
+        assert_eq!(panel2.watches(), ["x"]);
+    }
+
+    #[test]
+    fn conditional_breakpoint_via_panel_false_skips_true_stops() {
+        let dir = tmp_scripts_dir();
+        let mut panel = ScriptPanelState::new(&dir);
+        panel.new_script("cond", ScriptLanguage::Lua).unwrap();
+        panel
+            .set_contents("local x = 1\nx = 2\nprint(x)\n")
+            .unwrap();
+        panel.toggle_breakpoint_for_open(2).unwrap();
+        let key = panel.open_script_key().unwrap();
+        // False condition: the run finishes without pausing.
+        assert!(panel.set_breakpoint_condition(&key, 2, Some("x > 5".to_string())));
+        assert_eq!(panel.breakpoint_condition(&key, 2), Some("x > 5"));
+        let mut ed = editor();
+        let outcome = panel.debug_start_open(&mut ed).unwrap();
+        assert!(matches!(outcome, DebugOutcome::Finished));
+        assert!(!panel.debug_active());
+        // True condition: the same breakpoint stops, and the
+        // hit count is recorded on the panel.
+        assert!(panel.set_breakpoint_condition(&key, 2, Some("x == 1".to_string())));
+        let outcome = panel.debug_start_open(&mut ed).unwrap();
+        let DebugOutcome::Paused(p) = outcome else {
+            panic!("expected pause with a true condition, got {outcome:?}");
+        };
+        assert_eq!(p.line, 2);
+        assert_eq!(panel.hit_count(&key, 2), 1);
+        // Clearing the condition makes it unconditional again.
+        assert!(panel.set_breakpoint_condition(&key, 2, None));
+        assert_eq!(panel.breakpoint_condition(&key, 2), None);
+        // A condition needs a breakpoint to attach to.
+        assert!(!panel.set_breakpoint_condition(&key, 9, Some("true".to_string())));
+        assert_eq!(panel.conditions_for(&key).get(&2), Some(&None));
+        panel.debug_stop();
+    }
+
+    #[test]
     fn debug_start_pauses_at_breakpoint_and_continue_finishes_and_commits() {
         let dir = tmp_scripts_dir();
         let mut panel = ScriptPanelState::new(&dir);
@@ -2047,6 +2265,49 @@ mod tests {
         // A Lua entry debugs fine (no breakpoints: runs to finish).
         let outcome = panel.debug_start_entry(&mut ed, "hero").unwrap();
         assert!(matches!(outcome, DebugOutcome::Finished));
+    }
+
+    #[test]
+    fn context_help_at_cursor_finds_documented_api() {
+        let dir = tmp_scripts_dir();
+        let mut panel = ScriptPanelState::new(&dir);
+        // Nothing open: no help, never an error.
+        assert!(panel.context_help_at_cursor(0).is_none());
+        panel.new_script("help", ScriptLanguage::Lua).unwrap();
+        panel
+            .set_contents("local id = create_object(\"Hero\", \"sprite\", 0, 0, 0)\n")
+            .unwrap();
+        // `create_object` spans bytes 11..24; cursor inside it.
+        let help = panel
+            .context_help_at_cursor(15)
+            .expect("create_object is a documented Lua global");
+        assert!(!help.body.is_empty());
+        // Cursor just past the identifier (on `(`) still finds it.
+        let help_on_paren = panel
+            .context_help_at_cursor(24)
+            .expect("cursor on ( after create_object still finds it");
+        assert_eq!(help_on_paren.title, help.title);
+        // An undocumented token: honest None, never invented help.
+        panel
+            .set_contents("local x = definitely_not_an_api_xyz()\n")
+            .unwrap();
+        assert!(panel.context_help_at_cursor(12).is_none());
+        // Cursor on blank space: no identifier, no help.
+        panel.set_contents("   \n").unwrap();
+        assert!(panel.context_help_at_cursor(1).is_none());
+    }
+
+    #[test]
+    fn context_help_for_token_looks_up_a_selected_token() {
+        let dir = tmp_scripts_dir();
+        let panel = ScriptPanelState::new(&dir);
+        let help = panel
+            .context_help_for_token("create_object")
+            .expect("create_object is a documented Lua global");
+        assert!(!help.body.is_empty());
+        assert!(panel.context_help_for_token("definitely_not_an_api_xyz").is_none());
+        assert!(panel.context_help_for_token("").is_none());
+        assert!(panel.context_help_for_token("   ").is_none());
     }
 
     #[test]

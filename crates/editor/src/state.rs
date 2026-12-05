@@ -99,6 +99,38 @@ pub struct EditorState {
     /// enable checkbox + IPD. Off by default — VR does nothing
     /// until the user picks a mode and ticks the checkbox.
     pub vr_panel: crate::vr_panel::VrPanelState,
+    /// Live VR session behind the VR panel, if the shell started
+    /// one (Round 4, item 36 — Phase 2b session holder). The
+    /// shell builds it from `vr_panel.to_config()` (installing
+    /// the renderer's Vulkan handles + stereo submitter on it
+    /// first, via `VrSession::install_vulkan_handles` /
+    /// `install_submitter`) and stores it here while it runs.
+    /// Session-only state, never in the project JSON. `None`
+    /// until a session starts; the shell clears this when the
+    /// session ends (see `clear_vr_session`). The panel's
+    /// `live` flag mirrors this for display.
+    pub vr_session: Option<vr_xr::session::VrSession>,
+    /// Phase 2b editor panels (one state per panel module under
+    /// `crate::panels` — the shell renders them behind its panel
+    /// picker; see each panel module's docs for its shell
+    /// insertion). All default-constructed; the app/shell points
+    /// the ones with a folder at the real project folders when a
+    /// project opens (saves, version store). Never in the project
+    /// JSON.
+    pub versioning_panel: crate::panels::versioning::VersioningPanelState,
+    pub save_panel: crate::panels::save_system::SavePanelState,
+    pub localization_panel: crate::panels::localization::LocalizationPanelState,
+    pub dialogue_panel: crate::panels::dialogue_quests::DialogueQuestsPanelState,
+    pub sprite_panel: crate::panels::sprite_editor::SpriteEditorPanelState,
+    pub prefabs_panel: crate::panels::prefabs::PrefabsPanelState,
+    pub hud_panel: crate::panels::hud::HudPanelState,
+    pub timeline_panel: crate::panels::timeline::TimelinePanelState,
+    pub enemy_ai_panel: crate::panels::enemy_ai::EnemyAiPanelState,
+    pub viewport_tools_panel: crate::panels::viewport_tools::ViewportToolsPanelState,
+    pub layouts_panel: crate::panels::editor_layouts::EditorLayoutsPanelState,
+    pub docs_panel: crate::panels::docs::DocsPanelState,
+    pub platform_panel: crate::panels::platform_services::PlatformServicesPanelState,
+    pub build_presets_panel: crate::panels::build_presets::BuildPresetsPanelState,
 }
 
 impl EditorState {
@@ -115,6 +147,24 @@ impl EditorState {
             share_panel: SharePanelState::default(),
             collab_panel: crate::collab_panel::CollabPanelState::default(),
             vr_panel: crate::vr_panel::VrPanelState::default(),
+            vr_session: None,
+            versioning_panel: crate::panels::versioning::VersioningPanelState::default(),
+            save_panel: crate::panels::save_system::SavePanelState::default(),
+            localization_panel: crate::panels::localization::LocalizationPanelState::default(),
+            dialogue_panel: crate::panels::dialogue_quests::DialogueQuestsPanelState::default(),
+            sprite_panel: crate::panels::sprite_editor::SpriteEditorPanelState::default(),
+            prefabs_panel: crate::panels::prefabs::PrefabsPanelState::default(),
+            hud_panel: crate::panels::hud::HudPanelState::default(),
+            timeline_panel: crate::panels::timeline::TimelinePanelState::default(),
+            enemy_ai_panel: crate::panels::enemy_ai::EnemyAiPanelState::default(),
+            viewport_tools_panel:
+                crate::panels::viewport_tools::ViewportToolsPanelState::default(),
+            layouts_panel: crate::panels::editor_layouts::EditorLayoutsPanelState::default(),
+            docs_panel: crate::panels::docs::DocsPanelState::default(),
+            platform_panel: crate::panels::platform_services::PlatformServicesPanelState::default(
+            ),
+            build_presets_panel:
+                crate::panels::build_presets::BuildPresetsPanelState::default(),
         }
     }
 
@@ -137,6 +187,26 @@ impl EditorState {
     /// enables nothing: gate 1 must also be on.
     pub fn set_ai_balance_enabled(&mut self, on: bool) {
         self.ai_assist.balance_enabled = on;
+    }
+
+    /// True while a live VR session is held and running.
+    pub fn vr_session_running(&self) -> bool {
+        self.vr_session
+            .as_ref()
+            .map(|s| s.is_running())
+            .unwrap_or(false)
+    }
+
+    /// Stop the held VR session, if any, and clear the holder.
+    /// Safe to call with no session held (no-op). The panel's
+    /// `live` flag is NOT cleared here — the shell reports the
+    /// stop to the panel via `vr_panel.note_stopped` so the
+    /// frame counts are recorded.
+    pub fn clear_vr_session(&mut self) {
+        if let Some(session) = self.vr_session.as_mut() {
+            session.stop();
+        }
+        self.vr_session = None;
     }
 
     /// Switch to one of the three top-level tabs (2D viewport /
@@ -190,6 +260,7 @@ impl EditorState {
             background: [0.1, 0.12, 0.18],
             lighting_quality: QualityMode::Auto,
             frame_gen: FrameGenMode::Auto,
+            respawn_point: None,
         })
     }
 
@@ -1478,6 +1549,7 @@ mod tests {
             input_bindings: input::InputMap::default(),
             gdevelop_compat: serde_json::json!({}),
             script_breakpoints: std::collections::HashMap::new(),
+            script_watches: Vec::new(),
         };
         let back = engine_core::Project::from_json(&project.to_json().unwrap()).unwrap();
         let tree = back.scenes[0]
@@ -1585,9 +1657,32 @@ mod tests {
             input_bindings: input::InputMap::default(),
             gdevelop_compat: serde_json::json!({}),
             script_breakpoints: std::collections::HashMap::new(),
+            script_watches: Vec::new(),
         };
         let json = project.to_json().unwrap();
         let back = engine_core::Project::from_json(&json).unwrap();
         assert_eq!(back.scenes[0].events.len(), 2);
+    }
+
+    #[test]
+    fn vr_session_holder_starts_empty_and_clears() {
+        let mut ed = state();
+        assert!(!ed.vr_session_running());
+        assert!(ed.vr_session.is_none());
+        ed.clear_vr_session(); // no-op with no session held
+        assert!(ed.vr_session.is_none());
+        // Hold a mock session: the holder only stores it; the
+        // shell owns starting/stopping.
+        ed.vr_panel.set_mode(crate::vr_panel::VrMode::MockPreview);
+        ed.vr_panel.set_enabled(true);
+        let config = ed.vr_panel.to_config().unwrap();
+        let session = vr_xr::session::VrSession::new(config).unwrap();
+        ed.vr_session = Some(session);
+        assert!(!ed.vr_session_running());
+        ed.vr_session.as_mut().unwrap().start().unwrap();
+        assert!(ed.vr_session_running());
+        ed.clear_vr_session();
+        assert!(ed.vr_session.is_none());
+        assert!(!ed.vr_session_running());
     }
 }

@@ -16,10 +16,14 @@
 //!   reference space, waits for the runtime's READY state, and
 //!   begins the session. It also creates the stereo swapchain
 //!   (one swapchain, two array layers, runtime-recommended size
-//!   × render scale, first runtime-offered colour format).
+//!   × render scale, first runtime-offered colour format) and
+//!   the controller action set (poses, trigger/grip/thumbstick/
+//!   buttons, haptics) with suggested bindings for the standard
+//!   interaction profiles.
 //! - Frame loop: `poll_frame` waits for and begins the frame,
 //!   acquires + waits the swapchain image, locates the
-//!   stereo views, hands each eye to the [`StereoSubmitter`]
+//!   stereo views, syncs the controller actions and reads their
+//!   states, hands each eye to the [`StereoSubmitter`]
 //!   (the renderer), releases the image, and ends the frame
 //!   with a projection layer.
 //!
@@ -40,9 +44,11 @@
 //! - The headless extension (`XR_MND_headless`, Monado) is NOT
 //!   expressible through the `openxr` crate's safe session API
 //!   (it requires a graphics binding type), so a headless
-//!   session needs raw `openxr-sys` calls — see
-//!   `examples/headless_probe.rs`, which is the emulator probe,
-//!   not the shipped path.
+//!   session needs raw `openxr-sys` calls — the shipped path
+//!   does not do that. The emulator probe is
+//!   `examples/probe_runtime.rs` (probe only, no session);
+//!   the session proof is `examples/vulkan_session.rs`, which
+//!   runs against Monado's null compositor instead.
 
 use crate::runtime::XrRuntimeBackend;
 use crate::views::{Eye, EyeView};
@@ -314,6 +320,26 @@ mod real {
         /// create the Vulkan device) must drop it before the
         /// session starts; the Vulkan handles outlive it.
         cached_instance: std::cell::RefCell<Option<(xr::Instance, xr::SystemId)>>,
+        /// Last runtime session state observed (READY, FOCUSED,
+        /// VISIBLE, STOPPING, LOSS_PENDING, EXITING). Updated
+        /// by every event drain; `None` before any session
+        /// state has been observed.
+        last_session_state: Option<xr::SessionState>,
+        /// Horizontal FOV (degrees) from the most recently
+        /// located views. The probe cannot read an FOV (the
+        /// runtime only reports it on located views), so this
+        /// is `None` until the first frame locates views — the
+        /// probe reports "unknown" instead of 0.0 until then.
+        located_fov_deg: std::cell::Cell<Option<f32>>,
+        /// Last controller-input degradation (action sync or a
+        /// per-action query failed and that frame's controllers
+        /// came back `Lost`). `None` = input is healthy.
+        input_error: Option<String>,
+        /// Interaction profiles the last `begin_session`
+        /// successfully bound controller actions to (e.g.
+        /// `khr/simple_controller`). Kept after the session
+        /// ends, so the panel can still report what was bound.
+        profiles_bound: Vec<&'static str>,
     }
 
     struct LiveSession {
@@ -326,7 +352,66 @@ mod real {
         /// Raw `VkImage` handles (`u64`) owned by the swapchain.
         swapchain_images: Vec<u64>,
         view_size: (u32, u32),
+        /// Controller action set + actions, if creation
+        /// succeeded. `None` only when the runtime refused
+        /// action sets entirely (head tracking still works;
+        /// controllers report `Lost`).
+        actions: Option<ControllerActions>,
     }
+
+    /// The controller input action set: one set, one action per
+    /// input, subaction paths `/user/hand/left` + `/user/hand/right`.
+    ///
+    /// Button bit mapping (see `ControllerState::BUTTON_NAMES`):
+    /// bit 0 trigger (value > 0.9), bit 1 squeeze (value > 0.9),
+    /// bit 2 thumbstick click, bit 3 X/A, bit 4 Y/B, bit 5 menu.
+    /// Bits 6 (system) and 7 (thumbrest) have no binding in the
+    /// standard profiles and stay 0.
+    struct ControllerActions {
+        set: xr::ActionSet,
+        pose: xr::Action<xr::Posef>,
+        trigger: xr::Action<f32>,
+        squeeze: xr::Action<f32>,
+        thumbstick: xr::Action<xr::Vector2f>,
+        thumbstick_click: xr::Action<bool>,
+        button_ax: xr::Action<bool>,
+        button_by: xr::Action<bool>,
+        menu: xr::Action<bool>,
+        haptic: xr::Action<xr::Haptic>,
+        left_space: xr::Space,
+        right_space: xr::Space,
+        left_path: xr::Path,
+        right_path: xr::Path,
+    }
+
+    /// Standard interaction profiles to suggest bindings for,
+    /// in preference order. `khr/simple_controller` is the
+    /// fallback every runtime is expected to support; the rest
+    /// cover the common headsets. A profile the runtime does
+    /// not know is skipped, never fatal — the session still
+    /// runs and head tracking still works.
+    const INTERACTION_PROFILES: [(&'static str, &'static str); 5] = [
+        (
+            "khr/simple_controller",
+            "/interaction_profiles/khr/simple_controller",
+        ),
+        (
+            "oculus/touch_controller",
+            "/interaction_profiles/oculus/touch_controller",
+        ),
+        (
+            "htc/vive_controller",
+            "/interaction_profiles/htc/vive_controller",
+        ),
+        (
+            "valve/index_controller",
+            "/interaction_profiles/valve/index_controller",
+        ),
+        (
+            "microsoft/motion_controller",
+            "/interaction_profiles/microsoft/motion_controller",
+        ),
+    ];
 
     fn app_info() -> xr::ApplicationInfo<'static> {
         xr::ApplicationInfo {
@@ -380,6 +465,10 @@ mod real {
                 frame_index: 0,
                 config: None,
                 cached_instance: std::cell::RefCell::new(None),
+                last_session_state: None,
+                located_fov_deg: std::cell::Cell::new(None),
+                input_error: None,
+                profiles_bound: Vec::new(),
             }
         }
 
@@ -404,6 +493,462 @@ mod real {
         pub fn set_submitter(&mut self, submitter: Box<dyn StereoSubmitter>) {
             self.submitter = Some(submitter);
         }
+
+        /// Last runtime session state observed, if any.
+        pub fn last_session_state(&self) -> Option<xr::SessionState> {
+            self.last_session_state
+        }
+
+        /// Interaction profiles the last session bound
+        /// controller actions to.
+        pub fn bound_profiles(&self) -> &[&'static str] {
+            &self.profiles_bound
+        }
+
+        /// Record a session state event. Terminal states are
+        /// returned so the caller can end the session.
+        fn note_session_state(&mut self, state: xr::SessionState) -> Option<xr::SessionState> {
+            self.last_session_state = Some(state);
+            match state {
+                // FOCUSED / VISIBLE / IDLE / READY: the session
+                // continues; the state is recorded and nothing
+                // else happens. SYNCHRONIZED is not a state the
+                // event stream reports for ending purposes.
+                xr::SessionState::EXITING
+                | xr::SessionState::STOPPING
+                | xr::SessionState::LOSS_PENDING => Some(state),
+                _ => None,
+            }
+        }
+    }
+
+    /// Full suggested-binding list for one interaction profile.
+    /// See the comment in [`create_controller_actions`] for why
+    /// each profile has its own list. Returns `Err` only when a
+    /// path string itself is malformed (never for a profile the
+    /// runtime dislikes — that surfaces at `suggest` time).
+    #[allow(clippy::too_many_arguments)]
+    fn bindings_for_profile<'a>(
+        instance: &xr::Instance,
+        profile: &str,
+        pose: &'a xr::Action<xr::Posef>,
+        trigger: &'a xr::Action<f32>,
+        squeeze: &'a xr::Action<f32>,
+        thumbstick: &'a xr::Action<xr::Vector2f>,
+        thumbstick_click: &'a xr::Action<bool>,
+        button_ax: &'a xr::Action<bool>,
+        button_by: &'a xr::Action<bool>,
+        menu: &'a xr::Action<bool>,
+        haptic: &'a xr::Action<xr::Haptic>,
+    ) -> Result<Vec<xr::Binding<'a>>, xr::sys::Result> {
+        let input = |side: &str, path: &str| -> Result<xr::Path, xr::sys::Result> {
+            instance.string_to_path(&format!("/user/hand/{side}/input/{path}"))
+        };
+        let output = |side: &str| -> Result<xr::Path, xr::sys::Result> {
+            instance.string_to_path(&format!("/user/hand/{side}/output/haptic"))
+        };
+        let mut b: Vec<xr::Binding<'a>> = Vec::new();
+        for side in ["left", "right"] {
+            b.push(xr::Binding::new(pose, input(side, "grip/pose")?));
+            b.push(xr::Binding::new(haptic, output(side)?));
+            match profile {
+                "khr/simple_controller" => {
+                    // No trigger/squeeze/thumbstick on a simple
+                    // controller; menu exists on both hands.
+                    b.push(xr::Binding::new(menu, input(side, "menu/click")?));
+                }
+                "oculus/touch_controller" => {
+                    b.push(xr::Binding::new(trigger, input(side, "trigger/value")?));
+                    b.push(xr::Binding::new(squeeze, input(side, "squeeze/value")?));
+                    b.push(xr::Binding::new(thumbstick, input(side, "thumbstick")?));
+                    b.push(xr::Binding::new(
+                        thumbstick_click,
+                        input(side, "thumbstick/click")?,
+                    ));
+                    // X/Y on the left, A/B on the right; menu
+                    // on the left only.
+                    let (ax, by) = if side == "left" {
+                        ("x", "y")
+                    } else {
+                        ("a", "b")
+                    };
+                    b.push(xr::Binding::new(
+                        button_ax,
+                        input(side, &format!("{ax}/click"))?,
+                    ));
+                    b.push(xr::Binding::new(
+                        button_by,
+                        input(side, &format!("{by}/click"))?,
+                    ));
+                    if side == "left" {
+                        b.push(xr::Binding::new(menu, input(side, "menu/click")?));
+                    }
+                }
+                "htc/vive_controller" => {
+                    b.push(xr::Binding::new(trigger, input(side, "trigger/value")?));
+                    // No squeeze on Vive; the thumbstick is the
+                    // trackpad.
+                    b.push(xr::Binding::new(thumbstick, input(side, "trackpad")?));
+                    b.push(xr::Binding::new(
+                        thumbstick_click,
+                        input(side, "trackpad/click")?,
+                    ));
+                    b.push(xr::Binding::new(menu, input(side, "menu/click")?));
+                }
+                "valve/index_controller" => {
+                    b.push(xr::Binding::new(trigger, input(side, "trigger/value")?));
+                    b.push(xr::Binding::new(squeeze, input(side, "squeeze/value")?));
+                    b.push(xr::Binding::new(thumbstick, input(side, "thumbstick")?));
+                    b.push(xr::Binding::new(
+                        thumbstick_click,
+                        input(side, "thumbstick/click")?,
+                    ));
+                    // A/B on both hands (no X/Y on Index); the
+                    // system button stands in for menu.
+                    b.push(xr::Binding::new(button_ax, input(side, "a/click")?));
+                    b.push(xr::Binding::new(button_by, input(side, "b/click")?));
+                    b.push(xr::Binding::new(menu, input(side, "system/click")?));
+                }
+                "microsoft/motion_controller" => {
+                    b.push(xr::Binding::new(trigger, input(side, "trigger/value")?));
+                    b.push(xr::Binding::new(thumbstick, input(side, "thumbstick")?));
+                    b.push(xr::Binding::new(
+                        thumbstick_click,
+                        input(side, "thumbstick/click")?,
+                    ));
+                    b.push(xr::Binding::new(menu, input(side, "menu/click")?));
+                }
+                _ => {}
+            }
+        }
+        Ok(b)
+    }
+
+    /// Minimal binding list (grip pose + haptic): the fallback
+    /// when a profile refuses the full list, so the pose still
+    /// binds even if an input guess was wrong.
+    fn minimal_bindings<'a>(
+        instance: &xr::Instance,
+        pose: &'a xr::Action<xr::Posef>,
+        haptic: &'a xr::Action<xr::Haptic>,
+    ) -> Result<Vec<xr::Binding<'a>>, xr::sys::Result> {
+        let mut b = Vec::new();
+        for side in ["left", "right"] {
+            b.push(xr::Binding::new(
+                pose,
+                instance.string_to_path(&format!("/user/hand/{side}/input/grip/pose"))?,
+            ));
+            b.push(xr::Binding::new(
+                haptic,
+                instance.string_to_path(&format!("/user/hand/{side}/output/haptic"))?,
+            ));
+        }
+        Ok(b)
+    }
+
+    /// Build the controller action set for a session: one set,
+    /// one action per input, suggested bindings for the
+    /// standard interaction profiles, action spaces for the
+    /// grip poses, and attach to the session (attach must happen
+    /// before `session.begin()`).
+    ///
+    /// Returns the actions plus the profiles that accepted
+    /// bindings. A runtime that refuses action sets entirely
+    /// returns an error — the caller treats that as "no
+    /// controller input" rather than failing the session.
+    fn create_controller_actions(
+        instance: &xr::Instance,
+        session: &xr::Session<xr::Vulkan>,
+    ) -> Result<(ControllerActions, Vec<&'static str>), VrError> {
+        let err = |what: &str, e: xr::sys::Result| {
+            VrError::OpenXr(format!("controller action set ({what}): {e:?}"))
+        };
+        let set = instance
+            .create_action_set("spark_gameplay", "STANBEYOND Spark gameplay", 0)
+            .map_err(|e| err("create action set", e))?;
+        let left_path = instance
+            .string_to_path("/user/hand/left")
+            .map_err(|e| err("left hand path", e))?;
+        let right_path = instance
+            .string_to_path("/user/hand/right")
+            .map_err(|e| err("right hand path", e))?;
+        let hands = [left_path, right_path];
+        let pose = set
+            .create_action::<xr::Posef>("grip_pose", "Grip pose", &hands)
+            .map_err(|e| err("grip pose action", e))?;
+        let trigger = set
+            .create_action::<f32>("trigger", "Trigger value", &hands)
+            .map_err(|e| err("trigger action", e))?;
+        let squeeze = set
+            .create_action::<f32>("squeeze", "Squeeze value", &hands)
+            .map_err(|e| err("squeeze action", e))?;
+        let thumbstick = set
+            .create_action::<xr::Vector2f>("thumbstick", "Thumbstick", &hands)
+            .map_err(|e| err("thumbstick action", e))?;
+        let thumbstick_click = set
+            .create_action::<bool>("thumbstick_click", "Thumbstick click", &hands)
+            .map_err(|e| err("thumbstick click action", e))?;
+        let button_ax = set
+            .create_action::<bool>("button_ax", "X / A button", &hands)
+            .map_err(|e| err("X/A action", e))?;
+        let button_by = set
+            .create_action::<bool>("button_by", "Y / B button", &hands)
+            .map_err(|e| err("Y/B action", e))?;
+        let menu = set
+            .create_action::<bool>("menu", "Menu button", &hands)
+            .map_err(|e| err("menu action", e))?;
+        let haptic = set
+            .create_action::<xr::Haptic>("haptic", "Haptic output", &hands)
+            .map_err(|e| err("haptic action", e))?;
+        // Suggested bindings, per profile. Each profile only
+        // accepts the paths it defines — one bad path fails the
+        // WHOLE suggestion for that profile (Monado reports
+        // ERROR_PATH_UNSUPPORTED), so every profile gets its own
+        // list, not a shared one:
+        // - simple_controller has no trigger/squeeze/thumbstick
+        //   at all (select + menu clicks only); pose + menu +
+        //   haptic bind.
+        // - touch_controller has menu on the LEFT only.
+        // - vive_controller has no squeeze; the thumbstick is
+        //   the trackpad.
+        // - index_controller uses A/B on BOTH hands (no X/Y);
+        //   its system button stands in for menu.
+        // - motion_controller (WMR) has no squeeze and no A/B.
+        // A profile whose full list is refused falls back to
+        // pose + haptic only, so a wrong guess costs the extra
+        // inputs, never the pose. A profile the runtime does
+        // not know is skipped, never fatal.
+        let mut bound: Vec<&'static str> = Vec::new();
+        for (name, profile_path) in INTERACTION_PROFILES {
+            let profile = match instance.string_to_path(profile_path) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            let full = bindings_for_profile(
+                instance,
+                name,
+                &pose,
+                &trigger,
+                &squeeze,
+                &thumbstick,
+                &thumbstick_click,
+                &button_ax,
+                &button_by,
+                &menu,
+                &haptic,
+            );
+            let attempt = |bindings: &[xr::Binding<'_>]| {
+                instance.suggest_interaction_profile_bindings(profile, bindings)
+            };
+            let bound_it = match full {
+                Ok(list) if attempt(&list).is_ok() => true,
+                _ => {
+                    // Fallback: pose + haptic only.
+                    let minimal = minimal_bindings(instance, &pose, &haptic);
+                    match minimal {
+                        Ok(list) => attempt(&list).is_ok(),
+                        Err(_) => false,
+                    }
+                }
+            };
+            if bound_it {
+                bound.push(name);
+            }
+        }
+        // Grip-pose action spaces, one per hand.
+        let left_space = pose
+            .create_space(session.clone(), left_path, xr::Posef::IDENTITY)
+            .map_err(|e| err("left grip space", e))?;
+        let right_space = pose
+            .create_space(session.clone(), right_path, xr::Posef::IDENTITY)
+            .map_err(|e| err("right grip space", e))?;
+        session
+            .attach_action_sets(&[&set])
+            .map_err(|e| err("attach action sets", e))?;
+        Ok((
+            ControllerActions {
+                set,
+                pose,
+                trigger,
+                squeeze,
+                thumbstick,
+                thumbstick_click,
+                button_ax,
+                button_by,
+                menu,
+                haptic,
+                left_space,
+                right_space,
+                left_path,
+                right_path,
+            },
+            bound,
+        ))
+    }
+
+    /// Read both controllers' states for one frame. Syncs the
+    /// action set first; any failure degrades to `Lost`
+    /// controllers with the reason recorded (first failure only)
+    /// in `error_out` (input is best-effort — a failed sync
+    /// must not fail a frame whose head tracking is fine).
+    fn query_controllers(
+        live: &LiveSession,
+        actions: &ControllerActions,
+        predicted_time: xr::Time,
+        error_out: &mut Option<String>,
+    ) -> [ControllerState; 2] {
+        if let Err(e) = live
+            .session
+            .sync_actions(&[xr::ActiveActionSet::new(&actions.set)])
+        {
+            if error_out.is_none() {
+                *error_out = Some(format!("sync controller actions: {e:?}"));
+            }
+            return [lost_controller(Hand::Left), lost_controller(Hand::Right)];
+        }
+        let mut out = [lost_controller(Hand::Left), lost_controller(Hand::Right)];
+        for (i, hand) in [Hand::Left, Hand::Right].iter().enumerate() {
+            let (path, space) = match hand {
+                Hand::Left => (actions.left_path, &actions.left_space),
+                Hand::Right => (actions.right_path, &actions.right_space),
+            };
+            out[i] =
+                query_one_controller(live, actions, path, space, predicted_time, *hand, error_out);
+        }
+        out
+    }
+
+    fn lost_controller(hand: Hand) -> ControllerState {
+        ControllerState {
+            hand,
+            pose: Pose::identity(),
+            tracking: TrackingState::Lost,
+            trigger: 0.0,
+            grip: 0.0,
+            thumbstick: [0.0, 0.0],
+            buttons: 0,
+        }
+    }
+
+    /// Read one controller's state. A failed query for one
+    /// input zeroes that input (and records the first failure
+    /// in `error_out`); a failed pose query loses that hand only.
+    #[allow(clippy::too_many_arguments)]
+    fn query_one_controller(
+        live: &LiveSession,
+        actions: &ControllerActions,
+        path: xr::Path,
+        space: &xr::Space,
+        predicted_time: xr::Time,
+        hand: Hand,
+        error_out: &mut Option<String>,
+    ) -> ControllerState {
+        let mut state = lost_controller(hand);
+        // Pose: active + located against the reference space.
+        match actions.pose.is_active(&live.session, path) {
+            Ok(true) => match space.locate(&live.space, predicted_time) {
+                Ok(loc) => {
+                    let flags = loc.location_flags;
+                    let pos_valid = flags.contains(xr::SpaceLocationFlags::POSITION_VALID);
+                    let ori_valid = flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID);
+                    state.tracking = if pos_valid && ori_valid {
+                        TrackingState::Valid
+                    } else if ori_valid {
+                        TrackingState::Limited
+                    } else {
+                        TrackingState::Lost
+                    };
+                    if state.tracking != TrackingState::Lost {
+                        state.pose = Pose::new(
+                            [
+                                loc.pose.position.x,
+                                loc.pose.position.y,
+                                loc.pose.position.z,
+                            ],
+                            [
+                                loc.pose.orientation.x,
+                                loc.pose.orientation.y,
+                                loc.pose.orientation.z,
+                                loc.pose.orientation.w,
+                            ],
+                        );
+                    }
+                }
+                Err(e) => {
+                    if error_out.is_none() {
+                        *error_out = Some(format!("locate {hand:?} controller: {e:?}"));
+                    }
+                }
+            },
+            Ok(false) => {}
+            Err(e) => {
+                if error_out.is_none() {
+                    *error_out = Some(format!("{hand:?} pose active check: {e:?}"));
+                }
+            }
+        }
+        // Scalar / vector inputs: inactive or failed reads as
+        // zero (buttons released, stick centred).
+        let float_val = |action: &xr::Action<f32>, error_out: &mut Option<String>| -> f32 {
+            match action.state(&live.session, path) {
+                Ok(s) if s.is_active => s.current_state.clamp(0.0, 1.0),
+                Ok(_) => 0.0,
+                Err(e) => {
+                    if error_out.is_none() {
+                        *error_out = Some(format!("{hand:?} float input: {e:?}"));
+                    }
+                    0.0
+                }
+            }
+        };
+        let bool_val = |action: &xr::Action<bool>, error_out: &mut Option<String>| -> bool {
+            match action.state(&live.session, path) {
+                Ok(s) => s.is_active && s.current_state,
+                Err(e) => {
+                    if error_out.is_none() {
+                        *error_out = Some(format!("{hand:?} button input: {e:?}"));
+                    }
+                    false
+                }
+            }
+        };
+        state.trigger = float_val(&actions.trigger, error_out);
+        state.grip = float_val(&actions.squeeze, error_out);
+        match actions.thumbstick.state(&live.session, path) {
+            Ok(s) if s.is_active => {
+                state.thumbstick = [
+                    s.current_state.x.clamp(-1.0, 1.0),
+                    s.current_state.y.clamp(-1.0, 1.0),
+                ];
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if error_out.is_none() {
+                    *error_out = Some(format!("{hand:?} thumbstick input: {e:?}"));
+                }
+            }
+        }
+        let mut buttons = 0u32;
+        if state.trigger > 0.9 {
+            buttons |= 1 << 0;
+        }
+        if state.grip > 0.9 {
+            buttons |= 1 << 1;
+        }
+        if bool_val(&actions.thumbstick_click, error_out) {
+            buttons |= 1 << 2;
+        }
+        if bool_val(&actions.button_ax, error_out) {
+            buttons |= 1 << 3;
+        }
+        if bool_val(&actions.button_by, error_out) {
+            buttons |= 1 << 4;
+        }
+        if bool_val(&actions.menu, error_out) {
+            buttons |= 1 << 5;
+        }
+        state.buttons = buttons;
+        state
     }
 
     impl XrRuntimeBackend for OpenXrRuntime {
@@ -438,15 +983,19 @@ mod real {
                             xr::ViewConfigurationType::PRIMARY_STEREO,
                         )
                         .unwrap_or_default();
-                    let (view_size, fov_deg) = views.first().map_or(((0, 0), 0.0), |v| {
+                    // The view configuration gives sizes, not
+                    // FOV: the runtime only reports FOV on
+                    // located views, so the probe reports the
+                    // FOV from the first located frame (if a
+                    // session has run) and unknown (`None`)
+                    // before that — never 0.0.
+                    let view_size = views.first().map_or((0, 0), |v| {
                         (
-                            (
-                                v.recommended_image_rect_width,
-                                v.recommended_image_rect_height,
-                            ),
-                            0.0,
+                            v.recommended_image_rect_width,
+                            v.recommended_image_rect_height,
                         )
                     });
+                    let fov_deg = self.located_fov_deg.get();
                     let tracking = if sys_props.tracking_properties.position_tracking {
                         "position + orientation tracking"
                     } else if sys_props.tracking_properties.orientation_tracking {
@@ -551,9 +1100,27 @@ mod real {
             let images = swapchain
                 .enumerate_images()
                 .map_err(|e| VrError::OpenXr(format!("enumerate swapchain images: {e:?}")))?;
+            // Controller actions: created + attached before
+            // `begin`. A runtime that refuses action sets does
+            // not fail the session — controllers report `Lost`
+            // and head tracking still works.
+            let actions = match create_controller_actions(&instance, &session) {
+                Ok((actions, bound)) => {
+                    self.profiles_bound = bound;
+                    self.input_error = None;
+                    Some(actions)
+                }
+                Err(e) => {
+                    self.input_error = Some(format!("controller action set unavailable: {e}"));
+                    self.profiles_bound = Vec::new();
+                    None
+                }
+            };
             // Wait for the runtime to report READY before the
             // session begins; a runtime that never gets there is
-            // reported, not hung on.
+            // reported, not hung on. EXITING / STOPPING /
+            // LOSS_PENDING before READY end the attempt with
+            // the runtime's state, not a timeout.
             let mut buffer = xr::EventDataBuffer::new();
             let mut ready = false;
             for _ in 0..600 {
@@ -561,12 +1128,13 @@ mod real {
                     Ok(Some(xr::Event::SessionStateChanged(ev))) => {
                         let state = ev.state();
                         if state == xr::SessionState::READY {
+                            self.last_session_state = Some(state);
                             ready = true;
                             break;
                         }
-                        if state == xr::SessionState::EXITING {
+                        if let Some(terminal) = self.note_session_state(state) {
                             return Err(VrError::OpenXr(format!(
-                                "runtime session state {state:?} before READY"
+                                "runtime session state {terminal:?} before READY"
                             )));
                         }
                         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -592,6 +1160,7 @@ mod real {
                 swapchain,
                 swapchain_images: images,
                 view_size: (width, height),
+                actions,
             });
             self.frame_index = 0;
             self.config = Some(config.clone());
@@ -608,22 +1177,36 @@ mod real {
                 // called blind here; if STOPPING never arrives
                 // the session is dropped without `end` (the
                 // runtime reclaims it) rather than wedging.
+                // EXITING is also terminal (the runtime already
+                // ended the session) and LOSS_PENDING means the
+                // runtime is about to lose it — `end` is
+                // attempted for any of the three.
                 let _ = live.session.request_exit();
                 let mut buffer = xr::EventDataBuffer::new();
-                let mut stopping = false;
+                let mut terminal = false;
                 for _ in 0..600 {
                     match live._instance.poll_event(&mut buffer) {
                         Ok(Some(xr::Event::SessionStateChanged(ev)))
-                            if ev.state() == xr::SessionState::STOPPING =>
+                            if matches!(
+                                ev.state(),
+                                xr::SessionState::STOPPING
+                                    | xr::SessionState::EXITING
+                                    | xr::SessionState::LOSS_PENDING
+                            ) =>
                         {
-                            stopping = true;
+                            self.last_session_state = Some(ev.state());
+                            terminal = true;
                             break;
+                        }
+                        Ok(Some(xr::Event::SessionStateChanged(ev))) => {
+                            self.last_session_state = Some(ev.state());
+                            std::thread::sleep(std::time::Duration::from_millis(10));
                         }
                         Ok(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
                         Err(_) => break,
                     }
                 }
-                if stopping {
+                if terminal {
                     let _ = live.session.end();
                 }
             }
@@ -634,27 +1217,111 @@ mod real {
             self.live.is_some()
         }
 
+        fn install_submitter(
+            &mut self,
+            submitter: Box<dyn StereoSubmitter>,
+        ) -> Result<(), VrError> {
+            if self.live.is_some() {
+                return Err(VrError::AlreadyRunning);
+            }
+            self.submitter = Some(submitter);
+            Ok(())
+        }
+
+        fn install_vulkan_handles(&mut self, handles: VulkanHandles) -> Result<(), VrError> {
+            if self.live.is_some() {
+                return Err(VrError::AlreadyRunning);
+            }
+            self.vulkan_handles = Some(handles);
+            Ok(())
+        }
+
+        fn trigger_haptic(
+            &mut self,
+            hand: Hand,
+            amplitude: f32,
+            duration_ms: u32,
+        ) -> Result<(), VrError> {
+            let Some(live) = self.live.as_ref() else {
+                // No live session: nothing to vibrate.
+                return Ok(());
+            };
+            let Some(actions) = live.actions.as_ref() else {
+                return Err(VrError::OpenXr(
+                    "no controller action set in this session — haptics unavailable".into(),
+                ));
+            };
+            let path = match hand {
+                Hand::Left => actions.left_path,
+                Hand::Right => actions.right_path,
+            };
+            let vibration = xr::HapticVibration::new()
+                .duration(xr::Duration::from_nanos(duration_ms as i64 * 1_000_000))
+                .frequency(0.0)
+                .amplitude(amplitude.clamp(0.0, 1.0));
+            actions
+                .haptic
+                .apply_feedback(&live.session, path, &vibration)
+                .map_err(|e| VrError::OpenXr(format!("haptic feedback: {e:?}")))
+        }
+
+        fn last_input_error(&self) -> Option<String> {
+            self.input_error.clone()
+        }
+
+        fn bound_interaction_profiles(&self) -> Vec<&'static str> {
+            self.profiles_bound.clone()
+        }
+
+        fn runtime_session_state(&self) -> Option<&'static str> {
+            self.last_session_state.map(|s| match s {
+                xr::SessionState::IDLE => "IDLE",
+                xr::SessionState::READY => "READY",
+                xr::SessionState::SYNCHRONIZED => "SYNCHRONIZED",
+                xr::SessionState::VISIBLE => "VISIBLE",
+                xr::SessionState::FOCUSED => "FOCUSED",
+                xr::SessionState::STOPPING => "STOPPING",
+                xr::SessionState::LOSS_PENDING => "LOSS_PENDING",
+                xr::SessionState::EXITING => "EXITING",
+                _ => "UNKNOWN",
+            })
+        }
+
         fn poll_frame(&mut self) -> Result<Option<StereoFrame>, VrError> {
             if self.live.is_none() {
                 return Err(VrError::NotRunning);
             }
             // Drain runtime events first: a session that is
-            // EXITING ends the session here, never mid-frame. The
-            // borrow of `live` is dropped before `end_session`
-            // runs, so the two never overlap.
+            // EXITING / STOPPING / LOSS_PENDING ends the session
+            // here, never mid-frame. FOCUSED / VISIBLE / other
+            // states are recorded and the frame continues — a
+            // focused headset is the normal running state, not
+            // an event to act on. The borrow of `live` is
+            // dropped before `end_session` runs, so the two
+            // never overlap.
             let mut ended_state: Option<xr::SessionState> = None;
+            let mut seen_state: Option<xr::SessionState> = None;
             {
                 let live = self.live.as_mut().unwrap();
                 let mut buffer = xr::EventDataBuffer::new();
                 while let Ok(Some(event)) = live._instance.poll_event(&mut buffer) {
                     if let xr::Event::SessionStateChanged(ev) = event {
                         let state = ev.state();
-                        if state == xr::SessionState::EXITING {
+                        seen_state = Some(state);
+                        if matches!(
+                            state,
+                            xr::SessionState::EXITING
+                                | xr::SessionState::STOPPING
+                                | xr::SessionState::LOSS_PENDING
+                        ) {
                             ended_state = Some(state);
                             break;
                         }
                     }
                 }
+            }
+            if let Some(state) = seen_state {
+                self.last_session_state = Some(state);
             }
             if let Some(state) = ended_state {
                 self.end_session();
@@ -778,6 +1445,25 @@ mod real {
                     submitter.draw_eye(Eye::Left, &left, vk_image, image_index)?;
                     submitter.draw_eye(Eye::Right, &right, vk_image, image_index)?;
                 }
+                // The runtime reports FOV only on located views:
+                // remember it so the probe can report it (before
+                // the first frame the probe says "unknown").
+                self.located_fov_deg.set(Some(left.fov.horizontal_deg()));
+                // Controllers, from the action set. No action set
+                // (the runtime refused one) means Lost hands.
+                let mut input_error: Option<String> = None;
+                let controllers = match &live.actions {
+                    Some(actions) => query_controllers(
+                        live,
+                        actions,
+                        state.predicted_display_time,
+                        &mut input_error,
+                    ),
+                    None => [lost_controller(Hand::Left), lost_controller(Hand::Right)],
+                };
+                if let Some(error) = input_error {
+                    self.input_error = Some(error);
+                }
                 Ok(StereoFrame {
                     frame_index: self.frame_index,
                     predicted_display_time_ns: state.predicted_display_time.as_nanos(),
@@ -785,26 +1471,7 @@ mod real {
                     head,
                     head_tracking,
                     views: StereoViews { left, right },
-                    controllers: [
-                        ControllerState {
-                            hand: Hand::Left,
-                            pose: Pose::identity(),
-                            tracking: TrackingState::Lost,
-                            trigger: 0.0,
-                            grip: 0.0,
-                            thumbstick: [0.0, 0.0],
-                            buttons: 0,
-                        },
-                        ControllerState {
-                            hand: Hand::Right,
-                            pose: Pose::identity(),
-                            tracking: TrackingState::Lost,
-                            trigger: 0.0,
-                            grip: 0.0,
-                            thumbstick: [0.0, 0.0],
-                            buttons: 0,
-                        },
-                    ],
+                    controllers,
                 })
             })();
             let frame = match outcome {
