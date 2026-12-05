@@ -3,6 +3,15 @@
 //! Headless model + runtime only; no UI here. The editor presents NPCs,
 //! schedules and densities as dropdowns/checkboxes (see README.md).
 //!
+//! NPCs walk: [`Population::step`] moves each ticked NPC toward its
+//! current scheduled location. Schedule location names resolve through
+//! the named-location registry ([`Population::register_location`]);
+//! the walk follows the navmesh when one is set
+//! ([`Population::set_navmesh`], read-only use of the navmesh crate's
+//! `find_path` + `PathFollower`) and is a straight line otherwise.
+//! While travelling the NPC's activity reads `Wander`; arriving
+//! restores the scheduled activity.
+//!
 //! Tick-rate scaling (documented distances, hysteresis so NPCs never flap):
 //! * **Near** — distance <= 25 m: every tick (interval 1).
 //! * **Mid** — distance <= 75 m: every 4th tick (interval 4).
@@ -11,6 +20,7 @@
 //! Mid past 30 m and only returns below 20 m; a Mid NPC only sleeps past
 //! 80 m and only wakes below 70 m.
 
+use navmesh::{NavMesh, PathFollower, Vec2 as NavVec2};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use thiserror::Error;
@@ -265,8 +275,28 @@ impl Density {
     }
 }
 
+/// Default NPC walk speed, m/s (an unhurried walk).
+pub const DEFAULT_WALK_SPEED_MPS: f32 = 1.4;
+/// How close (m, ground plane) an NPC must get to its scheduled
+/// location to count as arrived.
+pub const ARRIVAL_RADIUS_M: f32 = 0.5;
+/// Default seconds of game time per [`Population::step`] call
+/// (20 Hz ambient tick). The caller sets [`Population::tick_dt_secs`]
+/// to match its tick loop; walking distance per tick is
+/// `walk_speed_mps * tick_dt_secs`.
+pub const DEFAULT_TICK_DT_SECS: f32 = 1.0 / 20.0;
+
+fn default_walk_speed() -> f32 {
+    DEFAULT_WALK_SPEED_MPS
+}
+
 /// One NPC.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `PartialEq` is manual, not derived: the `follower` field holds a
+/// `navmesh::PathFollower`, which does not implement `PartialEq`
+/// (navmesh is read-only here), so equality compares the follower's
+/// public fields (position, waypoints, speed, current) directly.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Npc {
     pub id: String,
     pub name: String,
@@ -280,6 +310,42 @@ pub struct Npc {
     pub ticks_run: u64,
     /// Current tick band (hysteresis state — see `TickScaler`).
     pub band: TickBand,
+    /// Walk speed in m/s (ground plane). Used by [`Population::step`]
+    /// to move the NPC toward its scheduled location.
+    #[serde(default = "default_walk_speed")]
+    pub walk_speed_mps: f32,
+    /// Active walk, if the NPC is currently travelling to its
+    /// scheduled location: waypoints from the navmesh (or a straight
+    /// line when no navmesh is set) plus progress. `None` when the
+    /// NPC is at its location or has nowhere to walk to.
+    #[serde(default)]
+    pub follower: Option<PathFollower>,
+}
+
+impl PartialEq for Npc {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.home_region == other.home_region
+            && self.position == other.position
+            && self.schedule == other.schedule
+            && self.activity == other.activity
+            && self.location == other.location
+            && self.ambient == other.ambient
+            && self.ticks_run == other.ticks_run
+            && self.band == other.band
+            && self.walk_speed_mps == other.walk_speed_mps
+            && match (&self.follower, &other.follower) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.position == b.position
+                        && a.waypoints == b.waypoints
+                        && a.speed == b.speed
+                        && a.current == b.current
+                }
+                _ => false,
+            }
+    }
 }
 
 impl Npc {
@@ -305,11 +371,16 @@ impl Npc {
             ambient,
             ticks_run: 0,
             band: TickBand::Near,
+            walk_speed_mps: DEFAULT_WALK_SPEED_MPS,
+            follower: None,
         }
     }
 
     /// Advance the NPC through its day: set activity/location from the
-    /// schedule at `minutes` past midnight.
+    /// schedule at `minutes` past midnight. This only changes the
+    /// schedule state — walking toward the location is
+    /// [`Population::step`]'s job (it needs the location registry
+    /// and the navmesh, which a bare NPC does not own).
     pub fn advance_to(&mut self, minutes: u16) {
         let (activity, location) = self.schedule.activity_at(minutes);
         self.activity = *activity;
@@ -477,11 +548,29 @@ impl CrowdSpawner {
 
 /// The live population: all NPCs plus the scaler. `step` is the only
 /// per-tick entry point — it updates each NPC's band from its distance
-/// to the player and ticks only the NPCs that are due.
+/// to the player and ticks only the NPCs that are due. A ticked NPC
+/// also walks toward its scheduled location (see `locations` /
+/// `navmesh`): schedule location names resolve to coordinates through
+/// the named-location registry, and the walk follows the navmesh when
+/// one is set (straight line when none is — the world is open ground
+/// then). While travelling the NPC's activity reads `Wander`;
+/// arriving restores the scheduled activity.
 #[derive(Debug)]
 pub struct Population {
     pub npcs: Vec<Npc>,
     pub scaler: TickScaler,
+    /// Named locations: schedule location names ("home", "mill",
+    /// "tavern") -> world coordinates. The editor fills this from the
+    /// region's named places; a schedule name with no entry here is
+    /// unresolvable and the NPC stays put.
+    pub locations: HashMap<String, Vec3>,
+    /// Navmesh the NPCs walk on (`None` = straight-line walking).
+    /// Read-only use of the navmesh crate: paths come from
+    /// `NavMesh::find_path`, movement from `PathFollower::advance`.
+    pub navmesh: Option<NavMesh>,
+    /// Seconds of game time per [`Population::step`] call; walking
+    /// distance per tick is `walk_speed_mps * tick_dt_secs`.
+    pub tick_dt_secs: f32,
 }
 
 impl Default for Population {
@@ -489,6 +578,9 @@ impl Default for Population {
         Self {
             npcs: Vec::new(),
             scaler: TickScaler::default(),
+            locations: HashMap::new(),
+            navmesh: None,
+            tick_dt_secs: DEFAULT_TICK_DT_SECS,
         }
     }
 }
@@ -498,7 +590,36 @@ impl Population {
         Self {
             npcs,
             scaler: TickScaler::default(),
+            locations: HashMap::new(),
+            navmesh: None,
+            tick_dt_secs: DEFAULT_TICK_DT_SECS,
         }
+    }
+
+    /// Register (or move) a named location, e.g. `("mill", pos)`.
+    /// Schedule rows naming it resolve to `pos` from the next tick.
+    pub fn register_location(&mut self, name: impl Into<String>, position: Vec3) {
+        self.locations.insert(name.into(), position);
+    }
+
+    /// Coordinates of a named location, if registered.
+    pub fn location(&self, name: &str) -> Option<Vec3> {
+        self.locations.get(name).copied()
+    }
+
+    /// Forget a named location; NPCs scheduled there stop walking.
+    pub fn remove_location(&mut self, name: &str) -> Option<Vec3> {
+        self.locations.remove(name)
+    }
+
+    /// Set the navmesh NPCs walk on (replaces any previous one).
+    pub fn set_navmesh(&mut self, mesh: NavMesh) {
+        self.navmesh = Some(mesh);
+    }
+
+    /// Drop the navmesh: NPCs walk straight lines again.
+    pub fn clear_navmesh(&mut self) {
+        self.navmesh = None;
     }
 
     pub fn by_id(&mut self, id: &str) -> Option<&mut Npc> {
@@ -517,6 +638,13 @@ impl Population {
             npc.band = self.scaler.band_for(distance, npc.band);
             if self.scaler.should_tick(npc.band, tick) {
                 npc.advance_to(minutes);
+                walk_npc(
+                    &self.navmesh,
+                    &self.locations,
+                    self.tick_dt_secs,
+                    npc,
+                    minutes,
+                );
                 npc.ticks_run = npc.ticks_run.saturating_add(1);
                 ticked += 1;
             }
@@ -531,6 +659,84 @@ impl Population {
             .iter()
             .map(|n| (n.id.clone(), n.position))
             .collect()
+    }
+}
+
+/// Walk one NPC toward its current scheduled location for one tick.
+///
+/// * The location name (`npc.location`, set by `advance_to`) resolves
+///   through `locations`; an unregistered name means the NPC stays
+///   put (its `follower` is cleared — there is nowhere to walk to).
+/// * A new walk is planned when there is no follower, or the
+///   follower's goal is not the current location (the schedule moved
+///   on). The path comes from the navmesh when one is set
+///   (`NavMesh::find_path`); without a navmesh the path is a straight
+///   line to the goal. An unreachable goal (navmesh reports no path)
+///   leaves the NPC in place.
+/// * While travelling the NPC's activity reads [`Activity::Wander`];
+///   arriving (the follower reaches its final waypoint) clears the
+///   follower and restores the scheduled activity for `minutes`.
+/// * Movement is ground-plane only (`x`/`z`); `y` is untouched.
+///   Distance per tick is `npc.walk_speed_mps * tick_dt_secs`.
+fn walk_npc(
+    navmesh: &Option<NavMesh>,
+    locations: &HashMap<String, Vec3>,
+    tick_dt_secs: f32,
+    npc: &mut Npc,
+    minutes: u16,
+) {
+    let Some(target) = locations.get(&npc.location).copied() else {
+        npc.follower = None;
+        return;
+    };
+    if !npc.walk_speed_mps.is_finite() || npc.walk_speed_mps <= 0.0 {
+        // Cannot walk: stay put (no follower, scheduled activity).
+        npc.follower = None;
+        return;
+    }
+    let goal = NavVec2::new(target.x, target.z);
+    let start = NavVec2::new(npc.position.x, npc.position.z);
+    let goal_changed = match &npc.follower {
+        None => true,
+        Some(follower) => {
+            follower.reached_goal()
+                || follower
+                    .waypoints
+                    .last()
+                    .copied()
+                    .is_none_or(|last| last != goal)
+        }
+    };
+    if goal_changed {
+        if start.distance(goal) <= ARRIVAL_RADIUS_M {
+            // Already there: no walk, scheduled activity stands.
+            npc.follower = None;
+            return;
+        }
+        let waypoints = match navmesh {
+            Some(mesh) => match mesh.find_path(start, goal) {
+                Ok(waypoints) => waypoints,
+                Err(_) => return, // unreachable on the navmesh: stay put.
+            },
+            None => vec![goal],
+        };
+        npc.follower = Some(PathFollower::new(start, waypoints, npc.walk_speed_mps));
+        npc.activity = Activity::Wander;
+    }
+    if let Some(follower) = npc.follower.as_mut() {
+        let arrived = follower.advance(tick_dt_secs.max(0.0));
+        npc.position.x = follower.position.x;
+        npc.position.z = follower.position.z;
+        if arrived {
+            npc.follower = None;
+            let (activity, _) = npc.schedule.activity_at(minutes);
+            npc.activity = *activity;
+        } else {
+            // Still travelling: the activity reads Wander every
+            // tick, not just on the planning tick — `advance_to`
+            // resets it to the scheduled activity each tick first.
+            npc.activity = Activity::Wander;
+        }
     }
 }
 
@@ -863,6 +1069,148 @@ mod tests {
         assert_eq!(ticks["mid"], 25, "mid NPC must tick every 4th tick");
         assert_eq!(ticks["far"], 0, "far NPC must accumulate zero ticks");
         assert_eq!(pop.npcs[2].band, TickBand::Far);
+    }
+
+    #[test]
+    fn npc_walks_toward_its_scheduled_location_over_ticks() {
+        let mut pop = Population::new(vec![Npc::new(
+            "n1",
+            "Mara",
+            "village",
+            Vec3::new(0.0, 0.0, 0.0),
+            day_schedule(),
+            AmbientBehaviour::Wander,
+        )]);
+        pop.tick_dt_secs = 1.0;
+        pop.npcs[0].walk_speed_mps = 1.0;
+        pop.register_location("mill", Vec3::new(10.0, 0.0, 0.0));
+        let player = Vec3::new(0.0, 0.0, 0.0);
+        // 08:00 is Work at the mill, 10 m away.
+        let start = pop.npcs[0].position;
+        for tick in 0..5u64 {
+            pop.step(tick, &player, 480);
+        }
+        let pos = pop.npcs[0].position;
+        assert!(
+            (pos.x - 5.0).abs() < 1e-5,
+            "after 5 ticks at 1 m/s the NPC must be 5 m toward the mill: {pos:?}"
+        );
+        assert!((pos.z - start.z).abs() < 1e-5);
+        assert_eq!(
+            pop.npcs[0].activity,
+            Activity::Wander,
+            "travelling reads Wander"
+        );
+        assert!(pop.npcs[0].follower.is_some(), "a walk is in progress");
+        // Five more ticks: arrival switches the activity to Work.
+        for tick in 5..10u64 {
+            pop.step(tick, &player, 480);
+        }
+        let pos = pop.npcs[0].position;
+        assert!(
+            (pos.x - 10.0).abs() < 1e-5,
+            "arrived at the mill: {pos:?}"
+        );
+        assert_eq!(pop.npcs[0].activity, Activity::Work, "arriving restores Work");
+        assert!(pop.npcs[0].follower.is_none(), "walk is done");
+        // And it stays there on further ticks.
+        pop.step(10, &player, 480);
+        assert!((pop.npcs[0].position.x - 10.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn npc_walks_around_an_obstacle_on_the_navmesh() {
+        use navmesh::{NavmeshBuilder, Rect};
+        // Open ground 0..20, with a 2x4 block across the straight
+        // path from (0, 10) to (20, 10).
+        let mesh = NavmeshBuilder::new(Rect::new(0.0, 0.0, 20.0, 20.0))
+            .obstacle(Rect::new(9.0, 8.0, 11.0, 12.0))
+            .build()
+            .unwrap();
+        let mut pop = Population::new(vec![Npc::new(
+            "n1",
+            "Mara",
+            "village",
+            Vec3::new(0.5, 0.0, 10.0),
+            day_schedule(),
+            AmbientBehaviour::Wander,
+        )]);
+        pop.tick_dt_secs = 0.5;
+        pop.npcs[0].walk_speed_mps = 2.0;
+        pop.set_navmesh(mesh);
+        pop.register_location("mill", Vec3::new(19.5, 0.0, 10.0));
+        let player = Vec3::new(10.0, 0.0, 10.0);
+        let mut max_detour: f32 = 0.0;
+        let mut entered_obstacle = false;
+        for tick in 0..60u64 {
+            pop.step(tick, &player, 480);
+            let p = pop.npcs[0].position;
+            max_detour = max_detour.max((p.z - 10.0).abs());
+            if p.x > 9.0 && p.x < 11.0 && p.z > 8.0 && p.z < 12.0 {
+                entered_obstacle = true;
+            }
+            if pop.npcs[0].follower.is_none() {
+                break;
+            }
+        }
+        assert!(!entered_obstacle, "the walk must never cross the obstacle");
+        assert!(
+            max_detour > 0.5,
+            "the path must detour around the block (max |dz| = {max_detour})"
+        );
+        let pos = pop.npcs[0].position;
+        assert!(
+            (pos.x - 19.5).abs() < 1e-5 && (pos.z - 10.0).abs() < 1e-5,
+            "arrived at the mill around the obstacle: {pos:?}"
+        );
+        assert_eq!(pop.npcs[0].activity, Activity::Work);
+    }
+
+    #[test]
+    fn npc_with_unreachable_or_unknown_location_stays_put() {
+        use navmesh::{NavmeshBuilder, Rect};
+        // A wall sealing the ground in two: the mill is unreachable.
+        let mesh = NavmeshBuilder::new(Rect::new(0.0, 0.0, 20.0, 20.0))
+            .obstacle(Rect::new(9.0, 0.0, 11.0, 20.0))
+            .build()
+            .unwrap();
+        let mut pop = Population::new(vec![Npc::new(
+            "n1",
+            "Mara",
+            "village",
+            Vec3::new(0.5, 0.0, 10.0),
+            day_schedule(),
+            AmbientBehaviour::Wander,
+        )]);
+        pop.tick_dt_secs = 1.0;
+        pop.set_navmesh(mesh);
+        pop.register_location("mill", Vec3::new(19.5, 0.0, 10.0));
+        let player = Vec3::new(0.0, 0.0, 0.0);
+        for tick in 0..5u64 {
+            pop.step(tick, &player, 480);
+        }
+        assert_eq!(
+            pop.npcs[0].position,
+            Vec3::new(0.5, 0.0, 10.0),
+            "no path across the wall: stays put"
+        );
+        assert!(pop.npcs[0].follower.is_none());
+        assert_eq!(pop.npcs[0].activity, Activity::Work);
+
+        // Unknown location name (never registered): also stays put.
+        let mut pop2 = Population::new(vec![Npc::new(
+            "n2",
+            "Joren",
+            "village",
+            Vec3::new(0.0, 0.0, 0.0),
+            day_schedule(),
+            AmbientBehaviour::Wander,
+        )]);
+        pop2.tick_dt_secs = 1.0;
+        for tick in 0..5u64 {
+            pop2.step(tick, &player, 480);
+        }
+        assert_eq!(pop2.npcs[0].position, Vec3::new(0.0, 0.0, 0.0));
     }
 
     #[test]

@@ -20,7 +20,7 @@ collaboration is off: the editor only constructs a
 |---|---|
 | `op` | `Op` / `OpKind`: the five edit kinds + validation (whitelisted fields, ranges mirroring the editor inspector). Bad ops are rejected, never panics. |
 | `doc` | `CollabDoc`: the shared `Project` + Lamport clock + per-field last-writer-wins stamps + object/event ordering keys + the full op log (losers kept). |
-| `wire` | `SPK2` UDP datagram protocol: `Hello` / `JoinAck` / chunked `Snapshot` (`SnapshotStart` + `SnapshotChunk`) / `Op` / `Presence` / `Joined` / `Bye`. Decoders reject garbage without panicking. |
+| `wire` | `SPK2` UDP datagram protocol: `Hello` (carries the session token) / `AuthRejected` / `JoinAck` / chunked `Snapshot` (`SnapshotStart` + `SnapshotChunk` + per-chunk `ChunkAck`) / `Op` (+ `OpAck`, ack/retry to a cap, then reported) / `Presence` / `Joined` / `Bye`. Decoders reject garbage without panicking. |
 | `presence` | `PresenceList`: peer names + selected object, with 10 s staleness pruning. |
 | `session` | `CollabSession`: host/join handshake, join-accept flow, op + presence exchange over the netcode transport. |
 
@@ -43,8 +43,9 @@ One op = one user edit:
 | `add_event_row` | Append a validated event row (when/condition/action must be in the editor catalogs). |
 
 Every op carries `seq` (per-origin sequence, for dedupe — the
-transport re-sends each op 3× over UDP) and a Lamport stamp
-`(lamport, origin)`.
+transport retransmits an unacknowledged op until its `OpAck`
+arrives or the retry cap is hit) and a Lamport stamp
+`(lamport, origin)`, plus `scene` (the scene index it addresses).
 
 ## Conflict rule (last-writer-wins per object field)
 
@@ -65,12 +66,20 @@ transport re-sends each op 3× over UDP) and a Lamport stamp
 * **Event rows:** rows sort by the stamp of the `AddEventRow` op
   that added them, so concurrent adds converge to one row order.
 
-Collaboration edits the project's **first scene** (the main scene).
-Other scenes travel along untouched in the project JSON.
+Collaboration edits ANY scene: every op carries the scene index
+it addresses (`Op::scene`), and the document routes it to
+`project.scenes[scene]` — objects, field stamps, creation order,
+delete tombstones, pending edits and event rows are all tracked
+per scene. The same object id in two scenes is two independent
+objects. An op for a scene the receiving project does not have is
+rejected, never misrouted. Snapshots are the whole project JSON,
+so they always cover every scene.
 
 ## Join flow (host's project wins — only with explicit accept)
 
-1. Joiner sends `Hello` (re-sent until acknowledged).
+1. Joiner sends `Hello` (re-sent until acknowledged), carrying
+   its session token; a host with a token configured answers a
+   mismatch with `AuthRejected` instead of `JoinAck`.
 2. Host replies `JoinAck` + a chunked snapshot (its full project
    JSON, split into ≤700-char pieces — the reused netcode
    transport receives into a 1024-byte buffer, so a whole project
@@ -157,13 +166,21 @@ an added field with a default, no existing behaviour changed).
 - **2 peers only** (host + one joiner), like the netcode session.
   3+ peers is post-v0.1.
 - **Loopback + LAN only.** No encryption, no NAT traversal, no
-  internet play, no authentication: anyone who can reach the UDP
-  port can join. (Same limits as item 10.)
-- **UDP redundancy, not reliability:** each op is sent 3× and
-  deduped on `(origin, seq)`, but a burst that loses all three
-  copies loses the op — there is no ack/retry yet. On loopback
-  and a quiet LAN this does not happen in practice; a lossy
-  network wants an acked resend (post-v0.1).
+  internet play. The handshake has a host-set token (`Hello`
+  carries the token; a mismatch is answered `AuthRejected` and
+  never connects), but the token travels in cleartext and is not
+  encryption: a host with no token configured still accepts any
+  Hello, and internet play must NOT be claimed secure until DTLS
+  lands. (Same limits as item 10.)
+- **Ack/retry, not fire-and-forget:** each op is sent once and
+  retransmitted until the peer's `OpAck` arrives (or the retry
+  cap — 5 sends — is hit, then the op is reported as
+  unacknowledged in the session stats + `last_error`, never
+  silently dropped). Snapshot chunks are acked per chunk
+  (`ChunkAck`) and retransmitted the same way. The receiver
+  dedupes on `(origin, seq)`, so a retransmission never applies
+  twice. Loss is proven recoverable by the loopback tests that
+  drop the first op / chunk on purpose.
 - **Snapshot size cap:** snapshots are chunked, so ordinary
   projects join fine; the joiner refuses a snapshot claiming
   more than 10 MB of project JSON (a sanity cap against a
@@ -174,12 +191,9 @@ an added field with a default, no existing behaviour changed).
   internet play, and two-machine determinism still need two real
   machines.** What was proven here: two instances on one machine,
   real UDP, op sync + conflict convergence + join-accept +
-  presence. What was NOT proven: any real-network behaviour, or
-  the GPUI/Android rendering of the panel (state only — the shell
-  renders it).
-- **First scene only:** collaboration edits `scenes[0]`. A
-  multi-scene project's other scenes sync only as inert JSON
-  inside the snapshot, not as live-editable scenes.
+  presence + ack/retry loss recovery + multi-scene routing. What
+  was NOT proven: any real-network behaviour, or the GPUI/Android
+  rendering of the panel (state only — the shell renders it).
 
 ## Dependencies and licences
 

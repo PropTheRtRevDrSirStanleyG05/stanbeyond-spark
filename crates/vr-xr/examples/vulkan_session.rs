@@ -10,28 +10,69 @@
 // Usage (Monado service must be running headless first):
 //   XDG_RUNTIME_DIR=/tmp/xdg XRT_COMPOSITOR_NULL=1 monado-service &
 //   cargo run -p vr-xr --example vulkan_session -- 5
+//   cargo run -p vr-xr --example vulkan_session -- 5 --test-submitter
 //
 // Exit code 0 + "SESSION PROOF: ..." means a session ran and
 // frames flowed. Any failure prints where it stopped — a
 // failure here is a finding, not a crash to hide: with the
 // null compositor the runtime may refuse swapchains, in which
 // case the session proves nothing about rendering and the
-// headless probe (`examples/headless_session.rs`) is the
-// fallback. No submitter is installed, so frames end with no
-// composition layers — poses flow, nothing is displayed.
+// headless probe (`examples/probe_runtime.rs`) is the
+// fallback. No submitter is installed by default, so frames end
+// with no composition layers — poses flow, nothing is displayed.
+//
+// `--test-submitter` installs a recording submitter (it counts
+// `draw_eye` calls and records the swapchain image handles, but
+// draws nothing — no real rendering) through the session-level
+// install path (`VrSession::install_submitter`). With it, frames
+// end WITH a real `CompositionLayerProjection`, which proves the
+// submit + composition path end to end; without a real renderer
+// the layer's images are undrawn, so this proves composition
+// plumbing, not visible output.
 
 use openxr as xr;
+use std::cell::Cell;
 use std::ffi::{c_char, c_void, CString};
-use vr_xr::openxr_backend::{OpenXrRuntime, VulkanHandles};
+use std::rc::Rc;
+use vr_xr::openxr_backend::{OpenXrRuntime, StereoSubmitter, VulkanHandles};
 use vr_xr::session::{BackendChoice, VrConfig, VrSession};
+use vr_xr::views::Eye;
+use vr_xr::VrError;
 
 type PfnGetInstanceProcAddr = xr::sys::platform::VkGetInstanceProcAddr;
 
+/// Recording submitter for `--test-submitter`: counts
+/// `draw_eye` calls and records whether the swapchain image
+/// handle was non-null. It draws nothing — the point is to
+/// prove the backend's submit path (draw per eye, then end the
+/// frame WITH a projection layer) runs against a real runtime,
+/// not to produce visible output.
+struct TestSubmitter {
+    draws: Rc<Cell<u32>>,
+    images_seen: Rc<Cell<u32>>,
+}
+
+impl StereoSubmitter for TestSubmitter {
+    fn draw_eye(
+        &mut self,
+        eye: Eye,
+        _view: &vr_xr::EyeView,
+        vk_image: *const c_void,
+        _image_index: u32,
+    ) -> Result<(), VrError> {
+        self.draws.set(self.draws.get() + 1);
+        if !vk_image.is_null() {
+            self.images_seen.set(self.images_seen.get() + 1);
+        }
+        println!("  test-submitter: draw_eye({eye:?}) on image {vk_image:p}");
+        Ok(())
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let want_frames: u64 = std::env::args()
-        .nth(1)
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(5);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let want_frames: u64 = args.first().and_then(|a| a.parse().ok()).unwrap_or(5);
+    let test_submitter = args.iter().any(|a| a == "--test-submitter");
 
     // --- Vulkan loader (ash) ---------------------------------------
     let ash_entry = unsafe { ash::Entry::load()? };
@@ -164,14 +205,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         Box::new(backend),
     )?;
+    // With --test-submitter, install the recording submitter
+    // through the session-level install path — this is the path
+    // the renderer will use for its real submitter.
+    let (draws, images_seen) = (Rc::new(Cell::new(0u32)), Rc::new(Cell::new(0u32)));
+    if test_submitter {
+        session.install_submitter(Box::new(TestSubmitter {
+            draws: draws.clone(),
+            images_seen: images_seen.clone(),
+        }))?;
+        println!("test submitter installed via VrSession::install_submitter");
+    }
     let info = session.probe().clone();
     println!("probe: {}", info.status_line());
     println!(
         "recommended view size: {}x{}",
         info.recommended_view_size.0, info.recommended_view_size.1
     );
+    match info.horizontal_fov_deg {
+        Some(deg) => println!("probe horizontal FOV: {:.1} deg", deg),
+        None => println!("probe horizontal FOV: unknown (no located views yet)"),
+    }
     session.start()?;
     println!("session started (backend: {})", session.backend_name());
+    println!(
+        "bound interaction profiles: {:?}",
+        session.bound_interaction_profiles()
+    );
+    if let Some(e) = session.last_input_error() {
+        println!("input note: {}", e);
+    }
 
     // A real scene: the frame loop below drives its camera from
     // the runtime head pose, exactly as the play loop does.
@@ -192,12 +255,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             camera_settings: Some(Default::default()),
             material: Default::default(),
             auto_collider: Default::default(),
+            video: None,
+            enemy: None,
+            soft_body: None,
         }],
         events: vec![],
         active_camera_id: Some("cam".to_string()),
         background: [0.0; 3],
         lighting_quality: Default::default(),
         frame_gen: Default::default(),
+        respawn_point: None,
     };
 
     let mut got = 0u64;
@@ -206,11 +273,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(frame) => {
                 got += 1;
                 session.apply_to_scene(&mut scene);
+                let left = frame.controller(vr_xr::Hand::Left);
+                let right = frame.controller(vr_xr::Hand::Right);
                 println!(
-                    "frame {}: t={}ns render={} head=({:.3},{:.3},{:.3}) quat=({:.3},{:.3},{:.3},{:.3}) tracking={:?} left_fov=({:.1}..{:.1}deg) right_fov=({:.1}..{:.1}deg)",
+                    "frame {}: t={}ns render={} state={:?} head=({:.3},{:.3},{:.3}) quat=({:.3},{:.3},{:.3},{:.3}) tracking={:?} left_fov=({:.1}..{:.1}deg) right_fov=({:.1}..{:.1}deg)",
                     frame.frame_index,
                     frame.predicted_display_time_ns,
                     frame.should_render,
+                    session.runtime_session_state(),
                     frame.head.position[0],
                     frame.head.position[1],
                     frame.head.position[2],
@@ -223,6 +293,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     frame.views.left.fov.vertical_deg(),
                     frame.views.right.fov.horizontal_deg(),
                     frame.views.right.fov.vertical_deg(),
+                );
+                println!(
+                    "  controllers: L tracking={:?} trigger={:.2} grip={:.2} stick=({:.2},{:.2}) buttons={:#010b} | R tracking={:?} trigger={:.2} grip={:.2} stick=({:.2},{:.2}) buttons={:#010b}",
+                    left.tracking,
+                    left.trigger,
+                    left.grip,
+                    left.thumbstick[0],
+                    left.thumbstick[1],
+                    left.buttons,
+                    right.tracking,
+                    right.trigger,
+                    right.grip,
+                    right.thumbstick[0],
+                    right.thumbstick[1],
+                    right.buttons,
                 );
             }
             None => {
@@ -241,10 +326,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "scene camera after {} frames: pos=({:.4},{:.4},{:.4}) rot=({:.4},{:.4},{:.4}) — the runtime head pose is driving the scene camera",
         got, cam.position.x, cam.position.y, cam.position.z, cam.rotation.x, cam.rotation.y, cam.rotation.z
     );
-    println!(
-        "SESSION PROOF: {} stereo frames flowed from Monado ({} produced, {} tracking-lost); session ended cleanly. NOTE: no submitter was installed, so frames ended with no composition layers — poses proven, display NOT proven.",
-        got, session.frames_produced, session.frames_tracking_lost
-    );
+    if test_submitter {
+        println!(
+            "SESSION PROOF: {} stereo frames flowed from Monado ({} produced, {} tracking-lost); session ended cleanly — with the test submitter installed (see COMPOSITION PROOF below).",
+            got, session.frames_produced, session.frames_tracking_lost
+        );
+    } else {
+        println!(
+            "SESSION PROOF: {} stereo frames flowed from Monado ({} produced, {} tracking-lost); session ended cleanly. NOTE: no submitter was installed, so frames ended with no composition layers — poses proven, display NOT proven.",
+            got, session.frames_produced, session.frames_tracking_lost
+        );
+    }
+    if test_submitter {
+        println!(
+            "COMPOSITION PROOF (test submitter): {} draw_eye calls across {} frames, {} with a non-null swapchain image — frames ended WITH a real CompositionLayerProjection. The layer's images were undrawn (the test submitter draws nothing), so this proves the submit/composition plumbing, not visible output; a real renderer submitter is still needed for a visible headset image.",
+            draws.get(),
+            got,
+            images_seen.get()
+        );
+    }
+    // Probe again after the session: the FOV now comes from a
+    // located view, so it must be known (not "unknown").
+    let after = session.probe().clone();
+    match after.horizontal_fov_deg {
+        Some(deg) => println!("probe horizontal FOV after session: {:.1} deg", deg),
+        None => println!("probe horizontal FOV after session: STILL unknown (no view was located)"),
+    }
     // Keep the Vulkan handles alive until here; dropping the
     // ash Instance would destroy the device the session used.
     drop(ash_instance);

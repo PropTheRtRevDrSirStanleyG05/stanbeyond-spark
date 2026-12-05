@@ -7,8 +7,9 @@
 //! On native non-WASM targets, [`FfmpegCliDecoder`] uses system-installed
 //! `ffmpeg` and `ffprobe` to decode real frames. The native renderer can
 //! composite a supplied frame, and the desktop GPUI editor has a native
-//! preview panel driven by the editor's transport controller. Android/Web
-//! still need platform decoder integration.
+//! preview panel driven by the editor's transport controller. Android has
+//! a MediaCodec backend ([`MediaCodecDecoder`]); Web has a browser-native
+//! sampler ([`web::HtmlVideoDecoder`] + [`web::WebVideoSession`]).
 //!
 //! - [`VideoAsset`] — a video file reference (path, format, loop,
 //!   volume) as serde data in the project JSON.
@@ -22,40 +23,83 @@
 //!   built and tested today.
 //! - [`FfmpegCliDecoder`] — an optional native backend using installed
 //!   FFmpeg executables; it is not bundled with the engine.
+//! - [`worker::AsyncPlaybackSession`] — the same transport over a
+//!   background decode thread: `step` never blocks on decode, seeks
+//!   use ffmpeg input seeking (`-ss` + `-copyts`) instead of a full
+//!   rescan.
+//! - [`audio`] — audio-track extraction ([`audio::VideoAudioSource`],
+//!   implemented by the FFmpeg backend) and [`audio::VideoAudioSync`],
+//!   which drives an [`audio::AudioSink`] from the session clock.
+//!   The Kira-backed sink ([`audio::KiraAudioSink`], feature
+//!   `native-audio`) routes through the existing `sfx` crate's
+//!   `KiraAudioOutput`.
+//! - [`timeline::VideoTimelineBinding`] /
+//!   [`timeline::TimelineVideoDriver`] — bind timeline rows to video
+//!   assets and drive a session from timeline time (the timeline crate
+//!   itself is untouched).
 //!
 //! The native backend decodes formats supported by the installed FFmpeg
 //! build. [`VideoPlaybackSession`] advances the player and selects frames
 //! by presentation timestamp. Native callers can pass its latest frame to
-//! the renderer. Session decoding is synchronous; a real-time host should
-//! move decode work off the render thread. Android/Web require platform
-//! decoder backends; timeline-row integration and audio are still open.
+//! the renderer. Synchronous session decoding happens on the calling
+//! thread — hosts that cannot tolerate that should use
+//! [`worker::AsyncPlaybackSession`].
 //!
-//! ## Platform work remaining
+//! ## Platform status (Phase 2b)
 //!
-//! Android can use MediaCodec, and Web can use browser-native decoding;
-//! either backend should implement [`VideoDecoder`]. The FFmpeg CLI
-//! backend only runs a system-installed executable. Packaging must not
-//! bundle a GPL FFmpeg build; any shipped FFmpeg distribution must satisfy
-//! the project's dynamic-linking and licence requirements.
+//! * Native: FFmpeg CLI decode + fast seeks + audio extraction +
+//!   background decode worker. Verified with generated MP4s.
+//! * Android: MediaCodec backend exists ([`MediaCodecDecoder`] over
+//!   `AMediaExtractor` + `AMediaCodec`, YUV420→RGBA in-crate).
+//!   Compile-checked for `aarch64-linux-android`; **never run on a
+//!   phone** — do not claim Android playback works until it does.
+//! * Web: browser-native `HTMLVideoElement` + canvas readback
+//!   ([`web::HtmlVideoDecoder`]) behind the polling
+//!   [`web::WebVideoSession`]. `cargo check` for wasm32 passes and the
+//!   session logic is unit-tested; **browser-load proof is not done**
+//!   (no browser here).
 //!
 //! ## Editor seam
 //!
 //! - Cutscene/timeline editor (item 23, `crates/timeline`): the native
 //!   GPUI preview panel already drives a `VideoPreviewController` and
-//!   displays its PTS-selected frames; timeline rows are not yet bound to
-//!   [`VideoAsset`] or [`VideoPlayer`].
+//!   displays its PTS-selected frames; timeline rows bind to
+//!   [`VideoAsset`] through [`timeline::VideoTimelineBinding`] (see
+//!   that module's insertion spec).
 //! - Native renderer: `Renderer::render_presented_with_video` and
 //!   `render_to_image_with_video` draw the supplied latest frame as a
-//!   fullscreen texture over the scene. The host still owns session timing,
-//!   audio, and the choice to display a frame.
+//!   fullscreen texture over the scene. The host still owns session
+//!   timing and the choice to display a frame; audio is owned by
+//!   [`audio::VideoAudioSync`].
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod audio;
+pub mod timeline;
+pub mod worker;
+#[cfg(any(target_os = "android", test))]
+mod android;
+#[cfg(any(target_os = "android", test))]
+pub use android::{
+    CodecPipeline, DecodedSample, MediaCodecDecoder, VideoStreamInfo, yuv420_to_rgba,
+};
+#[cfg(target_os = "android")]
+pub use android::{AndroidDecoder, NdkPipeline};
+#[cfg(test)]
+pub use android::ScriptedPipeline;
+pub mod web;
+
+pub use audio::{AudioSink, AudioTrack, VideoAudioSource, VideoAudioSync};
+#[cfg(all(feature = "native-audio", not(target_family = "wasm")))]
+pub use audio::KiraAudioSink;
+pub use timeline::{TimelineVideoDriver, VideoTimelineBinding};
+pub use worker::AsyncPlaybackSession;
+
 #[cfg(not(target_family = "wasm"))]
 mod ffmpeg_cli;
 #[cfg(not(target_family = "wasm"))]
-pub use ffmpeg_cli::FfmpegCliDecoder;
+pub use ffmpeg_cli::{FfmpegCliDecoder, AUDIO_SAMPLE_RATE};
 
 #[derive(Debug, Error)]
 pub enum VideoError {

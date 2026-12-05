@@ -10,8 +10,9 @@
 //! Finite elements and time integration are still numerical
 //! discretizations of continuum mechanics; this crate does not claim an
 //! exact closed-form continuum solution. The older [`SoftBlob`] API is
-//! retained for compatibility and remains an explicitly documented,
-//! translation-only shape-matching approximation.
+//! deprecated but retained for compatibility and remains an explicitly
+//! documented, translation-only shape-matching approximation; new code
+//! should use [`TetrahedralBody::from_sphere_surface`] instead.
 //!
 //! # Model
 //!
@@ -25,10 +26,12 @@
 //! * [`Rope`] is a 1-D chain of particles; [`Cloth`] is a 2-D grid with
 //!   structural (horizontal/vertical) constraints. Both are built by
 //!   constructors and stepped by the same solver.
-//! * [`SoftBlob`] is the legacy approximate sphere model; use
-//!   [`TetrahedralBody`] when material-based volumetric deformation is
-//!   required. FEM nodes use explicit velocities, lumped masses, positive
-//!   tetrahedral rest volumes, and reject inverted elements transactionally.
+//! * [`SoftBlob`] is deprecated (legacy approximate sphere model);
+//!   use [`TetrahedralBody::from_sphere_surface`] when material-based
+//!   volumetric deformation is required, or convert with
+//!   [`SoftBlob::to_fem_body`]. FEM nodes use explicit velocities,
+//!   lumped masses, positive tetrahedral rest volumes, and reject
+//!   inverted elements transactionally.
 //!   Surface tetrahedralization is available for closed convex boundaries,
 //!   closed genus-zero star-shaped boundaries with an explicit kernel witness,
 //!   and non-star-shaped volumes supplied as conforming convex-cell
@@ -37,6 +40,7 @@
 //!   triangle surfaces; it is not bundled or linked into this crate.
 
 pub mod fem;
+pub mod seam;
 pub use fem::{DeformedSurfaceMesh, FemNode, FemStepParams, NeoHookeanMaterial, TetrahedralBody};
 #[cfg(not(target_family = "wasm"))]
 pub use fem::{FtetwildError, FtetwildOptions};
@@ -534,6 +538,16 @@ impl Cloth {
 /// A soft-body blob: particles in a ball, neighbour constraints plus a
 /// translation-only shape-matching pull (see the module docs for the
 /// honest limits of this approximation).
+///
+/// Deprecated: kept as a compatibility alias over the legacy verlet
+/// behaviour. New code should use
+/// [`TetrahedralBody::from_sphere_surface`] for a real continuum blob
+/// (volume-preserving, with rotation); an existing blob converts with
+/// [`SoftBlob::to_fem_body`]. The type and its tests keep passing; it
+/// is not deleted.
+#[deprecated(
+    note = "legacy translation-only shape matching; use TetrahedralBody::from_sphere_surface, or SoftBlob::to_fem_body to convert"
+)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "SoftBlobRaw")]
 pub struct SoftBlob {
@@ -555,6 +569,7 @@ struct SoftBlobRaw {
     shape_stiffness: f32,
 }
 
+#[allow(deprecated)]
 impl TryFrom<SoftBlobRaw> for SoftBlob {
     type Error = SoftBodyError;
 
@@ -576,6 +591,7 @@ impl TryFrom<SoftBlobRaw> for SoftBlob {
     }
 }
 
+#[allow(deprecated)]
 impl SoftBlob {
     /// `layers` concentric shells of `per_layer` particles at radii
     /// `radius * (i+1)/layers`, plus a centre particle. Deterministic
@@ -659,6 +675,35 @@ impl SoftBlob {
         self.rest_offsets.iter().map(|o| len(*o)).sum::<f32>() / self.rest_offsets.len() as f32
     }
 
+    /// Convert this blob's rest shape to a real FEM blob: a sphere at
+    /// the rest centroid with the rest mean radius, tetrahedralized by
+    /// [`TetrahedralBody::from_sphere_surface`] (80 surface triangles).
+    /// The legacy particle state is not carried over — the FEM body
+    /// starts at rest with zero velocity.
+    pub fn to_fem_body(
+        &self,
+        material: NeoHookeanMaterial,
+    ) -> Result<TetrahedralBody, SoftBodyError> {
+        if self.particles.is_empty() || self.rest_offsets.len() != self.particles.len() {
+            return Err(SoftBodyError::Invalid(
+                "soft-blob has no usable rest state to convert".into(),
+            ));
+        }
+        let n = self.particles.len() as f32;
+        let rest_centroid = self
+            .particles
+            .iter()
+            .zip(&self.rest_offsets)
+            .fold([0.0f32; 3], |mut sum, (particle, offset)| {
+                for axis in 0..3 {
+                    sum[axis] += (particle.position[axis] - offset[axis]) / n;
+                }
+                sum
+            });
+        let radius = self.rest_mean_radius();
+        TetrahedralBody::from_sphere_surface(rest_centroid, radius, 1, material)
+    }
+
     pub fn step(&mut self, params: &SolverParams) -> Result<(), SoftBodyError> {
         if !self.shape_stiffness.is_finite()
             || self.rest_offsets.len() != self.particles.len()
@@ -717,6 +762,7 @@ impl SoftBlob {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
 
@@ -930,6 +976,43 @@ mod tests {
         assert!(
             limp_drift > drift,
             "shape matching should preserve shape better than pure verlet ({drift:.2} vs {limp_drift:.2})"
+        );
+    }
+
+    #[test]
+    fn soft_blob_converts_to_fem_blob_with_the_same_rest_shape() {
+        let blob = SoftBlob::new([0.0, 5.0, 0.0], 1.0, 2, 12);
+        let material = NeoHookeanMaterial::new(1_000.0, 0.3, 1_000.0).unwrap();
+        let body = blob.to_fem_body(material).unwrap();
+        assert_eq!(body.tetrahedra.len(), 80);
+        let surface_count = body.nodes.len() - 1;
+        let centroid = body.nodes[..surface_count]
+            .iter()
+            .fold([0.0f32; 3], |mut sum, node| {
+                for axis in 0..3 {
+                    sum[axis] += node.position[axis] / surface_count as f32;
+                }
+                sum
+            });
+        for axis in 0..3 {
+            assert!((centroid[axis] - [0.0, 5.0, 0.0][axis]).abs() < 1.0e-5);
+        }
+        let mean_radius = body.nodes[..surface_count]
+            .iter()
+            .map(|node| {
+                let delta = [
+                    node.position[0] - centroid[0],
+                    node.position[1] - centroid[1],
+                    node.position[2] - centroid[2],
+                ];
+                (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt()
+            })
+            .sum::<f32>()
+            / surface_count as f32;
+        assert!(
+            (mean_radius - blob.rest_mean_radius()).abs() < 1.0e-5,
+            "converted FEM blob radius {mean_radius} vs legacy rest radius {}",
+            blob.rest_mean_radius()
         );
     }
 

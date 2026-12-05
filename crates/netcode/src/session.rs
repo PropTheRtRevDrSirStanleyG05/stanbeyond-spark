@@ -18,6 +18,16 @@
 //! [`RemoteEntityView`](crate::interest::RemoteEntityView) (see
 //! [`NetSession::remote_entity_view`]).
 //!
+//! Authentication (Phase 2b): the host may set a session token
+//! (see [`SessionAuth`]). The joiner's `Hello` carries its token;
+//! the host checks it before sending any `JoinAck` and answers a
+//! mismatch with `AuthRejected` (see [`Message::AuthRejected`](crate::transport::Message::AuthRejected)).
+//! With no token configured the host accepts any Hello (the v0.1
+//! loopback/LAN-open behaviour). The token is a shared secret sent
+//! in cleartext over UDP — it stops casual joiners on a LAN, it is
+//! NOT encryption, and internet play must NOT be claimed secure on
+//! this handshake alone: full DTLS is the follow-up.
+//!
 //! Roles: the **host** binds a port and waits for a `Hello`; the
 //! **joiner** binds an ephemeral port and sends `Hello` (re-sent every
 //! tick until the `JoinAck` arrives). Both sides are slot-fixed —
@@ -38,7 +48,10 @@ use crate::interest::{
 };
 use crate::rollback::RollbackSession;
 use crate::sim::{RollbackSim, MAX_PLAYERS};
-use crate::transport::{is_version_mismatch_error, Message, UdpTransport, INPUT_REDUNDANCY};
+use crate::transport::{
+    is_version_mismatch_error, tokens_equal, Message, UdpTransport, INPUT_REDUNDANCY,
+    MAX_AUTH_TOKEN_LEN,
+};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -48,6 +61,65 @@ use std::time::{Duration, Instant};
 pub enum Role {
     Host,
     Joiner,
+}
+
+/// Session authentication: a host-set shared token, carried in the
+/// joiner's `Hello` and checked by the host before any `JoinAck`.
+///
+/// * Host side: `Some(token)` means the host accepts only Hellos
+///   carrying exactly that token; `None` (the default) accepts any
+///   Hello, preserving the v0.1 loopback/LAN-open behaviour.
+/// * Joiner side: the token sent in every `Hello` (empty by
+///   default — use [`NetSession::join_with_token`] or
+///   [`NetSession::set_join_token`] to set one).
+///
+/// The token is configuration, never a hardcoded secret: the host
+/// operator types/pastes it (e.g. from the editor's multiplayer
+/// panel) and shares it with the joiner out of band. It travels in
+/// cleartext inside the UDP datagram — there is no encryption here.
+/// It stops a casual joiner on a LAN who does not know the token;
+/// it does NOT make internet play secure. Full DTLS is the
+/// follow-up; until then, do not expose a session to the internet
+/// and do not claim internet play is secure.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionAuth {
+    /// Host: the token a Hello must carry (`None` = accept any).
+    /// Joiner: the token sent in every Hello.
+    pub token: Option<String>,
+}
+
+impl SessionAuth {
+    /// No token: host accepts any Hello, joiner sends an empty token.
+    pub fn open() -> Self {
+        Self { token: None }
+    }
+
+    /// Host requires / joiner sends this token. Empty and
+    /// over-long tokens are refused: an empty token is the same as
+    /// no token, and a token longer than
+    /// [`MAX_AUTH_TOKEN_LEN`](crate::transport::MAX_AUTH_TOKEN_LEN)
+    /// cannot travel in a `Hello` datagram.
+    pub fn with_token(token: impl Into<String>) -> Result<Self, String> {
+        let token = token.into();
+        if token.is_empty() {
+            return Err(
+                "session token must not be empty (use SessionAuth::open() for no token)"
+                    .to_string(),
+            );
+        }
+        if token.len() > MAX_AUTH_TOKEN_LEN {
+            return Err(format!(
+                "session token is {} bytes; maximum is {MAX_AUTH_TOKEN_LEN}",
+                token.len()
+            ));
+        }
+        Ok(Self { token: Some(token) })
+    }
+
+    /// The token the joiner sends (empty when none is configured).
+    pub fn join_token(&self) -> &str {
+        self.token.as_deref().unwrap_or("")
+    }
 }
 
 /// One tick's entity-replication input: what the interest filter
@@ -104,6 +176,14 @@ pub struct SessionStats {
     /// mismatch (an old peer). Distinct from other garbage so a v1
     /// peer is visible, not silent.
     pub version_mismatches: u64,
+    /// Hellos this host rejected for a token mismatch (host side
+    /// only). Each rejection also sends an `AuthRejected` to the
+    /// joiner so the failure is visible on both sides.
+    pub auth_rejections: u64,
+    /// `AuthRejected` messages this joiner received (joiner side
+    /// only). The reason is in
+    /// [`NetSession::last_auth_error`](NetSession::last_auth_error).
+    pub auth_rejections_received: u64,
 }
 
 /// A live 2-player session over UDP.
@@ -143,6 +223,16 @@ pub struct NetSession<S: RollbackSim> {
     entity_provider: Option<Box<dyn Fn(u64, &S) -> EntityReplicationFrame + Send>>,
     /// This side's view of the entities the peer replicates to it.
     remote_view: RemoteEntityView,
+    /// Session authentication (see [`SessionAuth`]). Host: the
+    /// token a Hello must carry (`None` = accept any). Joiner: the
+    /// token sent in every Hello.
+    auth: SessionAuth,
+    /// The joiner's last auth failure, if any: the reason from the
+    /// host's `AuthRejected`. While set, the joiner stops
+    /// re-sending Hello (it would only be rejected again); set a
+    /// corrected token with [`set_join_token`](Self::set_join_token)
+    /// to clear it and resume the handshake.
+    last_auth_error: Option<String>,
 }
 
 impl<S: RollbackSim> NetSession<S> {
@@ -162,26 +252,89 @@ impl<S: RollbackSim> NetSession<S> {
             interest_enabled: true,
             entity_provider: None,
             remote_view: RemoteEntityView::new(),
+            auth: SessionAuth::open(),
+            last_auth_error: None,
         }
     }
 
     /// Host a session: bind `addr` (e.g. `"127.0.0.1:7777"` or
     /// `"0.0.0.0:7777"` for LAN) and wait for a joiner's `Hello`.
-    /// This side is player 0.
+    /// This side is player 0. No token is configured: any Hello is
+    /// accepted (the v0.1 loopback/LAN-open behaviour). For LAN
+    /// play with strangers on the network, use
+    /// [`host_with_token`](Self::host_with_token) instead.
     pub fn host(sim: S, addr: &str) -> std::io::Result<Self> {
         Ok(Self::new(sim, 0, Role::Host, UdpTransport::bind(addr)?))
+    }
+
+    /// Host a session that requires a token: only Hellos carrying
+    /// exactly `token` are accepted; anything else is answered
+    /// with `AuthRejected` and never connects (see
+    /// [`SessionAuth`]). The token is host configuration, never a
+    /// hardcoded secret — the operator sets it and shares it with
+    /// the joiner out of band.
+    pub fn host_with_token(sim: S, addr: &str, token: impl Into<String>) -> std::io::Result<Self> {
+        let auth = SessionAuth::with_token(token)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let mut session = Self::new(sim, 0, Role::Host, UdpTransport::bind(addr)?);
+        session.auth = auth;
+        Ok(session)
+    }
+
+    /// The session's auth configuration (host token requirement /
+    /// joiner token). See [`SessionAuth`].
+    pub fn auth(&self) -> &SessionAuth {
+        &self.auth
+    }
+
+    /// The joiner's last auth failure, if the host rejected its
+    /// Hello (`AuthRejected` reason). `None` when no rejection has
+    /// been received. Cleared by [`set_join_token`](Self::set_join_token).
+    pub fn last_auth_error(&self) -> Option<&str> {
+        self.last_auth_error.as_deref()
+    }
+
+    /// Set (or replace) the token this joiner sends in every
+    /// `Hello`, and clear any recorded auth failure so the
+    /// handshake resumes. No-op for a host (hosts check tokens,
+    /// they do not send them) — use
+    /// [`host_with_token`](Self::host_with_token) to set a host token.
+    pub fn set_join_token(&mut self, token: impl Into<String>) {
+        self.auth.token = Some(token.into());
+        self.last_auth_error = None;
     }
 
     /// Join a session at `host_addr`. Binds an ephemeral loopback
     /// port, sends the first `Hello` immediately, and re-sends it on
     /// every [`tick`](Self::tick) until the `JoinAck` arrives.
-    /// This side is player 1.
+    /// This side is player 1. Sends an empty token — use
+    /// [`join_with_token`](Self::join_with_token) when the host
+    /// requires one.
     pub fn join(sim: S, host_addr: SocketAddr) -> std::io::Result<Self> {
+        Self::join_with_token(sim, host_addr, "")
+    }
+
+    /// Join a session at `host_addr` with a token: the token is
+    /// carried in every `Hello` until the `JoinAck` arrives. A host
+    /// that requires a different token answers `AuthRejected`
+    /// (see [`last_auth_error`](Self::last_auth_error)).
+    pub fn join_with_token(
+        sim: S,
+        host_addr: SocketAddr,
+        token: impl Into<String>,
+    ) -> std::io::Result<Self> {
         let mut session = Self::new(sim, 1, Role::Joiner, UdpTransport::bind_ephemeral()?);
         session.peer = Some(host_addr);
         session.transport.connect_peer(host_addr)?;
-        session.send_now(&Message::Hello.encode());
+        session.auth.token = Some(token.into());
+        session.send_hello();
         Ok(session)
+    }
+
+    /// Send one `Hello` carrying this side's join token.
+    fn send_hello(&mut self) {
+        let token = self.auth.join_token().to_string();
+        self.send_now(&Message::Hello { token }.encode());
     }
 
     /// The address this session is bound to (share the host's with the
@@ -367,8 +520,12 @@ impl<S: RollbackSim> NetSession<S> {
     /// connects first and skew the tick counts).
     pub fn pump_handshake(&mut self) -> bool {
         self.poll();
-        if !self.connected && self.role == Role::Joiner && self.peer.is_some() {
-            self.send_now(&Message::Hello.encode());
+        if !self.connected
+            && self.role == Role::Joiner
+            && self.peer.is_some()
+            && self.last_auth_error.is_none()
+        {
+            self.send_hello();
         }
         self.connected
     }
@@ -399,8 +556,48 @@ impl<S: RollbackSim> NetSession<S> {
 
     fn handle_message(&mut self, msg: Message, from: SocketAddr) {
         match msg {
-            Message::Hello => {
+            Message::Hello { token } => {
                 if self.role == Role::Host {
+                    // Auth gate (Phase 2b): a host with a token
+                    // configured accepts only Hellos carrying
+                    // exactly that token. A mismatch is answered
+                    // with AuthRejected and never connects — the
+                    // peer is not recorded and no JoinAck is sent.
+                    if let Some(expected) = self.auth.token.clone() {
+                        if !tokens_equal(&token, &expected) {
+                            self.stats.auth_rejections += 1;
+                            // The rejection must actually REACH the
+                            // sender — but this socket only sends to
+                            // its connected peer, and the rejected
+                            // joiner is (deliberately) not it. So
+                            // connect briefly to the sender, send,
+                            // and restore: if a peer was already
+                            // accepted, leave the connection to it
+                            // alone; otherwise disconnect again so
+                            // the host stays able to hear the next
+                            // (good) Hello. A Hello from a second
+                            // joiner can only arrive while no peer
+                            // is connected at all — once connected,
+                            // the kernel drops other senders — so
+                            // `had_peer` here means the rejection
+                            // is for the peer itself.
+                            let had_peer = self.peer.is_some();
+                            let _ = self.transport.connect_peer(from);
+                            self.send_now(
+                                &Message::AuthRejected {
+                                    reason: "authentication failed: token mismatch — \
+                                        this session requires a token; check the host's \
+                                        session token and retry"
+                                        .to_string(),
+                                }
+                                .encode(),
+                            );
+                            if !had_peer {
+                                let _ = self.transport.disconnect();
+                            }
+                            return;
+                        }
+                    }
                     if self.peer.is_none() {
                         self.peer = Some(from);
                         // Connect the socket to the joiner first: the
@@ -423,6 +620,15 @@ impl<S: RollbackSim> NetSession<S> {
                         );
                         self.connected = true;
                     }
+                }
+            }
+            Message::AuthRejected { reason } => {
+                if self.role == Role::Joiner {
+                    // The host refused our token. Record the reason
+                    // and stop re-sending Hello until the token is
+                    // corrected with set_join_token.
+                    self.stats.auth_rejections_received += 1;
+                    self.last_auth_error = Some(reason);
                 }
             }
             Message::JoinAck {
@@ -520,8 +726,8 @@ impl<S: RollbackSim> NetSession<S> {
         self.poll();
         if !self.connected {
             if self.role == Role::Joiner {
-                if self.peer.is_some() {
-                    self.send_now(&Message::Hello.encode());
+                if self.peer.is_some() && self.last_auth_error.is_none() {
+                    self.send_hello();
                 }
             }
             return;
@@ -815,6 +1021,122 @@ mod tests {
             barrier.wait();
         }
         session
+    }
+
+    #[test]
+    fn auth_token_accepts_match_and_rejects_mismatch() {
+        // Host requires a token; joiner with the right token connects.
+        let mut host =
+            NetSession::host_with_token(DeterministicSim::new(), "127.0.0.1:0", "spark-7f3a")
+                .unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let mut join =
+            NetSession::join_with_token(DeterministicSim::new(), host_addr, "spark-7f3a").unwrap();
+        for _ in 0..2000 {
+            let hc = host.pump_handshake();
+            let jc = join.pump_handshake();
+            if hc && jc {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(host.is_connected());
+        assert!(join.is_connected());
+        assert_eq!(host.stats().auth_rejections, 0);
+        assert_eq!(join.stats().auth_rejections_received, 0);
+        assert!(join.last_auth_error().is_none());
+
+        // Same host token; joiner with the WRONG token is rejected:
+        // neither side connects, the host counts the rejection, and
+        // the joiner records the host's reason.
+        let mut host2 =
+            NetSession::host_with_token(DeterministicSim::new(), "127.0.0.1:0", "spark-7f3a")
+                .unwrap();
+        let host2_addr = host2.local_addr().unwrap();
+        let mut bad =
+            NetSession::join_with_token(DeterministicSim::new(), host2_addr, "wrong-token")
+                .unwrap();
+        for _ in 0..500 {
+            host2.pump_handshake();
+            bad.pump_handshake();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !host2.is_connected(),
+            "wrong-token joiner must not connect the host"
+        );
+        assert!(!bad.is_connected(), "wrong-token joiner must not connect");
+        assert!(
+            host2.stats().auth_rejections >= 1,
+            "host must count the rejection"
+        );
+        assert!(bad.stats().auth_rejections_received >= 1);
+        let err = bad
+            .last_auth_error()
+            .expect("joiner must record the rejection reason");
+        assert!(
+            err.contains("token mismatch"),
+            "reason must name the cause, got: {err}"
+        );
+        assert!(
+            !err.contains("spark-7f3a"),
+            "reason must never echo the token"
+        );
+        assert!(
+            host2.peer_addr().is_none(),
+            "rejected joiner must not become the peer"
+        );
+    }
+
+    #[test]
+    fn auth_wrong_token_can_be_corrected_and_then_connects() {
+        let mut host =
+            NetSession::host_with_token(DeterministicSim::new(), "127.0.0.1:0", "spark-7f3a")
+                .unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let mut join =
+            NetSession::join_with_token(DeterministicSim::new(), host_addr, "wrong-token").unwrap();
+        for _ in 0..200 {
+            host.pump_handshake();
+            join.pump_handshake();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(join.last_auth_error().is_some());
+        // Correct the token: the failure clears and the handshake resumes.
+        join.set_join_token("spark-7f3a");
+        assert!(join.last_auth_error().is_none());
+        for _ in 0..2000 {
+            let hc = host.pump_handshake();
+            let jc = join.pump_handshake();
+            if hc && jc {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(host.is_connected());
+        assert!(join.is_connected());
+    }
+
+    #[test]
+    fn auth_open_host_accepts_any_hello_and_token_config_is_validated() {
+        // Default host (no token) still accepts an empty-token Hello.
+        let mut host = NetSession::host(DeterministicSim::new(), "127.0.0.1:0").unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let mut join = NetSession::join(DeterministicSim::new(), host_addr).unwrap();
+        for _ in 0..2000 {
+            let hc = host.pump_handshake();
+            let jc = join.pump_handshake();
+            if hc && jc {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(host.is_connected() && join.is_connected());
+        // Token configuration refuses empty and over-long tokens.
+        assert!(SessionAuth::with_token("").is_err());
+        assert!(SessionAuth::with_token("t".repeat(129)).is_err());
+        assert!(SessionAuth::with_token("t".repeat(128)).is_ok());
+        assert!(NetSession::host_with_token(DeterministicSim::new(), "127.0.0.1:0", "").is_err());
     }
 
     #[test]

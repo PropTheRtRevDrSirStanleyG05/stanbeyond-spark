@@ -47,7 +47,10 @@
 //! sampled [`particles::SkeletalAnimation`] pose + slot attachments
 //! into quads.
 
-use particles::{Channel, ChannelProperty, Keyframe, SegmentInterpolation, SkeletalClip};
+use particles::{
+    AnimLoop, BonePose, Channel, ChannelProperty, Keyframe, SegmentInterpolation, SkeletalAnimation,
+    SkeletalClip,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use thiserror::Error;
@@ -70,6 +73,8 @@ pub enum SpineError {
     SlotUnknownBone(String, String),
     #[error("invalid Spine animation curve: {0}")]
     InvalidCurve(String),
+    #[error("unknown animation clip '{0}'")]
+    UnknownClip(String),
     #[error("binary .skel export is not supported in v0.1 — export JSON from Spine instead")]
     BinaryUnsupported,
     #[error("serde error: {0}")]
@@ -617,6 +622,138 @@ pub fn parse_skel_bytes(_bytes: &[u8]) -> Result<SpineSkeleton, SpineError> {
     Err(SpineError::BinaryUnsupported)
 }
 
+// ---------------------------------------------------------------------------
+// Play-loop player
+// ---------------------------------------------------------------------------
+
+/// Headless per-tick player for one Spine skeleton: the play loop
+/// calls [`step`](Self::step) once per tick and hands the returned
+/// bone pose to the renderer (which turns it + slot attachments into
+/// quads). Bone motion reuses the particles crate's
+/// [`SkeletalAnimation`] — the same runtime that plays GLB clips —
+/// so Spine and GLB animation agree frame for frame. IK / transform
+/// constraints are still recorded-only (see the module docs); the
+/// player samples bone channels only.
+#[derive(Debug, Clone)]
+pub struct SpinePlayer {
+    skeleton_name: String,
+    skin: Option<String>,
+    animation: SkeletalAnimation,
+    /// Slot -> attachment keyframes for the current clip.
+    slot_attachments: Vec<SlotAttachmentKeyframe>,
+    /// Slot -> default attachment, from the skeleton's slots.
+    default_attachments: HashMap<String, String>,
+}
+
+impl SpinePlayer {
+    /// Start playing `clip_name` from `skeleton`, looping. The
+    /// skeleton's default skin is used unless [`set_skin`](Self::set_skin)
+    /// is called.
+    pub fn new(skeleton: &SpineSkeleton, clip_name: &str) -> Result<Self, SpineError> {
+        Self::with_loop_mode(skeleton, clip_name, AnimLoop::Loop)
+    }
+
+    /// As [`new`](Self::new), with an explicit loop mode.
+    pub fn with_loop_mode(
+        skeleton: &SpineSkeleton,
+        clip_name: &str,
+        loop_mode: AnimLoop,
+    ) -> Result<Self, SpineError> {
+        let clip = find_clip(skeleton, clip_name)?;
+        let default_attachments = skeleton
+            .slots
+            .iter()
+            .filter_map(|slot| {
+                slot.attachment
+                    .clone()
+                    .map(|attachment| (slot.name.clone(), attachment))
+            })
+            .collect();
+        Ok(Self {
+            skeleton_name: skeleton.name.clone(),
+            skin: skeleton.default_skin.clone(),
+            animation: SkeletalAnimation::new(clip.clip.clone(), loop_mode),
+            slot_attachments: clip.slot_attachments.clone(),
+            default_attachments,
+        })
+    }
+
+    /// Switch to another clip of the same skeleton, restarting it
+    /// from time 0 and keeping the current loop mode.
+    pub fn play_clip(&mut self, skeleton: &SpineSkeleton, clip_name: &str) -> Result<(), SpineError> {
+        let clip = find_clip(skeleton, clip_name)?;
+        let loop_mode = self.animation.loop_mode;
+        self.animation = SkeletalAnimation::new(clip.clip.clone(), loop_mode);
+        self.slot_attachments = clip.slot_attachments.clone();
+        Ok(())
+    }
+
+    /// Advance by `dt` seconds; returns the bone pose at the new
+    /// time (one [`BonePose`] per animated bone).
+    pub fn step(&mut self, dt: f32) -> Vec<BonePose> {
+        self.animation.step(dt)
+    }
+
+    /// The pose at the current time, without advancing.
+    pub fn pose(&self) -> Vec<BonePose> {
+        self.animation.pose()
+    }
+
+    /// Current clip name.
+    pub fn clip_name(&self) -> &str {
+        &self.animation.clip.name
+    }
+
+    /// Playhead position in seconds.
+    pub fn time_secs(&self) -> f32 {
+        self.animation.time
+    }
+
+    /// True once a non-looping clip has finished.
+    pub fn finished(&self) -> bool {
+        self.animation.finished
+    }
+
+    /// Skeleton this player was built from.
+    pub fn skeleton_name(&self) -> &str {
+        &self.skeleton_name
+    }
+
+    /// Active skin name, if the skeleton named a default skin or
+    /// [`set_skin`](Self::set_skin) was called.
+    pub fn skin(&self) -> Option<&str> {
+        self.skin.as_deref()
+    }
+
+    /// Switch skins (attachment sets are resolved by the renderer;
+    /// this only records the choice).
+    pub fn set_skin(&mut self, skin: impl Into<String>) {
+        self.skin = Some(skin.into());
+    }
+
+    /// Current attachment for a slot: the latest slot-attachment
+    /// keyframe at or before the playhead, else the slot's default
+    /// attachment from the skeleton. `None` when the slot has
+    /// neither.
+    pub fn slot_attachment(&self, slot: &str) -> Option<&str> {
+        let mut current: Option<&str> = None;
+        for keyframe in &self.slot_attachments {
+            if keyframe.slot == slot && keyframe.time_secs <= self.animation.time {
+                current = Some(keyframe.attachment.as_str());
+            }
+        }
+        current.or_else(|| self.default_attachments.get(slot).map(String::as_str))
+    }
+}
+
+fn find_clip<'a>(skeleton: &'a SpineSkeleton, clip_name: &str) -> Result<&'a SpineClip, SpineError> {
+    skeleton
+        .clips
+        .iter()
+        .find(|clip| clip.clip.name == clip_name)
+        .ok_or_else(|| SpineError::UnknownClip(clip_name.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -904,5 +1041,65 @@ mod audit_regressions {
         assert!(
             matches!(parse_spine_json(json), Err(SpineError::DuplicateBone(name)) if name == "root")
         );
+    }
+}
+
+#[cfg(test)]
+mod player_tests {
+    use super::*;
+    use particles::AnimLoop;
+
+    fn skeleton() -> SpineSkeleton {
+        parse_spine_json(include_str!("../tests/fixtures/hero-spine.json")).unwrap()
+    }
+
+    #[test]
+    fn player_steps_and_samples_pose() {
+        let skel = skeleton();
+        let mut player = SpinePlayer::new(&skel, "walk").unwrap();
+        assert_eq!(player.clip_name(), "walk");
+        assert_eq!(player.skeleton_name(), "hero");
+        assert!((player.time_secs() - 0.0).abs() < 1e-6);
+        // Half the 1 s clip: torso has moved, leg has rotated.
+        let pose = player.step(0.5);
+        assert!((player.time_secs() - 0.5).abs() < 1e-6);
+        assert_eq!(pose.len(), 2);
+        let torso = pose.iter().find(|p| p.node == "torso").unwrap();
+        assert!(
+            torso.translation[0] != 0.0 || torso.translation[1] != 0.0,
+            "torso must have moved by t=0.5: {torso:?}"
+        );
+        // Looping: a full extra second wraps back to the same time.
+        let pose_after_loop = player.step(1.0);
+        assert!((player.time_secs() - 0.5).abs() < 1e-4);
+        assert_eq!(pose_after_loop.len(), 2);
+    }
+
+    #[test]
+    fn player_rejects_unknown_clip() {
+        let skel = skeleton();
+        assert!(matches!(
+            SpinePlayer::new(&skel, "nope"),
+            Err(SpineError::UnknownClip(name)) if name == "nope"
+        ));
+    }
+
+    #[test]
+    fn slot_attachment_follows_keyframes_then_default() {
+        let skel = skeleton();
+        let player = SpinePlayer::new(&skel, "walk").unwrap();
+        // The fixture's walk clip keys "body" onto a slot at t=0;
+        // before any step the playhead is at 0, so it already applies.
+        assert_eq!(player.slot_attachment("body-slot"), Some("body"));
+        assert_eq!(player.slot_attachment("no-such-slot"), None);
+    }
+
+    #[test]
+    fn non_looping_player_finishes() {
+        let skel = skeleton();
+        let mut player = SpinePlayer::with_loop_mode(&skel, "walk", AnimLoop::Once).unwrap();
+        player.step(2.0);
+        assert!(player.finished());
+        assert!((player.time_secs() - 1.0).abs() < 1e-6);
     }
 }

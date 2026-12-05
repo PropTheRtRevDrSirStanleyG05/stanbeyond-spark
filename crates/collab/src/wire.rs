@@ -6,8 +6,24 @@
 //! [magic "SPK2" (4B)] [version u8] [type u8] [JSON payload...]
 //! ```
 //!
-//! * `Hello` (0): join request. Payload: `{"name": "..."}`
-//!   (the joiner's display name). Re-sent until acknowledged.
+//! * `Hello` (0): join request. Payload: `{"name": "...",
+//!   "token": "..."}` (the joiner's display name + session
+//!   token; `token` defaults to `""` for old senders). Re-sent
+//!   until acknowledged. The host checks the token against its
+//!   configured token (see
+//!   [`SessionAuth`](crate::session::SessionAuth), re-exported
+//!   from the netcode crate) and answers a mismatch with
+//!   `AuthRejected` instead of `JoinAck`.
+//! * `AuthRejected` (10): the host refused the join: the Hello's
+//!   token did not match the host's configured token. Payload:
+//!   `{"reason": "..."}` — a human-readable reason that never
+//!   contains the token. The joiner records it and stops
+//!   re-sending Hello until the token is corrected (see
+//!   [`CollabSession::set_join_token`](crate::session::CollabSession::set_join_token)).
+//!   Like the netcode handshake, the token travels in cleartext
+//!   and is NOT encryption: it stops casual joiners on a LAN, not
+//!   an attacker on the path. Full DTLS is the follow-up; internet
+//!   play must NOT be claimed secure on this handshake alone.
 //! * `JoinAck` (1): host accepts the joiner. Payload:
 //!   `{"host_name": "...", "project_name": "...",
 //!   "object_count": N}`. The project itself follows as a
@@ -23,9 +39,21 @@
 //!   `CollabSession::accept_join`); declining discards it and the
 //!   local project is untouched.
 //! * `Op` (3): one project op, as `{"op": {...}}` (see `op::Op`).
-//!   The sender transmits each op three times (UDP redundancy —
-//!   the receiver dedupes on `(origin, seq)`); a dropped datagram
-//!   costs nothing.
+//!   The sender transmits each op once and retransmits it until
+//!   the peer acknowledges it with `OpAck` (or a retry cap is hit
+//!   — see [`CollabSession::stats`](crate::session::CollabSession::stats));
+//!   the receiver dedupes on `(origin, seq)`, so a retransmitted
+//!   op applies nothing twice.
+//! * `OpAck` (8): acknowledgement of one op, as
+//!   `{"origin": "...", "seq": N}`. The sender clears the op from
+//!   its pending set on receipt; unacknowledged ops are retried
+//!   on a timer until the cap, then reported (never silently
+//!   dropped).
+//! * `ChunkAck` (9): acknowledgement of one snapshot chunk, as
+//!   `{"transfer_id": N, "index": M}`. The host retransmits
+//!   unacknowledged chunks (re-sending `SnapshotStart` first, so
+//!   a lost start cannot strand the transfer) until acked or the
+//!   retry cap, then reports.
 //! * `Presence` (4): `{"peer_id": "...", "name": "...",
 //!   "selected_object": "..."|null}`.
 //! * `Joined` (5): the joiner accepted the snapshot and is ready
@@ -51,7 +79,12 @@ pub const PROTOCOL_VERSION: u8 = 1;
 /// would arrive truncated and fail decode, so the snapshot is
 /// chunked instead (see [`split_snapshot`]).
 pub const MAX_DATAGRAM: usize = 1024;
-/// How many times each op datagram is transmitted (redundancy).
+/// Legacy redundancy count: the pre-Phase-2b sender transmitted
+/// each op this many times with no acknowledgement. The sender now
+/// uses ack/retry instead (one send + `OpAck`, retransmit until
+/// acked or the retry cap — see `session.rs`); this constant is
+/// retained only for the pre-ready dedupe test, which delivers one
+/// op this many times by hand. Do not use it to send.
 pub const OP_REDUNDANCY: usize = 3;
 /// Snapshot chunk size in characters. A chunk message carries at
 /// most this many chars of project JSON plus ~120 bytes of framing,
@@ -91,6 +124,9 @@ const TYPE_PRESENCE: u8 = 4;
 const TYPE_JOINED: u8 = 5;
 const TYPE_BYE: u8 = 6;
 const TYPE_SNAPSHOT_CHUNK: u8 = 7;
+const TYPE_OP_ACK: u8 = 8;
+const TYPE_CHUNK_ACK: u8 = 9;
+const TYPE_AUTH_REJECTED: u8 = 10;
 
 /// One decoded message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,6 +134,15 @@ const TYPE_SNAPSHOT_CHUNK: u8 = 7;
 pub enum CollabMessage {
     Hello {
         name: String,
+        /// Session token (empty when the joiner has none). Old
+        /// senders omit it; it defaults to `""`.
+        #[serde(default)]
+        token: String,
+    },
+    /// The host refused the join: the Hello's token did not match
+    /// the host's configured token. `reason` never contains the token.
+    AuthRejected {
+        reason: String,
     },
     JoinAck {
         host_name: String,
@@ -118,6 +163,17 @@ pub enum CollabMessage {
     Op {
         op: Op,
     },
+    /// Acknowledgement of one op: `(origin, seq)` from the op
+    /// being acked. Idempotent — acking a duplicate is harmless.
+    OpAck {
+        origin: String,
+        seq: u64,
+    },
+    /// Acknowledgement of one snapshot chunk.
+    ChunkAck {
+        transfer_id: u64,
+        index: u32,
+    },
     Presence {
         peer_id: String,
         name: String,
@@ -136,10 +192,13 @@ impl CollabMessage {
     fn type_byte(&self) -> u8 {
         match self {
             CollabMessage::Hello { .. } => TYPE_HELLO,
+            CollabMessage::AuthRejected { .. } => TYPE_AUTH_REJECTED,
             CollabMessage::JoinAck { .. } => TYPE_JOIN_ACK,
             CollabMessage::SnapshotStart { .. } => TYPE_SNAPSHOT_START,
             CollabMessage::SnapshotChunk { .. } => TYPE_SNAPSHOT_CHUNK,
             CollabMessage::Op { .. } => TYPE_OP,
+            CollabMessage::OpAck { .. } => TYPE_OP_ACK,
+            CollabMessage::ChunkAck { .. } => TYPE_CHUNK_ACK,
             CollabMessage::Presence { .. } => TYPE_PRESENCE,
             CollabMessage::Joined { .. } => TYPE_JOINED,
             CollabMessage::Bye { .. } => TYPE_BYE,
@@ -186,10 +245,13 @@ impl CollabMessage {
         if !matches!(
             ty,
             TYPE_HELLO
+                | TYPE_AUTH_REJECTED
                 | TYPE_JOIN_ACK
                 | TYPE_SNAPSHOT_START
                 | TYPE_SNAPSHOT_CHUNK
                 | TYPE_OP
+                | TYPE_OP_ACK
+                | TYPE_CHUNK_ACK
                 | TYPE_PRESENCE
                 | TYPE_JOINED
                 | TYPE_BYE
@@ -218,6 +280,7 @@ mod tests {
             seq: 1,
             lamport: 1,
             origin: "alice".to_string(),
+            scene: 0,
             kind: OpKind::MoveObject {
                 id: "obj-coin".to_string(),
                 position: Vec3::new(1.0, 2.0, 3.0),
@@ -226,6 +289,14 @@ mod tests {
         let messages = vec![
             CollabMessage::Hello {
                 name: "Bob".to_string(),
+                token: "spark-7f3a".to_string(),
+            },
+            CollabMessage::Hello {
+                name: "Bob".to_string(),
+                token: String::new(),
+            },
+            CollabMessage::AuthRejected {
+                reason: "authentication failed: token mismatch".to_string(),
             },
             CollabMessage::JoinAck {
                 host_name: "Alice".to_string(),
@@ -244,6 +315,14 @@ mod tests {
                 chunk: "{\"format\":".to_string(),
             },
             CollabMessage::Op { op },
+            CollabMessage::OpAck {
+                origin: "alice".to_string(),
+                seq: 1,
+            },
+            CollabMessage::ChunkAck {
+                transfer_id: 7,
+                index: 1,
+            },
             CollabMessage::Presence {
                 peer_id: "bob-1".to_string(),
                 name: "Bob".to_string(),
@@ -270,6 +349,7 @@ mod tests {
         assert!(CollabMessage::decode(b"SPK2").is_err());
         let mut bad_magic = CollabMessage::Hello {
             name: "Bob".to_string(),
+            token: String::new(),
         }
         .encode()
         .unwrap();
@@ -277,6 +357,7 @@ mod tests {
         assert!(CollabMessage::decode(&bad_magic).is_err());
         let mut bad_version = CollabMessage::Hello {
             name: "Bob".to_string(),
+            token: String::new(),
         }
         .encode()
         .unwrap();
@@ -284,6 +365,7 @@ mod tests {
         assert!(CollabMessage::decode(&bad_version).is_err());
         let mut bad_type = CollabMessage::Hello {
             name: "Bob".to_string(),
+            token: String::new(),
         }
         .encode()
         .unwrap();
@@ -292,6 +374,7 @@ mod tests {
         // Truncated payload.
         let full = CollabMessage::Hello {
             name: "Bob".to_string(),
+            token: String::new(),
         }
         .encode()
         .unwrap();
@@ -299,6 +382,7 @@ mod tests {
         // Type byte disagrees with the payload's tag.
         let mut lying = CollabMessage::Hello {
             name: "Bob".to_string(),
+            token: String::new(),
         }
         .encode()
         .unwrap();

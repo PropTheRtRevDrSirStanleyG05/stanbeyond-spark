@@ -71,8 +71,8 @@ impl TweakKind {
 /// One balancing suggestion. `accepted` is the checkbox: default
 /// `false`, set by the user in the editor; only accepted suggestions
 /// are ever applied. `mcp_mapping` names the MCP tool/property the
-/// suggestion maps to, or is `None` when the stat is not addressable
-/// through the MCP server in v0.1 (see the crate docs).
+/// suggestion maps to — all three stats address real `EnemyComponent`
+/// fields through `set_physics` (see the crate docs).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BalancingSuggestion {
     pub target_id: String,
@@ -80,9 +80,24 @@ pub struct BalancingSuggestion {
     pub kind: TweakKind,
     pub before: f32,
     pub after: f32,
-    /// Live `physics.mass_kg` captured when a Health suggestion is
-    /// generated. This is separate from `before`, which is caller-
-    /// supplied Health and is not necessarily the scene mass.
+    /// Live `enemy.health` captured when a Health suggestion is
+    /// generated (the compare-and-set baseline for applying it:
+    /// apply refuses if the scene's current health moved since the
+    /// run). This is separate from `before`, which is the scene
+    /// health at run time as well in the normal path — but a
+    /// suggestion built by hand (or by an older report) may carry a
+    /// `before` that no longer matches the scene, and the baseline
+    /// is what the guard checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_health: Option<f32>,
+    /// DEPRECATED — the removed `mass_kg` durability proxy's
+    /// baseline. Never set by this crate anymore: health suggestions
+    /// guard the real `enemy.health` via `expected_health` (and
+    /// fall back to `before`, which IS the run-time scene health).
+    /// Kept only so `crates/editor/src/chat.rs` — which reads this
+    /// field to build apply args — keeps compiling until the editor
+    /// is updated to send `expected_health`. It is always `None` in
+    /// reports this crate produces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_mass_kg: Option<f32>,
     pub rationale: String,
@@ -211,12 +226,15 @@ pub fn suggest_from_runs(
     };
     let mk = |kind: TweakKind, before: f32, factor: f32, min: f32, max: f32| {
         let mapping = match kind {
-            TweakKind::Health => Some(
-                "set_physics mass_kg (durability proxy — engine-core has no health field; see ai-balance README)"
-                    .to_string(),
-            ),
-            TweakKind::Speed => None,
-            TweakKind::SpawnRate => None,
+            TweakKind::Health => {
+                Some("set_physics enemy_health (real EnemyComponent field)".to_string())
+            }
+            TweakKind::Speed => {
+                Some("set_physics enemy_speed (real EnemyComponent field)".to_string())
+            }
+            TweakKind::SpawnRate => {
+                Some("set_physics enemy_spawn_rate (real EnemyComponent field)".to_string())
+            }
         };
         BalancingSuggestion {
             target_id: target_id.to_string(),
@@ -224,6 +242,7 @@ pub fn suggest_from_runs(
             kind,
             before,
             after: (before * factor).clamp(min, max),
+            expected_health: None,
             expected_mass_kg: None,
             rationale: why.clone(),
             accepted: false,
@@ -375,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn health_is_the_only_mcp_addressable_stat() {
+    fn all_three_stats_are_mcp_addressable_via_real_fields() {
         let out = suggest_from_runs(
             "obj-goblin",
             "Goblin",
@@ -383,18 +402,17 @@ mod tests {
             &hard_runs(),
             &BalanceConfig::default(),
         );
-        assert!(out[0]
-            .mcp_mapping
-            .as_deref()
-            .unwrap()
-            .contains("set_physics"));
-        assert!(
-            out[1].mcp_mapping.is_none(),
-            "speed has no MCP mapping in v0.1"
+        assert_eq!(
+            out[0].mcp_mapping.as_deref(),
+            Some("set_physics enemy_health (real EnemyComponent field)")
         );
-        assert!(
-            out[2].mcp_mapping.is_none(),
-            "spawn rate has no MCP mapping in v0.1"
+        assert_eq!(
+            out[1].mcp_mapping.as_deref(),
+            Some("set_physics enemy_speed (real EnemyComponent field)")
+        );
+        assert_eq!(
+            out[2].mcp_mapping.as_deref(),
+            Some("set_physics enemy_spawn_rate (real EnemyComponent field)")
         );
     }
 

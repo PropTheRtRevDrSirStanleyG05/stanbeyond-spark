@@ -175,7 +175,7 @@ correct Basic (Stanley 2026-11-27, binding):
   actions, and 2D + 3D examples. It also states the honest limit
   that the Lua `import_glb` registers a path without validating the
   file (unlike the MCP `import_glb` tool, which validates the glTF
-  header).
+  header and parses the meshes).
 - The descriptions of `create_object`, `add_event_row`,
   `set_property`, `set_physics`, `import_glb` and `run_play_test`
   each name the Lua equivalent next to the Basic one (e.g.
@@ -410,8 +410,11 @@ lists as `enabled: false`. JSON/script mods need no confirmation.
 ## Import validation (honest limits)
 
 `import_glb` / `import_model` validate the file header/format and
-register a `Model3d` object referencing the file path. **They do not
-parse meshes.**
+then **parse the real meshes** via the `importers` crate, reporting
+`mesh_count`, `vertex_count`, `triangle_count`, `material_count`
+and `mesh_info` (extents / convexity), and picking the auto-collider
+from the mesh analysis. A file whose meshes do not parse (e.g. a GLB
+with no `asset` block) is rejected with the parser's error.
 
 - `.glb` — file must exist, be ≥ 12 bytes, start with the `glTF`
   magic, declare glTF version 2, have a header length equal to the

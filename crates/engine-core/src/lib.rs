@@ -4,7 +4,10 @@
 //! GDevelop-JSON-compatible project format. No node graphs anywhere:
 //! logic is linear When / If / Do event rows built from dropdowns.
 
+pub mod events;
 pub mod mods;
+
+pub use events::{EventAction, EventContext};
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -471,7 +474,10 @@ pub enum FrameGenMode {
 /// What frame generation the current GPU + install actually support.
 /// Detected renderer-side (wgpu adapter info + DLSS SDK presence).
 /// FSR is GPUOpen open source and cross-vendor; DLSS is the NVIDIA
-/// SDK, RTX GPUs only, under NVIDIA terms.
+/// SDK, RTX GPUs only, under NVIDIA terms. `dlss_supported` means
+/// the DLSS plumbing is complete and the mode is selectable — it
+/// does NOT claim an RTX GPU is present; hardware absence is
+/// proven at activation time (clear error + fallback), not here.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct FrameGenCapability {
     pub vendor: GpuVendor,
@@ -511,6 +517,133 @@ pub fn frame_gen_for_mode(mode: FrameGenMode, caps: FrameGenCapability) -> Optio
     }
 }
 
+/// In-game cutscene video attached to an object (item 35).
+/// The video crate owns decoding/playback; this is the scene-side
+/// authoring record: which asset, and how it plays.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoClip {
+    /// Asset path, e.g. "videos/intro.mp4".
+    pub asset: String,
+    /// Checkbox: start playing as soon as the object appears.
+    pub autoplay: bool,
+    /// Checkbox: loop when the clip ends.
+    pub loop_play: bool,
+    /// Playback volume 0.0..=1.0.
+    pub volume: f32,
+}
+
+impl Default for VideoClip {
+    fn default() -> Self {
+        Self {
+            asset: String::new(),
+            autoplay: false,
+            loop_play: false,
+            volume: 1.0,
+        }
+    }
+}
+
+/// Enemy tuning values on a scene object (item 12, AI difficulty
+/// balancing apply path). Defaults match the enemy-ai crate's
+/// `Enemy::new` where the field exists there (health / max_health
+/// 100.0, speed 3.0, damage 10.0); `spawn_rate` has no enemy-ai
+/// counterpart and defaults to 1.0 spawns per second.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnemyComponent {
+    pub health: f32,
+    pub max_health: f32,
+    /// Movement speed in world units per second.
+    pub speed: f32,
+    /// Spawns per second (spawner objects).
+    pub spawn_rate: f32,
+    /// Damage dealt per attack.
+    pub damage: f32,
+}
+
+impl Default for EnemyComponent {
+    fn default() -> Self {
+        Self {
+            health: 100.0,
+            max_health: 100.0,
+            speed: 3.0,
+            spawn_rate: 1.0,
+            damage: 10.0,
+        }
+    }
+}
+
+/// Soft-body / cloth kind. Picked from a dropdown in the inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SoftBodyKind {
+    Cloth,
+    Rope,
+    Blob,
+    /// Finite-element soft body.
+    #[default]
+    Fem,
+}
+
+/// Soft-body / cloth authoring record (item 40). The softbody crate
+/// owns the simulation; this is the scene-side authoring record.
+/// Rapier does not do soft bodies natively — see the softbody crate
+/// for the honest implementation status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoftBodySpec {
+    pub kind: SoftBodyKind,
+    /// Density in kg/m^3 (water ~1000).
+    pub density: f32,
+    /// Stiffness 0.0..=1.0 (1.0 = rigid-ish).
+    pub stiffness: f32,
+    /// Optional mesh asset for the soft body, e.g. "models/cape.glb".
+    pub mesh: Option<String>,
+}
+
+impl Default for SoftBodySpec {
+    fn default() -> Self {
+        Self {
+            kind: SoftBodyKind::Fem,
+            density: 1000.0,
+            stiffness: 1.0,
+            mesh: None,
+        }
+    }
+}
+
+/// Runtime play counters. This is NOT scene data and is NOT
+/// serialized into the project/scene JSON: the play loop owns one
+/// `PlayStats`, updates it as the game runs, and the AI playtester
+/// driver (item 11) reads it. Deliberately no serde impls, so it
+/// can never leak into a saved project by accident.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PlayStats {
+    pub deaths: u32,
+    pub damage_taken: f32,
+    pub kills: u32,
+    pub falls: u32,
+}
+
+impl PlayStats {
+    pub fn record_death(&mut self) {
+        self.deaths += 1;
+    }
+
+    pub fn record_damage(&mut self, amount: f32) {
+        self.damage_taken += amount;
+    }
+
+    pub fn record_kill(&mut self) {
+        self.kills += 1;
+    }
+
+    pub fn record_fall(&mut self) {
+        self.falls += 1;
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameObject {
     pub id: String,
@@ -536,9 +669,25 @@ pub struct GameObject {
     /// Automatic collision setup for this object (default on).
     #[serde(default)]
     pub auto_collider: AutoCollider,
+    /// In-game cutscene video (item 35). None = no video.
+    #[serde(default)]
+    pub video: Option<VideoClip>,
+    /// Enemy tuning values (item 12). None = not an enemy.
+    #[serde(default)]
+    pub enemy: Option<EnemyComponent>,
+    /// Soft-body / cloth spec (item 40). None = rigid object.
+    #[serde(default)]
+    pub soft_body: Option<SoftBodySpec>,
 }
 
 impl GameObject {
+    /// Enemy tuning values for this object: the attached component,
+    /// or the `EnemyComponent` defaults when the object is not an
+    /// enemy (item 12 apply path reads this, never the raw field).
+    pub fn enemy_stats(&self) -> EnemyComponent {
+        self.enemy.clone().unwrap_or_default()
+    }
+
     pub fn sprite_2d(id: &str, name: &str, asset: &str) -> Self {
         Self {
             id: id.to_string(),
@@ -555,6 +704,9 @@ impl GameObject {
             camera_settings: None,
             material: Material::default(),
             auto_collider: AutoCollider::default(),
+            video: None,
+            enemy: None,
+            soft_body: None,
         }
     }
 
@@ -574,6 +726,9 @@ impl GameObject {
             camera_settings: None,
             material: Material::default(),
             auto_collider: AutoCollider::default(),
+            video: None,
+            enemy: None,
+            soft_body: None,
         }
     }
 
@@ -593,6 +748,9 @@ impl GameObject {
             camera_settings: None,
             material: Material::default(),
             auto_collider: AutoCollider::default(),
+            video: None,
+            enemy: None,
+            soft_body: None,
         }
     }
     pub fn camera_object(id: &str, name: &str) -> Self {
@@ -611,6 +769,9 @@ impl GameObject {
             camera_settings: Some(CameraSettings::default()),
             material: Material::default(),
             auto_collider: AutoCollider::default(),
+            video: None,
+            enemy: None,
+            soft_body: None,
         }
     }
 }
@@ -667,6 +828,12 @@ pub struct Scene {
     /// applicable option for the detected GPU, or off. Serde-defaulted.
     #[serde(default)]
     pub frame_gen: FrameGenMode,
+    /// Respawn point for the player after a fall below the kill
+    /// plane (Y = -10). `None` = no respawn (the old behaviour:
+    /// the fall is recorded and the player stays where it fell).
+    /// Serde-defaulted so older project JSON loads as None.
+    #[serde(default)]
+    pub respawn_point: Option<Vec3>,
 }
 
 /// Multiple dispatch registry (Julia/Mojo-style).
@@ -746,6 +913,11 @@ pub struct Project {
     /// loads with an empty map (`#[serde(default)]`).
     #[serde(default)]
     pub script_breakpoints: HashMap<String, std::collections::BTreeSet<usize>>,
+    /// Persisted debugger watches (script panel): watch expressions
+    /// the user added, e.g. `"player.health"`. Serde-defaulted so
+    /// old project JSON loads with no watches.
+    #[serde(default)]
+    pub script_watches: Vec<String>,
 }
 
 impl Project {
@@ -762,9 +934,11 @@ impl Project {
                 background: [0.1, 0.12, 0.18],
                 lighting_quality: QualityMode::Auto,
                 frame_gen: FrameGenMode::Auto,
+                respawn_point: None,
             }],
             input_bindings: input::InputMap::default(),
             script_breakpoints: HashMap::new(),
+            script_watches: Vec::new(),
             gdevelop_compat: serde_json::json!({
                 "properties": { "name": name, "version": "5.0.0" },
                 "layouts": [],
@@ -790,6 +964,7 @@ pub fn example_scene() -> Scene {
         background: [0.1, 0.12, 0.18],
         lighting_quality: QualityMode::Auto,
         frame_gen: FrameGenMode::Auto,
+        respawn_point: None,
     };
     let mut coin = GameObject::sprite_2d("obj-coin", "Coin", "sprites/coin.png");
     coin.position = Vec3::new(2.0, 1.0, 0.0);
@@ -1128,5 +1303,255 @@ mod tests {
         let s = example_scene();
         assert!(s.objects.iter().any(|o| o.kind == ObjectKind::Sprite2d));
         assert!(s.objects.iter().any(|o| o.kind == ObjectKind::Model3d));
+    }
+
+    #[test]
+    fn old_project_json_without_new_fields_still_loads() {
+        // Pre-Phase-2a project JSON: no video / enemy / soft_body on
+        // objects, no script_watches on the project. All three
+        // object fields must default to None, watches to empty.
+        let old_json = serde_json::json!({
+            "format": "stanbeyond-1",
+            "name": "Old",
+            "version": "0.1.0",
+            "scenes": [{
+                "name": "Main",
+                "objects": [{
+                    "id": "obj-coin",
+                    "name": "Coin",
+                    "kind": "sprite2d",
+                    "asset": "sprites/coin.png",
+                    "position": {"x": 0.0, "y": 0.0, "z": 0.0},
+                    "rotation": {"x": 0.0, "y": 0.0, "z": 0.0},
+                    "scale": {"x": 1.0, "y": 1.0, "z": 1.0},
+                    "visible": true,
+                    "physics": {
+                        "enabled": false, "is_static": false,
+                        "mass_kg": 1.0, "friction": 0.5,
+                        "restitution": 0.0, "gravity_scale": 1.0,
+                        "ccd": true, "shape": "box"
+                    },
+                    "behaviours": {
+                        "platformer": false, "top_down_movement": false,
+                        "draggable": false, "physics": false,
+                        "tween": false, "pathfinding": false
+                    },
+                    "material": {
+                        "kind": "pbr", "base_colour": [1.0, 1.0, 1.0],
+                        "metallic": 0.0, "roughness": 0.8,
+                        "emissive_strength": 0.0
+                    },
+                    "auto_collider": {
+                        "enabled": true, "picked": null,
+                        "manual_override": null
+                    }
+                }],
+                "events": [],
+                "background": [0.1, 0.12, 0.18],
+                "lighting_quality": "auto",
+                "frame_gen": "auto"
+            }],
+        })
+        .to_string();
+        let p = Project::from_json(&old_json).unwrap();
+        let obj = &p.scenes[0].objects[0];
+        assert_eq!(obj.video, None);
+        assert_eq!(obj.enemy, None);
+        assert_eq!(obj.soft_body, None);
+        assert!(p.script_watches.is_empty());
+        // And the defaults helper agrees with the missing component.
+        assert_eq!(obj.enemy_stats(), EnemyComponent::default());
+    }
+
+    #[test]
+    fn new_object_fields_round_trip() {
+        let mut p = Project::new("Phase 2a");
+        let mut obj = GameObject::model_3d("obj-cutscene", "Intro", "models/portal.glb");
+        obj.video = Some(VideoClip {
+            asset: "videos/intro.mp4".to_string(),
+            autoplay: true,
+            loop_play: false,
+            volume: 0.75,
+        });
+        obj.enemy = Some(EnemyComponent {
+            health: 50.0,
+            max_health: 80.0,
+            speed: 4.5,
+            spawn_rate: 2.0,
+            damage: 15.0,
+        });
+        obj.soft_body = Some(SoftBodySpec {
+            kind: SoftBodyKind::Cloth,
+            density: 500.0,
+            stiffness: 0.4,
+            mesh: Some("models/cape.glb".to_string()),
+        });
+        p.scenes[0].objects.push(obj);
+        p.script_watches = vec!["player.health".to_string(), "score".to_string()];
+
+        let back = Project::from_json(&p.to_json().unwrap()).unwrap();
+        let obj = &back.scenes[0].objects[0];
+        let video = obj.video.as_ref().unwrap();
+        assert_eq!(video.asset, "videos/intro.mp4");
+        assert!(video.autoplay);
+        assert!(!video.loop_play);
+        assert!((video.volume - 0.75).abs() < f32::EPSILON);
+        let enemy = obj.enemy.as_ref().unwrap();
+        assert_eq!(*enemy, EnemyComponent {
+            health: 50.0,
+            max_health: 80.0,
+            speed: 4.5,
+            spawn_rate: 2.0,
+            damage: 15.0,
+        });
+        let soft = obj.soft_body.as_ref().unwrap();
+        assert_eq!(soft.kind, SoftBodyKind::Cloth);
+        assert!((soft.density - 500.0).abs() < f32::EPSILON);
+        assert!((soft.stiffness - 0.4).abs() < f32::EPSILON);
+        assert_eq!(soft.mesh.as_deref(), Some("models/cape.glb"));
+        assert_eq!(
+            back.script_watches,
+            vec!["player.health".to_string(), "score".to_string()]
+        );
+    }
+
+    #[test]
+    fn component_defaults_match_spec() {
+        assert_eq!(
+            VideoClip::default(),
+            VideoClip {
+                asset: String::new(),
+                autoplay: false,
+                loop_play: false,
+                volume: 1.0,
+            }
+        );
+        // Matches enemy-ai Enemy::new where the field exists there.
+        assert_eq!(
+            EnemyComponent::default(),
+            EnemyComponent {
+                health: 100.0,
+                max_health: 100.0,
+                speed: 3.0,
+                spawn_rate: 1.0,
+                damage: 10.0,
+            }
+        );
+        assert_eq!(
+            SoftBodySpec::default(),
+            SoftBodySpec {
+                kind: SoftBodyKind::Fem,
+                density: 1000.0,
+                stiffness: 1.0,
+                mesh: None,
+            }
+        );
+        // Partial JSON fills only the given fields, rest default.
+        let partial: VideoClip =
+            serde_json::from_str(r#"{"asset": "videos/x.mp4"}"#).unwrap();
+        assert!(!partial.autoplay);
+        assert!(!partial.loop_play);
+        assert!((partial.volume - 1.0).abs() < f32::EPSILON);
+        let partial: EnemyComponent =
+            serde_json::from_str(r#"{"health": 25.0}"#).unwrap();
+        assert!((partial.max_health - 100.0).abs() < f32::EPSILON);
+        assert!((partial.speed - 3.0).abs() < f32::EPSILON);
+        assert!((partial.spawn_rate - 1.0).abs() < f32::EPSILON);
+        assert!((partial.damage - 10.0).abs() < f32::EPSILON);
+        let partial: SoftBodySpec =
+            serde_json::from_str(r#"{"kind": "rope"}"#).unwrap();
+        assert_eq!(partial.kind, SoftBodyKind::Rope);
+        assert!((partial.density - 1000.0).abs() < f32::EPSILON);
+        assert!((partial.stiffness - 1.0).abs() < f32::EPSILON);
+        assert_eq!(partial.mesh, None);
+    }
+
+    #[test]
+    fn enemy_stats_returns_component_or_defaults() {
+        let plain = GameObject::sprite_2d("obj-coin", "Coin", "sprites/coin.png");
+        assert_eq!(plain.enemy_stats(), EnemyComponent::default());
+        let mut foe = GameObject::model_3d("obj-goblin", "Goblin", "models/goblin.glb");
+        foe.enemy = Some(EnemyComponent {
+            health: 40.0,
+            ..EnemyComponent::default()
+        });
+        assert!((foe.enemy_stats().health - 40.0).abs() < f32::EPSILON);
+        assert!((foe.enemy_stats().speed - 3.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn play_stats_counters_accumulate() {
+        let mut stats = PlayStats::default();
+        assert_eq!(stats.deaths, 0);
+        assert_eq!(stats.damage_taken, 0.0);
+        assert_eq!(stats.kills, 0);
+        assert_eq!(stats.falls, 0);
+        stats.record_death();
+        stats.record_death();
+        stats.record_damage(12.5);
+        stats.record_damage(7.5);
+        stats.record_kill();
+        stats.record_fall();
+        assert_eq!(stats.deaths, 2);
+        assert!((stats.damage_taken - 20.0).abs() < f32::EPSILON);
+        assert_eq!(stats.kills, 1);
+        assert_eq!(stats.falls, 1);
+    }
+
+    #[test]
+    fn respawn_point_defaults_to_none() {
+        // Plain default, Project::new's Main scene, and the example
+        // scene all start with no respawn point: falls keep the old
+        // behaviour (recorded, no teleport) until one is set.
+        assert_eq!(Scene::default().respawn_point, None);
+        assert_eq!(Project::new("Respawn Test").scenes[0].respawn_point, None);
+        assert_eq!(example_scene().respawn_point, None);
+    }
+
+    #[test]
+    fn respawn_point_round_trips_in_project_json() {
+        let mut p = Project::new("Respawn Test");
+        p.scenes[0].respawn_point = Some(Vec3::new(1.0, 2.0, 3.0));
+        let json = p.to_json().unwrap();
+        assert!(json.contains("respawn_point"));
+        let back = Project::from_json(&json).unwrap();
+        assert_eq!(
+            back.scenes[0].respawn_point,
+            Some(Vec3::new(1.0, 2.0, 3.0))
+        );
+        // Clearing it round-trips as an explicit null.
+        p.scenes[0].respawn_point = None;
+        let back = Project::from_json(&p.to_json().unwrap()).unwrap();
+        assert_eq!(back.scenes[0].respawn_point, None);
+    }
+
+    #[test]
+    fn respawn_point_missing_in_old_json_loads_as_none() {
+        // Pre-C6 project JSON: no respawn_point key on the scene.
+        // It must still load, with the field defaulting to None.
+        let old_json = serde_json::json!({
+            "format": "stanbeyond-1",
+            "name": "Old",
+            "version": "0.1.0",
+            "scenes": [{
+                "name": "Main",
+                "objects": [],
+                "events": [],
+                "background": [0.1, 0.12, 0.18],
+                "lighting_quality": "auto",
+                "frame_gen": "auto"
+            }],
+        })
+        .to_string();
+        let p = Project::from_json(&old_json).unwrap();
+        assert_eq!(p.scenes[0].respawn_point, None);
+        // A scene literal without the key deserializes the same way.
+        let scene_json = r#"{
+            "name": "Main", "objects": [], "events": [],
+            "background": [0.1, 0.12, 0.18],
+            "lighting_quality": "auto", "frame_gen": "auto"
+        }"#;
+        let scene: Scene = serde_json::from_str(scene_json).unwrap();
+        assert_eq!(scene.respawn_point, None);
     }
 }

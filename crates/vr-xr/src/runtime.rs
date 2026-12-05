@@ -13,7 +13,7 @@
 use crate::pose::Pose;
 use crate::session::VrConfig;
 use crate::views::{Fov, StereoViews};
-use crate::{VrError, DEFAULT_FAR_M, DEFAULT_IPD_M, DEFAULT_NEAR_M};
+use crate::{ReferenceSpace, VrError, DEFAULT_FAR_M, DEFAULT_IPD_M, DEFAULT_NEAR_M};
 
 /// What a runtime probe found. `available == false` is a normal,
 /// expected state on a machine with no headset — the editor shows
@@ -32,8 +32,13 @@ pub struct RuntimeInfo {
     /// Recommended per-eye render size, if the runtime reported
     /// one (0, 0 = unknown).
     pub recommended_view_size: (u32, u32),
-    /// Horizontal FOV in degrees, if known (0 = unknown).
-    pub horizontal_fov_deg: f32,
+    /// Horizontal FOV in degrees, if known. `None` = unknown:
+    /// the probe cannot read it (the runtime only reports FOV
+    /// on located views, i.e. once a session is running — the
+    /// real backend fills this in from the first located frame).
+    /// Never report 0.0 for "unknown": 0 is a plausible-looking
+    /// number and reads as a broken headset.
+    pub horizontal_fov_deg: Option<f32>,
 }
 
 impl RuntimeInfo {
@@ -44,7 +49,7 @@ impl RuntimeInfo {
             version: String::new(),
             reason: Some(reason.into()),
             recommended_view_size: (0, 0),
-            horizontal_fov_deg: 0.0,
+            horizontal_fov_deg: None,
         }
     }
 
@@ -163,6 +168,77 @@ pub trait XrRuntimeBackend {
     /// Wait for / produce the next frame. `Ok(None)` = no frame
     /// due yet (caller retries next engine tick).
     fn poll_frame(&mut self) -> Result<Option<StereoFrame>, VrError>;
+
+    /// Install the renderer that draws each eye (see
+    /// [`crate::openxr_backend::StereoSubmitter`]). This is the
+    /// session-level install path: a session built with
+    /// [`crate::session::VrSession::new`] has no submitter, and
+    /// the renderer installs its own once it owns a device.
+    /// Backends with no stereo slot (mock, null) refuse with an
+    /// error. Installing while a session is running is refused.
+    fn install_submitter(
+        &mut self,
+        _submitter: Box<dyn crate::openxr_backend::StereoSubmitter>,
+    ) -> Result<(), VrError> {
+        Err(VrError::OpenXr(
+            "this backend has no stereo submitter slot — only the real OpenXR backend accepts one"
+                .into(),
+        ))
+    }
+
+    /// Install the renderer's Vulkan handles (see
+    /// [`crate::openxr_backend::VulkanHandles`]). Same install
+    /// path as [`Self::install_submitter`]: backends with no
+    /// Vulkan session refuse, and installing while a session is
+    /// running is refused.
+    fn install_vulkan_handles(
+        &mut self,
+        _handles: crate::openxr_backend::VulkanHandles,
+    ) -> Result<(), VrError> {
+        Err(VrError::OpenXr(
+            "this backend has no Vulkan session to bind handles to — only the real OpenXR backend accepts them"
+                .into(),
+        ))
+    }
+
+    /// Fire a haptic pulse on one controller (amplitude 0.0–1.0,
+    /// duration in milliseconds). Backends with no haptic output
+    /// (null) refuse; the mock records the request for tests.
+    /// A call with no live session is a no-op success on the
+    /// real backend (there is nothing to vibrate) — it is not
+    /// an error.
+    fn trigger_haptic(
+        &mut self,
+        _hand: Hand,
+        _amplitude: f32,
+        _duration_ms: u32,
+    ) -> Result<(), VrError> {
+        Err(VrError::OpenXr("this backend has no haptic output".into()))
+    }
+
+    /// The last controller-input error, if the backend had to
+    /// degrade input (e.g. an action sync failed and the frame's
+    /// controllers came back `Lost`). `None` = no input error
+    /// recorded. Backends that never degrade input return `None`.
+    fn last_input_error(&self) -> Option<String> {
+        None
+    }
+
+    /// Interaction profiles the backend successfully bound
+    /// controller actions to (e.g. `khr/simple_controller`).
+    /// Empty when no action set is installed (mock, null, or a
+    /// real backend before `begin_session`).
+    fn bound_interaction_profiles(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    /// The last runtime session state the backend observed
+    /// (`READY`, `FOCUSED`, `VISIBLE`, `STOPPING`,
+    /// `LOSS_PENDING`, `EXITING`), if the backend tracks one.
+    /// `None` before any session state has been observed.
+    fn runtime_session_state(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// No runtime at all: probe always reports unavailable, and a
@@ -209,6 +285,15 @@ impl XrRuntimeBackend for NullRuntime {
 /// visibly different poses; the controllers hover in front of
 /// the head at fixed offsets, with the trigger values sweeping
 /// so input flow is observable too.
+///
+/// The mock honours the session config, like the real backend:
+/// `render_scale` scales the view size (base 1024×1024, min
+/// 64 px), and `reference_space` changes the head-pose origin
+/// the way the OpenXR spaces do — `Stage` reports poses
+/// relative to the floor (head starts at standing eye height,
+/// 1.6 m), `Local` reports poses relative to the session-start
+/// head pose (head starts at the origin and drifts from there).
+/// `ipd_m` sets the eye separation, as before.
 #[derive(Debug)]
 pub struct MockRuntime {
     running: bool,
@@ -217,6 +302,10 @@ pub struct MockRuntime {
     ipd_m: f32,
     fov: Fov,
     view_size: (u32, u32),
+    render_scale: f32,
+    reference_space: ReferenceSpace,
+    /// Last haptic request (`trigger_haptic`), for tests.
+    last_haptic: Option<(Hand, f32, u32)>,
 }
 
 impl Default for MockRuntime {
@@ -234,7 +323,16 @@ impl MockRuntime {
             ipd_m: DEFAULT_IPD_M,
             fov: Fov::symmetric(0.8),
             view_size: (1024, 1024),
+            render_scale: 1.0,
+            reference_space: ReferenceSpace::Local,
+            last_haptic: None,
         }
+    }
+
+    /// Last haptic request recorded via `trigger_haptic`
+    /// (`(hand, amplitude, duration_ms)`), if any.
+    pub fn last_haptic(&self) -> Option<(Hand, f32, u32)> {
+        self.last_haptic
     }
 
     /// Fix the head pose (tests / scripted demos). The drift
@@ -259,7 +357,15 @@ impl MockRuntime {
             yaw,
             0.0,
         );
-        let head = self.head_pose.compose(&drift);
+        let head = match self.reference_space {
+            ReferenceSpace::Stage => self.head_pose.compose(&drift),
+            ReferenceSpace::Local => {
+                // Origin at the session-start head pose: the
+                // head starts at the origin (same orientation)
+                // and drifts from there.
+                Pose::new([0.0, 0.0, 0.0], self.head_pose.orientation).compose(&drift)
+            }
+        };
         // Controllers: fixed offsets in head space, so they move
         // with the head — like hands held in front of the chest.
         let mk_controller = |hand: Hand, side: f32| {
@@ -308,7 +414,7 @@ impl XrRuntimeBackend for MockRuntime {
                 "no real runtime — scripted poses only, never claim headset parity".to_string(),
             ),
             recommended_view_size: self.view_size,
-            horizontal_fov_deg: self.fov.horizontal_deg(),
+            horizontal_fov_deg: Some(self.fov.horizontal_deg()),
         }
     }
 
@@ -316,6 +422,12 @@ impl XrRuntimeBackend for MockRuntime {
         self.running = true;
         self.frame_index = 0;
         self.ipd_m = config.ipd_m;
+        self.render_scale = config.render_scale;
+        self.reference_space = config.reference_space;
+        // Render scale scales the base 1024×1024 view, like the
+        // real backend scales the runtime-recommended size.
+        let scaled = ((1024.0 * config.render_scale) as u32).max(64);
+        self.view_size = (scaled, scaled);
         Ok(())
     }
 
@@ -334,6 +446,18 @@ impl XrRuntimeBackend for MockRuntime {
         let frame = self.frame_for(self.frame_index);
         self.frame_index += 1;
         Ok(Some(frame))
+    }
+
+    fn trigger_haptic(
+        &mut self,
+        hand: Hand,
+        amplitude: f32,
+        duration_ms: u32,
+    ) -> Result<(), VrError> {
+        // No hardware to vibrate — record the request so tests
+        // and Mock preview can observe it.
+        self.last_haptic = Some((hand, amplitude.clamp(0.0, 1.0), duration_ms));
+        Ok(())
     }
 }
 
@@ -395,6 +519,9 @@ mod tests {
         mock.set_head_pose(origin);
         mock.begin_session(&VrConfig {
             ipd_m: 0.074,
+            // Stage space: poses are floor-relative, so the
+            // set head pose is the drift origin verbatim.
+            reference_space: ReferenceSpace::Stage,
             ..VrConfig::default()
         })
         .unwrap();
@@ -423,6 +550,67 @@ mod tests {
     }
 
     #[test]
+    fn mock_honours_render_scale_on_view_size() {
+        let mut mock = MockRuntime::new();
+        mock.begin_session(&VrConfig {
+            render_scale: 0.5,
+            ..VrConfig::default()
+        })
+        .unwrap();
+        let frame = mock.poll_frame().unwrap().unwrap();
+        assert_eq!(frame.views.left.recommended_width, 512);
+        assert_eq!(frame.views.left.recommended_height, 512);
+        assert_eq!(mock.probe().recommended_view_size, (512, 512));
+
+        let mut mock2 = MockRuntime::new();
+        mock2
+            .begin_session(&VrConfig {
+                render_scale: 2.0,
+                ..VrConfig::default()
+            })
+            .unwrap();
+        let frame2 = mock2.poll_frame().unwrap().unwrap();
+        assert_eq!(frame2.views.left.recommended_width, 2048);
+    }
+
+    #[test]
+    fn mock_local_space_starts_at_origin_stage_at_eye_height() {
+        // Local (default): origin at the session-start head
+        // pose — the head starts at the origin.
+        let mut local = MockRuntime::new();
+        local.begin_session(&VrConfig::default()).unwrap();
+        let first = local.poll_frame().unwrap().unwrap();
+        assert!((first.head.position[0]).abs() < 1e-6);
+        assert!((first.head.position[1]).abs() < 1e-6);
+        assert!((first.head.position[2]).abs() < 1e-6);
+
+        // Stage: floor origin — the head starts at standing
+        // eye height (1.6 m).
+        let mut stage = MockRuntime::new();
+        stage
+            .begin_session(&VrConfig {
+                reference_space: ReferenceSpace::Stage,
+                ..VrConfig::default()
+            })
+            .unwrap();
+        let first = stage.poll_frame().unwrap().unwrap();
+        assert!((first.head.position[1] - 1.6).abs() < 1e-6);
+        assert!((first.head.position[2] - 0.15).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mock_records_haptic_requests() {
+        let mut mock = MockRuntime::new();
+        mock.begin_session(&VrConfig::default()).unwrap();
+        assert_eq!(mock.last_haptic(), None);
+        mock.trigger_haptic(Hand::Left, 0.7, 120).unwrap();
+        assert_eq!(mock.last_haptic(), Some((Hand::Left, 0.7, 120)));
+        // Amplitude clamps to 0..=1; the latest request wins.
+        mock.trigger_haptic(Hand::Right, 2.5, 30).unwrap();
+        assert_eq!(mock.last_haptic(), Some((Hand::Right, 1.0, 30)));
+    }
+
+    #[test]
     fn mock_controller_inputs_stay_in_range() {
         let mut mock = MockRuntime::new();
         mock.begin_session(&VrConfig::default()).unwrap();
@@ -445,7 +633,7 @@ mod tests {
             version: "24.1.0".into(),
             reason: None,
             recommended_view_size: (1440, 1600),
-            horizontal_fov_deg: 100.0,
+            horizontal_fov_deg: Some(100.0),
         };
         assert_eq!(ok.status_line(), "XR runtime: Monado 24.1.0");
         let off = RuntimeInfo::unavailable("no runtime");

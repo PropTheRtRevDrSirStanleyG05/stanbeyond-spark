@@ -28,10 +28,12 @@ pub fn head_pose_to_camera_euler(head: &Pose) -> (Vec3, Vec3) {
 /// Drive the scene camera from the head pose.
 ///
 /// - If the scene already has a `Camera` object, the first one in
-///   object order is moved (its id is returned). This is only the
-///   VR tracking target; it does not set `Scene.active_camera_id` or
-///   submit OpenXR per-eye views to the renderer.
-/// - Otherwise a `vr_head_camera` object is created and moved.
+///   object order is moved and becomes the active camera
+///   (`Scene.active_camera_id` is set to it, so standard scene
+///   rendering resolves it). This does not submit OpenXR per-eye
+///   views to the renderer — that is the stereo submitter's job.
+/// - Otherwise a `vr_head_camera` object is created, moved, and
+///   made active.
 /// - An invalid pose (NaN, non-unit quaternion) is refused and
 ///   the camera is left where it was — a bad pose must never
 ///   teleport the player.
@@ -47,7 +49,9 @@ pub fn apply_head_pose_to_scene(scene: &mut Scene, head: &Pose) -> Option<String
     {
         cam.position = position;
         cam.rotation = rotation;
-        return Some(cam.id.clone());
+        let id = cam.id.clone();
+        scene.active_camera_id = Some(id.clone());
+        return Some(id);
     }
     let mut cam = GameObject {
         id: VR_CAMERA_ID.to_string(),
@@ -64,17 +68,24 @@ pub fn apply_head_pose_to_scene(scene: &mut Scene, head: &Pose) -> Option<String
         camera_settings: Some(Default::default()),
         material: Default::default(),
         auto_collider: Default::default(),
+        video: None,
+        enemy: None,
+        soft_body: None,
     };
     // The VR camera is not a physics body and never collides.
     cam.physics.enabled = false;
     scene.objects.push(cam);
+    scene.active_camera_id = Some(VR_CAMERA_ID.to_string());
     Some(VR_CAMERA_ID.to_string())
 }
 
 /// Keep the `vr_controller_*` objects in sync with the tracked
 /// controller poses. Objects are created on first sight (as
-/// `Model3d` placeholders with no asset — the editor/renderer
-/// draws a simple controller glyph for them) and then moved.
+/// `Model3d` placeholders with no asset — nothing draws a
+/// controller glyph for them yet; the renderer renders an
+/// asset-less `Model3d` as its own untextured placeholder, if
+/// at all — the objects exist so scripts can read the poses
+/// with `get_object`) and then moved.
 /// A controller whose tracking is `Lost` is hidden rather than
 /// moved to a stale pose; `Limited` still updates (a shaky pose
 /// beats a frozen one for hands, unlike the head).
@@ -122,6 +133,9 @@ pub fn sync_controllers_to_scene(
                     camera_settings: None,
                     material: Default::default(),
                     auto_collider: Default::default(),
+                    video: None,
+                    enemy: None,
+                    soft_body: None,
                 };
                 obj.physics.enabled = false;
                 scene.objects.push(obj);
@@ -145,6 +159,7 @@ mod tests {
             background: [0.0; 3],
             lighting_quality: Default::default(),
             frame_gen: Default::default(),
+            respawn_point: None,
         }
     }
 
@@ -164,6 +179,9 @@ mod tests {
             camera_settings: Some(Default::default()),
             material: Default::default(),
             auto_collider: Default::default(),
+            video: None,
+            enemy: None,
+            soft_body: None,
         }
     }
 
@@ -174,6 +192,7 @@ mod tests {
         let head = Pose::from_position_euler([1.0, 1.6, -2.0], 0.0, 0.5, 0.0);
         let moved = apply_head_pose_to_scene(&mut scene, &head);
         assert_eq!(moved.as_deref(), Some("cam"));
+        assert_eq!(scene.active_camera_id.as_deref(), Some("cam"));
         let cam = &scene.objects[0];
         assert_eq!(cam.position, Vec3::new(1.0, 1.6, -2.0));
         assert!((cam.rotation.y - 0.5).abs() < 1e-6);
@@ -186,6 +205,7 @@ mod tests {
         let head = Pose::from_position_euler([0.0, 1.6, 0.0], 0.1, 0.0, 0.0);
         let moved = apply_head_pose_to_scene(&mut scene, &head);
         assert_eq!(moved.as_deref(), Some(VR_CAMERA_ID));
+        assert_eq!(scene.active_camera_id.as_deref(), Some(VR_CAMERA_ID));
         assert_eq!(scene.objects.len(), 1);
         assert_eq!(scene.objects[0].kind, ObjectKind::Camera);
         assert!(!scene.objects[0].physics.enabled);

@@ -25,9 +25,14 @@
 //!   proven by the tests in this module.
 //! * Falloff: point/spot lights attenuate with distance and range
 //!   (see the WGSL shader); spot lights respect their cone angle.
-//! * PBR response: simplified PBR — Lambert diffuse + Blinn-Phong
-//!   specular modulated by the material's metallic/roughness. This
-//!   is NOT full Cook-Torrance; that is a later phase.
+//! * PBR response: Cook-Torrance — GGX normal distribution +
+//!   Schlick Fresnel + Smith (Schlick-GGX) geometry, with an
+//!   energy-conserving Lambert diffuse term scaled by
+//!   `(1 - metallic) * (1 - F)`. The WGSL shader implements the
+//!   same three terms; the scalar reference functions in this
+//!   module ([`ggx_distribution`], [`schlick_fresnel`],
+//!   [`smith_geometry`], [`cook_torrance_specular`]) pin the
+//!   math and are unit-tested.
 //! * Ambient / hemisphere lights contribute directionless terms.
 //! * Unlit materials ignore lights; emissive materials glow from
 //!   their own emissive strength.
@@ -37,9 +42,20 @@
 //! * Tier 1 shadows: a directional light with `shadows` on gets a
 //!   real 1024×1024 shadow map (see [`shadow_caster`] /
 //!   [`light_space_matrix`]): the renderer renders scene depth from
-//!   the light and the fragment shader compares against it. Point /
-//!   spot shadow maps are NOT in v0.1 (their `shadows` flag is
-//!   accepted and uploaded but has no effect — see below).
+//!   the light and the fragment shader compares against it. The
+//!   directional frustum is fitted to the scene bounds (see
+//!   [`scene_bounds`] / [`light_space_matrix_for_bounds`]) instead
+//!   of the old fixed ±12-unit box.
+//! * Point / spot shadows: the first visible point or spot light
+//!   with `shadows` on gets a real 1024×1024 cube shadow map (see
+//!   [`omni_shadow_caster`] / [`omni_face_view_proj`]): the
+//!   renderer renders scene depth from the light into all six
+//!   cube faces and the fragment shader compares the fragment's
+//!   distance from the light against it. Only one omni caster is
+//!   supported per frame (same single-caster rule as directional).
+//! * Light gizmos: every visible `Light` object is drawn as a
+//!   small emissive cube at its position (see [`light_gizmos`]),
+//!   so lights are visible in the viewport.
 //!
 //! ## What is placeholder in v0.1
 //! * Tiers (2)–(4): scaffolded only. [`ray_tracing_supported`]
@@ -48,9 +64,6 @@
 //!   stays at tier 1 because no ray-tracing pipeline exists yet. The
 //!   dispatch registry covers all triples, but no tier claims to
 //!   ray-trace in v0.1.
-//! * Point/spot shadows: flag accepted, no shadow map computed.
-//! * No light gizmos: Light objects are not drawn (they are not
-//!   visible geometry).
 
 use bytemuck::{Pod, Zeroable};
 use engine_core::{
@@ -68,6 +81,21 @@ pub const MAX_LIGHTS: usize = 8;
 /// Shadow map resolution (square) for the tier-1 directional shadow
 /// pass. 1024×1024 Depth32Float.
 pub const SHADOW_MAP_SIZE: u32 = 1024;
+
+/// Shadow map resolution (square per face) for the tier-1 point /
+/// spot cube shadow pass. 6 × 1024×1024 Depth32Float.
+pub const OMNI_SHADOW_MAP_SIZE: u32 = 1024;
+
+/// Cube shadow maps are rendered from the light position with a
+/// 90° perspective per face. Near plane for every shadow camera.
+pub const SHADOW_NEAR: f32 = 0.1;
+/// Far plane for a directional shadow camera (fixed ±12-unit box
+/// legacy path) and the default omni far plane when a point/spot
+/// light has no range.
+pub const SHADOW_FAR: f32 = 40.0;
+
+/// World size of a light gizmo cube (see [`light_gizmos`]).
+pub const LIGHT_GIZMO_SIZE: f32 = 0.18;
 
 /// Whether this renderer has real ray-tracing lighting pipelines.
 /// Keep false until a path is created and exercised by the frame renderer.
@@ -100,6 +128,62 @@ pub fn hardware_tier(mode: QualityMode, features: wgpu::Features) -> LightingTie
 pub fn effective_tier(mode: QualityMode, features: wgpu::Features) -> LightingTier {
     let ray_tracing_available = RAY_TRACING_LIGHTING_IMPLEMENTED && ray_tracing_supported(features);
     tier_for_quality(mode, ray_tracing_available)
+}
+
+/// One RT-quality dropdown option as the renderer reports it to
+/// the editor: the mode value, the label the UI shows, whether
+/// the mode can actually render on this hardware/build, and why
+/// not when it cannot. The editor reads
+/// [`crate::Renderer::quality_options`] and must label
+/// `supported == false` options as unsupported / disabled
+/// instead of offering them as working modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QualityOption {
+    pub mode: QualityMode,
+    pub label: &'static str,
+    pub supported: bool,
+    pub note: &'static str,
+}
+
+/// Capability-aware RT-quality dropdown options for `features`.
+/// `Auto` and `Raster` always render (raster PBR + shadow maps);
+/// `RayTraced` / `FullPathTracing` are reported unsupported in
+/// this build — no RT pipeline exists yet, so they would fall
+/// back to raster, and the dropdown must say so instead of
+/// offering them as working modes.
+pub fn quality_options(features: wgpu::Features) -> Vec<QualityOption> {
+    let rt_hardware = ray_tracing_supported(features);
+    let rt_note = if rt_hardware {
+        "The adapter exposes ray-tracing pipelines, but this build has no RT rendering path yet (scaffolded only); selecting it falls back to raster."
+    } else {
+        "This hardware/backend does not expose ray-tracing pipelines, and this build has no RT rendering path yet (scaffolded only); selecting it falls back to raster."
+    };
+    vec![
+        QualityOption {
+            mode: QualityMode::Auto,
+            label: "Auto",
+            supported: true,
+            note: "Picks the highest tier the hardware and this build support (raster PBR + shadow maps in this build).",
+        },
+        QualityOption {
+            mode: QualityMode::Raster,
+            label: "Raster",
+            supported: true,
+            note: "Raster PBR + shadow maps — the tier this build actually renders.",
+        },
+        QualityOption {
+            mode: QualityMode::RayTraced,
+            label: "Ray-Traced — unsupported",
+            supported: false,
+            note: rt_note,
+        },
+        QualityOption {
+            mode: QualityMode::FullPathTracing,
+            label: "Full Path Tracing — unsupported",
+            supported: false,
+            note: rt_note,
+        },
+    ]
 }
 
 /// The shading path a (light, material, tier) triple resolves to.
@@ -347,14 +431,22 @@ pub struct LightingUniforms {
 }
 
 /// Shadow uniforms uploaded per frame (binding 1): the light-space
-/// view-projection matrix for the shadow map + whether the shadow
-/// map is active this frame. 80 bytes.
+/// view-projection matrix for the directional shadow map + whether
+/// that map is active, plus the omni (point/spot cube) shadow
+/// caster's position, range and active flag. 112 bytes. The WGSL
+/// `ShadowUniforms` struct in `shader.wgsl` must match this layout
+/// field for field (offsets: view_proj 0, shadow_active 64,
+/// omni_position 80, omni_range 92, omni_active 96).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct ShadowUniforms {
     pub view_proj: [f32; 16],
     pub shadow_active: u32,
     pub _pad: [u32; 3],
+    pub omni_position: [f32; 3],
+    pub omni_range: f32,
+    pub omni_active: u32,
+    pub _pad2: [u32; 3],
 }
 
 impl ShadowUniforms {
@@ -363,6 +455,10 @@ impl ShadowUniforms {
             view_proj: Mat4::identity().0,
             shadow_active: 0,
             _pad: [0; 3],
+            omni_position: [0.0; 3],
+            omni_range: 0.0,
+            omni_active: 0,
+            _pad2: [0; 3],
         }
     }
 
@@ -371,6 +467,31 @@ impl ShadowUniforms {
             view_proj: view_proj.0,
             shadow_active: 1,
             _pad: [0; 3],
+            omni_position: [0.0; 3],
+            omni_range: 0.0,
+            omni_active: 0,
+            _pad2: [0; 3],
+        }
+    }
+
+    /// Directional shadow map state + an active omni (point/spot
+    /// cube) shadow caster at `omni_position` with the given
+    /// `omni_range` (the distance the cube depth is normalized
+    /// against in the shader).
+    pub fn with_omni(
+        view_proj: Mat4,
+        shadow_active: bool,
+        omni_position: [f32; 3],
+        omni_range: f32,
+    ) -> Self {
+        Self {
+            view_proj: view_proj.0,
+            shadow_active: shadow_active as u32,
+            _pad: [0; 3],
+            omni_position,
+            omni_range,
+            omni_active: 1,
+            _pad2: [0; 3],
         }
     }
 }
@@ -397,19 +518,84 @@ pub fn shadow_caster(scene: &Scene) -> Option<LightUniform> {
         .next()
 }
 
+/// Axis-aligned bounds of a scene's visible objects, in world
+/// units. Each object contributes its position ± half its scale
+/// on every axis (a scale-1 sprite/model is a 1-unit box), so the
+/// bounds cover the rendered geometry, not just object origins.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneBounds {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl SceneBounds {
+    /// Centre of the bounds.
+    pub fn centre(&self) -> [f32; 3] {
+        [
+            (self.min[0] + self.max[0]) * 0.5,
+            (self.min[1] + self.max[1]) * 0.5,
+            (self.min[2] + self.max[2]) * 0.5,
+        ]
+    }
+
+    /// Half the diagonal length — the bounding-sphere radius.
+    pub fn radius(&self) -> f32 {
+        let dx = self.max[0] - self.min[0];
+        let dy = self.max[1] - self.min[1];
+        let dz = self.max[2] - self.min[2];
+        0.5 * (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+
+    /// Largest half-extent on any single axis.
+    pub fn max_half_extent(&self) -> f32 {
+        let hx = (self.max[0] - self.min[0]) * 0.5;
+        let hy = (self.max[1] - self.min[1]) * 0.5;
+        let hz = (self.max[2] - self.min[2]) * 0.5;
+        hx.max(hy).max(hz)
+    }
+}
+
+/// Bounds of the visible objects in `scene`. An empty scene (or
+/// one with no visible objects) returns the legacy default box
+/// (±12 units around the origin, y 0..1) so the shadow camera
+/// still has a defined frustum.
+pub fn scene_bounds(scene: &Scene) -> SceneBounds {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for obj in scene.objects.iter().filter(|o| o.visible) {
+        let half = [
+            obj.scale.x.abs() * 0.5,
+            obj.scale.y.abs() * 0.5,
+            obj.scale.z.abs() * 0.5,
+        ];
+        for axis in 0..3 {
+            let pos = [obj.position.x, obj.position.y, obj.position.z][axis];
+            min[axis] = min[axis].min(pos - half[axis]);
+            max[axis] = max[axis].max(pos + half[axis]);
+        }
+    }
+    if min[0].is_infinite() {
+        return SceneBounds {
+            min: [-12.0, 0.0, -12.0],
+            max: [12.0, 1.0, 12.0],
+        };
+    }
+    SceneBounds { min, max }
+}
+
 /// Light-space view-projection matrix for a directional shadow
-/// caster: an orthographic projection from the light's direction
-/// looking at the scene centre.
-///
-/// v0.1 uses fixed bounds (±12 world units around the origin,
-/// near 0.1, far 40) — enough for the v0.1 scenes (objects within a
-/// few units of the origin). Scene-bounds fitting is a later phase.
+/// caster, fitted to `bounds`: an orthographic projection from
+/// the light's direction looking at the bounds centre, with a
+/// half-extent covering the bounds plus a 1-unit margin and a
+/// near/far range covering the bounding sphere from the light.
 /// The up vector switches to (0, 0, -1) when the light shines
 /// near-vertically, so `look_at` never degenerates.
-pub fn light_space_matrix(light: &LightUniform) -> Mat4 {
+pub fn light_space_matrix_for_bounds(light: &LightUniform, bounds: &SceneBounds) -> Mat4 {
     let dir = normalize3(light.direction);
-    let target = [0.0, 0.5, 0.0];
-    let dist = 18.0;
+    let target = bounds.centre();
+    let radius = bounds.radius().max(1.0);
+    let half = bounds.max_half_extent().max(1.0) + 1.0;
+    let dist = radius + 10.0;
     let eye = [
         target[0] - dir[0] * dist,
         target[1] - dir[1] * dist,
@@ -424,8 +610,197 @@ pub fn light_space_matrix(light: &LightUniform) -> Mat4 {
     // Camera-style orthographic (looks down -Z, depth 0..1): the
     // UI orthographic helper maps +Z toward the viewer, which is
     // the wrong sign for a view-space camera.
-    let proj = Mat4::orthographic_camera(-12.0, 12.0, 12.0, -12.0, 0.1, 40.0);
+    let near = SHADOW_NEAR;
+    let far = dist + radius + 10.0;
+    let proj = Mat4::orthographic_camera(-half, half, half, -half, near, far);
     proj.mul(&view)
+}
+
+/// Light-space view-projection matrix for a directional shadow
+/// caster with the legacy fixed bounds (±12 world units around
+/// the origin, near 0.1, far 40). Kept for the fixed-bounds
+/// behaviour the original tests pin; the renderer uses
+/// [`light_space_matrix_for_bounds`] with [`scene_bounds`].
+pub fn light_space_matrix(light: &LightUniform) -> Mat4 {
+    let bounds = SceneBounds {
+        min: [-12.0, 0.0, -12.0],
+        max: [12.0, 1.0, 12.0],
+    };
+    // The legacy path used target [0, 0.5, 0] and dist 18 with
+    // half-extent 12; the fitted formula with these bounds gives
+    // centre [0, 0.5, 0], half 13 and a slightly larger far plane,
+    // which still maps the scene centre and the ±11 edge inside
+    // the frustum (see the test below).
+    light_space_matrix_for_bounds(light, &bounds)
+}
+
+/// Which omni (point/spot) shadow caster a light is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OmniCasterKind {
+    Point,
+    Spot,
+}
+
+/// The tier-1 omni shadow caster for a scene: the first visible
+/// point or spot light with `shadows` on, in scene order, plus
+/// the far distance its cube depth is normalized against (the
+/// light's `range` when set, else [`SHADOW_FAR`]). Returns `None`
+/// when there is no such light. Only one omni caster is supported
+/// per frame — the same single-caster rule as directional
+/// ([`shadow_caster`]).
+#[derive(Debug, Clone, Copy)]
+pub struct OmniShadowCaster {
+    pub light: LightUniform,
+    pub kind: OmniCasterKind,
+    pub far: f32,
+}
+
+pub fn omni_shadow_caster(scene: &Scene) -> Option<OmniShadowCaster> {
+    scene
+        .objects
+        .iter()
+        .filter(|o| o.visible)
+        .filter_map(|o| {
+            let l = o.light.as_ref()?;
+            if !l.shadows {
+                return None;
+            }
+            let kind = match l.light_type {
+                LightType::Point => OmniCasterKind::Point,
+                LightType::Spot => OmniCasterKind::Spot,
+                _ => return None,
+            };
+            let uniform = LightUniform::from_object(o, l);
+            let far = if uniform.range > 0.0 {
+                uniform.range
+            } else {
+                SHADOW_FAR
+            };
+            Some(OmniShadowCaster {
+                light: uniform,
+                kind,
+                far,
+            })
+        })
+        .next()
+}
+
+/// Cube-face look directions and up vectors for the omni shadow
+/// pass, in wgpu cube-map face order: +X, -X, +Y, -Y, +Z, -Z.
+/// (WGSL `textureSampleCompare` on a depth cube selects the face
+/// from the direction vector, so the renderer only needs these
+/// matrices to *render* each face.)
+pub const OMNI_FACE_DIRECTIONS: [[f32; 3]; 6] = [
+    [1.0, 0.0, 0.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, -1.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, -1.0],
+];
+
+pub const OMNI_FACE_UPS: [[f32; 3]; 6] = [
+    [0.0, 1.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, -1.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 1.0, 0.0],
+];
+
+/// View-projection matrix for one face of an omni (point/spot)
+/// cube shadow map: a 90° perspective from the light position
+/// looking along the face direction, near [`SHADOW_NEAR`], far
+/// `caster.far`. Panics on an out-of-range face index in debug
+/// builds (callers iterate 0..6).
+pub fn omni_face_view_proj(caster: &OmniShadowCaster, face: usize) -> Mat4 {
+    let eye = caster.light.position;
+    let dir = OMNI_FACE_DIRECTIONS[face];
+    let up = OMNI_FACE_UPS[face];
+    let target = [eye[0] + dir[0], eye[1] + dir[1], eye[2] + dir[2]];
+    let view = Mat4::look_at(eye, target, up);
+    let proj = Mat4::perspective(std::f32::consts::FRAC_PI_2, 1.0, SHADOW_NEAR, caster.far);
+    proj.mul(&view)
+}
+
+/// Cook-Torrance GGX normal distribution function. `n_dot_h` is
+/// the cosine between the surface normal and the half-vector,
+/// `roughness` the material roughness in [0, 1].
+pub fn ggx_distribution(n_dot_h: f32, roughness: f32) -> f32 {
+    let alpha = roughness.clamp(0.0, 1.0);
+    let alpha2 = alpha * alpha;
+    let denom = n_dot_h * n_dot_h * (alpha2 - 1.0) + 1.0;
+    alpha2 / (std::f32::consts::PI * denom * denom)
+}
+
+/// Schlick Fresnel approximation (scalar form; the shader uses
+/// the vec3 form with an F0 per channel). `cos_theta` is the
+/// cosine between the view direction and the half-vector, `f0`
+/// the reflectance at normal incidence.
+pub fn schlick_fresnel(cos_theta: f32, f0: f32) -> f32 {
+    let m = (1.0 - cos_theta.clamp(0.0, 1.0)).powi(5);
+    f0 + (1.0 - f0) * m
+}
+
+/// Smith geometry term with the Schlick-GGX approximation:
+/// `G = G1(n_dot_v) * G1(n_dot_l)` with
+/// `G1(x) = x / (x * (1 - k) + k)`, `k = (roughness + 1)^2 / 8`.
+pub fn smith_geometry(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
+    let k = (roughness.clamp(0.0, 1.0) + 1.0).powi(2) / 8.0;
+    let g1 = |x: f32| x / (x * (1.0 - k) + k).max(1e-6);
+    g1(n_dot_v.clamp(0.0, 1.0)) * g1(n_dot_l.clamp(0.0, 1.0))
+}
+
+/// Cook-Torrance specular BRDF factor `D * G * F / (4 * NdotL *
+/// NdotV)` (the scalar form; the shader multiplies by the light
+/// colour and `NdotL` again for the outgoing radiance). Returns
+/// 0 when either cosine is 0.
+pub fn cook_torrance_specular(
+    n_dot_l: f32,
+    n_dot_v: f32,
+    n_dot_h: f32,
+    roughness: f32,
+    f0: f32,
+) -> f32 {
+    if n_dot_l <= 0.0 || n_dot_v <= 0.0 {
+        return 0.0;
+    }
+    let d = ggx_distribution(n_dot_h, roughness);
+    let g = smith_geometry(n_dot_v, n_dot_l, roughness);
+    let v_dot_h = ((n_dot_l + n_dot_v) * 0.5).clamp(0.0, 1.0);
+    let f = schlick_fresnel(v_dot_h, f0);
+    d * g * f / (4.0 * n_dot_l * n_dot_v)
+}
+
+/// One light gizmo: a small emissive cube drawn at a light
+/// object's position so the light is visible in the viewport.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightGizmo {
+    /// Id of the `Light` object this gizmo is drawn for.
+    pub object_id: String,
+    pub position: [f32; 3],
+    pub colour: [f32; 3],
+    pub size: f32,
+}
+
+/// Gizmos for every visible `Light` object in the scene, in
+/// scene order. The gizmo colour is the light colour; its size
+/// is [`LIGHT_GIZMO_SIZE`] on every axis.
+pub fn light_gizmos(scene: &Scene) -> Vec<LightGizmo> {
+    scene
+        .objects
+        .iter()
+        .filter(|o| o.visible)
+        .filter_map(|o| {
+            let light = o.light.as_ref()?;
+            Some(LightGizmo {
+                object_id: o.id.clone(),
+                position: [o.position.x, o.position.y, o.position.z],
+                colour: light.colour,
+                size: LIGHT_GIZMO_SIZE,
+            })
+        })
+        .collect()
 }
 
 fn normalize3(v: [f32; 3]) -> [f32; 3] {
@@ -581,7 +956,30 @@ mod tests {
     fn lighting_uniforms_layout_is_720_bytes() {
         assert_eq!(std::mem::size_of::<LightUniform>(), 80);
         assert_eq!(std::mem::size_of::<LightingUniforms>(), 720);
-        assert_eq!(std::mem::size_of::<ShadowUniforms>(), 80);
+        // 64 (view_proj) + 16 (shadow_active + pad) + 16
+        // (omni_position + omni_range) + 16 (omni_active + pad2).
+        assert_eq!(std::mem::size_of::<ShadowUniforms>(), 112);
+    }
+
+    #[test]
+    fn shadow_uniforms_field_offsets_match_wgsl() {
+        // WGSL ShadowUniforms: view_proj 0, shadow_active 64,
+        // omni_position 80, omni_range 92, omni_active 96.
+        let u = ShadowUniforms::with_omni(Mat4::identity(), true, [1.0, 2.0, 3.0], 9.0);
+        let base = &u as *const ShadowUniforms as usize;
+        let off = |p: *const u32| p as usize - base;
+        assert_eq!(off(&u.shadow_active), 64);
+        assert_eq!(
+            &u.omni_position as *const [f32; 3] as *const u8 as usize - base,
+            80
+        );
+        assert_eq!(off(&u.omni_range as *const f32 as *const u32), 92);
+        assert_eq!(off(&u.omni_active), 96);
+        assert_eq!(u.omni_active, 1);
+        assert_eq!(u.shadow_active, 1);
+        let inactive = ShadowUniforms::inactive();
+        assert_eq!(inactive.omni_active, 0);
+        assert_eq!(inactive.shadow_active, 0);
     }
 
     #[test]
@@ -635,6 +1033,39 @@ mod tests {
                     assert_eq!(resolved.path, base.unwrap());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn quality_options_label_rt_modes_unsupported() {
+        for features in [
+            wgpu::Features::empty(),
+            wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES,
+        ] {
+            let options = quality_options(features);
+            assert_eq!(options.len(), 4);
+            let by_mode = |m: QualityMode| {
+                options
+                    .iter()
+                    .find(|o| o.mode == m)
+                    .expect("every mode has an option")
+            };
+            assert!(by_mode(QualityMode::Auto).supported);
+            assert!(by_mode(QualityMode::Raster).supported);
+            assert!(!by_mode(QualityMode::RayTraced).supported);
+            assert!(!by_mode(QualityMode::FullPathTracing).supported);
+            assert!(by_mode(QualityMode::RayTraced)
+                .label
+                .contains("unsupported"));
+            assert!(by_mode(QualityMode::FullPathTracing)
+                .label
+                .contains("unsupported"));
+            // Even with the RT feature exposed, the modes stay
+            // unsupported: no RT pipeline exists yet.
+            assert_eq!(
+                effective_tier(QualityMode::RayTraced, features),
+                LightingTier::RasterPbr
+            );
         }
     }
 
@@ -792,5 +1223,200 @@ mod tests {
         // A point at the ortho edge maps near the NDC edge.
         let edge = apply([11.0, 0.5, 0.0]);
         assert!(edge[0].abs() > 0.8, "edge NDC: {edge:?}");
+    }
+
+    #[test]
+    fn scene_bounds_cover_visible_objects_and_default_when_empty() {
+        let scene = engine_core::example_scene();
+        let bounds = scene_bounds(&scene);
+        // example_scene objects sit near the origin at scale 1.
+        assert!(bounds.min[0] <= -0.5 && bounds.max[0] >= 0.5);
+        let empty = Scene {
+            name: "Empty".to_string(),
+            objects: vec![],
+            events: vec![],
+            active_camera_id: None,
+            background: [0.0, 0.0, 0.0],
+            lighting_quality: QualityMode::Auto,
+            frame_gen: engine_core::FrameGenMode::Auto,
+            respawn_point: None,
+        };
+        let d = scene_bounds(&empty);
+        assert_eq!(d.min, [-12.0, 0.0, -12.0]);
+        assert_eq!(d.max, [12.0, 1.0, 12.0]);
+        // A far-away object moves the bounds with it.
+        let mut far = engine_core::example_scene();
+        let mut obj = GameObject::sprite_2d("far", "Far", "sprites/f.png");
+        obj.position = engine_core::Vec3::new(100.0, 0.0, 0.0);
+        far.objects.push(obj);
+        let b = scene_bounds(&far);
+        assert!(b.max[0] >= 100.0, "bounds {b:?}");
+        assert!(b.min[0] <= -0.5);
+    }
+
+    #[test]
+    fn fitted_shadow_frustum_covers_a_far_scene() {
+        // A scene 100 units out: the fitted frustum must still map
+        // its centre inside NDC, where the old fixed ±12 box would
+        // have clipped it entirely.
+        let mut scene = engine_core::example_scene();
+        let mut obj = GameObject::sprite_2d("far", "Far", "sprites/f.png");
+        obj.position = engine_core::Vec3::new(100.0, 0.0, 0.0);
+        scene.objects.push(obj);
+        let bounds = scene_bounds(&scene);
+        let light = LightUniform::default_directional();
+        let m = light_space_matrix_for_bounds(&light, &bounds);
+        let apply = |p: [f32; 3]| -> [f32; 3] {
+            let x = m.0[0] * p[0] + m.0[4] * p[1] + m.0[8] * p[2] + m.0[12];
+            let y = m.0[1] * p[0] + m.0[5] * p[1] + m.0[9] * p[2] + m.0[13];
+            let z = m.0[2] * p[0] + m.0[6] * p[1] + m.0[10] * p[2] + m.0[14];
+            [x, y, z]
+        };
+        let centre = apply(bounds.centre());
+        assert!(
+            centre[0].abs() < 1.0 && centre[1].abs() < 1.0,
+            "fitted centre NDC: {centre:?}"
+        );
+        assert!((0.0..=1.0).contains(&centre[2]), "depth: {centre:?}");
+        let corner = apply(bounds.max);
+        assert!(
+            corner[0].abs() <= 1.0 && corner[1].abs() <= 1.0,
+            "fitted corner NDC: {corner:?}"
+        );
+    }
+
+    #[test]
+    fn omni_shadow_caster_picks_first_shadowed_point_or_spot() {
+        let mut scene = engine_core::example_scene();
+        assert!(omni_shadow_caster(&scene).is_none());
+        let mut lamp = GameObject::light_object(
+            "obj-lamp",
+            "Lamp",
+            Light {
+                light_type: LightType::Point,
+                intensity: 2.0,
+                colour: [1.0, 0.5, 0.25],
+                shadows: true,
+                range: 8.0,
+                angle_deg: 0.0,
+            },
+        );
+        lamp.position = engine_core::Vec3::new(2.0, 2.0, 3.0);
+        scene.objects.push(lamp);
+        let caster = omni_shadow_caster(&scene).expect("point light must cast");
+        assert_eq!(caster.kind, OmniCasterKind::Point);
+        assert!((caster.far - 8.0).abs() < 1e-6, "far = light range");
+        assert_eq!(caster.light.position, [2.0, 2.0, 3.0]);
+        // A spot light with no range falls back to SHADOW_FAR.
+        let mut scene2 = engine_core::example_scene();
+        let mut spot = GameObject::light_object(
+            "obj-spot",
+            "Spot",
+            Light {
+                light_type: LightType::Spot,
+                intensity: 1.0,
+                colour: [1.0, 1.0, 1.0],
+                shadows: true,
+                range: 0.0,
+                angle_deg: 60.0,
+            },
+        );
+        spot.position = engine_core::Vec3::new(0.0, 3.0, 0.0);
+        scene2.objects.push(spot);
+        let caster2 = omni_shadow_caster(&scene2).expect("spot light must cast");
+        assert_eq!(caster2.kind, OmniCasterKind::Spot);
+        assert!((caster2.far - SHADOW_FAR).abs() < 1e-6);
+        // Shadows off, or a directional light, is not an omni caster.
+        let mut scene3 = engine_core::example_scene();
+        let mut off = GameObject::light_object("off", "Off", Light::point(1.0, 5.0));
+        off.light.as_mut().unwrap().shadows = false;
+        scene3.objects.push(off);
+        let mut sun = GameObject::light_object("sun", "Sun", Light::directional(1.0));
+        sun.light.as_mut().unwrap().shadows = true;
+        scene3.objects.push(sun);
+        assert!(omni_shadow_caster(&scene3).is_none());
+    }
+
+    #[test]
+    fn omni_face_matrices_look_down_each_face_direction() {
+        // A point 1 unit out along each face direction, from a
+        // light at the origin, must land near the NDC centre of
+        // that face's render (x~0, y~0, depth in (0, 1)).
+        let caster = OmniShadowCaster {
+            light: LightUniform {
+                kind: light_code(LightType::Point),
+                intensity: 1.0,
+                _pad0: [0.0; 2],
+                colour: [1.0, 1.0, 1.0],
+                _pad1: 0.0,
+                position: [0.0, 0.0, 0.0],
+                _pad2: 0.0,
+                direction: [0.0, -1.0, 0.0],
+                range: 10.0,
+                angle_cos: 0.0,
+                shadows: 1,
+                _pad4: [0; 2],
+            },
+            kind: OmniCasterKind::Point,
+            far: 10.0,
+        };
+        for face in 0..6 {
+            let m = omni_face_view_proj(&caster, face);
+            let dir = OMNI_FACE_DIRECTIONS[face];
+            let p = [dir[0], dir[1], dir[2]];
+            let x = m.0[0] * p[0] + m.0[4] * p[1] + m.0[8] * p[2] + m.0[12];
+            let y = m.0[1] * p[0] + m.0[5] * p[1] + m.0[9] * p[2] + m.0[13];
+            let z = m.0[2] * p[0] + m.0[6] * p[1] + m.0[10] * p[2] + m.0[14];
+            let w = m.0[3] * p[0] + m.0[7] * p[1] + m.0[11] * p[2] + m.0[15];
+            let ndc = [x / w, y / w, z / w];
+            assert!(
+                ndc[0].abs() < 1e-4 && ndc[1].abs() < 1e-4,
+                "face {face} centre NDC: {ndc:?}"
+            );
+            assert!((0.0..1.0).contains(&ndc[2]), "face {face} depth: {ndc:?}");
+        }
+    }
+
+    #[test]
+    fn cook_torrance_reference_functions_match_theory() {
+        // GGX: at normal incidence (NdotH = 1) with roughness 0.5,
+        // D = alpha^2 / (pi * alpha^4) = 1 / (pi * alpha^2).
+        let d = ggx_distribution(1.0, 0.5);
+        let expected = 1.0 / (std::f32::consts::PI * 0.25);
+        assert!((d - expected).abs() < 1e-4, "D = {d}, expected {expected}");
+        // Rougher surfaces spread the lobe: D falls as roughness rises.
+        assert!(ggx_distribution(1.0, 0.9) < ggx_distribution(1.0, 0.5));
+        // Schlick: at grazing (cos = 0) reflectance is 1; head-on it is F0.
+        assert!((schlick_fresnel(0.0, 0.04) - 1.0).abs() < 1e-6);
+        assert!((schlick_fresnel(1.0, 0.04) - 0.04).abs() < 1e-6);
+        // Smith: fully facing geometry with a smooth surface is ~1.
+        assert!((smith_geometry(1.0, 1.0, 0.0) - 1.0).abs() < 1e-4);
+        assert!(smith_geometry(0.2, 0.2, 1.0) < smith_geometry(1.0, 1.0, 1.0));
+        // Specular factor is 0 at grazing incidence, positive facing.
+        assert_eq!(cook_torrance_specular(0.0, 1.0, 1.0, 0.5, 0.04), 0.0);
+        assert!(cook_torrance_specular(1.0, 1.0, 1.0, 0.5, 0.04) > 0.0);
+        // Smoother surfaces concentrate the specular peak.
+        assert!(
+            cook_torrance_specular(1.0, 1.0, 1.0, 0.1, 0.04)
+                > cook_torrance_specular(1.0, 1.0, 1.0, 0.9, 0.04)
+        );
+    }
+
+    #[test]
+    fn light_gizmos_follow_light_objects() {
+        let mut scene = engine_core::example_scene();
+        assert!(light_gizmos(&scene).is_empty());
+        let mut lamp = GameObject::light_object("lamp", "Lamp", Light::point(2.0, 8.0));
+        lamp.position = engine_core::Vec3::new(1.0, 2.0, 3.0);
+        lamp.light.as_mut().unwrap().colour = [1.0, 0.0, 0.0];
+        scene.objects.push(lamp);
+        let gizmos = light_gizmos(&scene);
+        assert_eq!(gizmos.len(), 1);
+        assert_eq!(gizmos[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(gizmos[0].colour, [1.0, 0.0, 0.0]);
+        assert!((gizmos[0].size - LIGHT_GIZMO_SIZE).abs() < 1e-6);
+        // Hidden lights get no gizmo.
+        scene.objects.last_mut().unwrap().visible = false;
+        assert!(light_gizmos(&scene).is_empty());
     }
 }

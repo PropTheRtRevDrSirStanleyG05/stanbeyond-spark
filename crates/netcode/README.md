@@ -52,14 +52,18 @@ two-instance proof"). No built-in AI, no bundled model, no node graph
   sent from a predicted state goes stale when its sender rolls back,
   so comparing it early would report a false desync; the prefix rule
   is what makes desync reports trustworthy.
-- **Messages** (all integers little-endian, `SPK1` magic + version 2):
-  `Hello` (join request), `JoinAck { slot, start_tick }`,
+- **Messages** (all integers little-endian, `SPK1` magic + version 4):
+  `Hello { token }` (join request, carries the session token),
+  `AuthRejected { reason }` (host refused the token),
+  `JoinAck { slot, start_tick }`,
   `Input { slot, base_tick, count, count * 4B inputs }`,
   `Checksum { tick, sum }`, `Entity { packet }` (item 56, see below).
-  Version 2 added the `Entity` message type; a v1 peer's datagrams
-  are rejected with a clear `unsupported protocol version: 1` error
+  Version 4 is current (u64 ticks, token-carrying `Hello`); older
+  peers' datagrams are rejected with a clear
+  `unsupported protocol version: N` error
   (counted in `SessionStats::version_mismatches`), never silently
-  misparsed.
+  misparsed. (An earlier draft of this document said "version 2" —
+  that was drift; the code has been v4 since the u64-tick change.)
 
 ## How the rollback core drives the real engine simulation
 
@@ -336,8 +340,12 @@ rejected without panicking.
   are post-v0.1; the `RollbackSim` trait takes input slices so the
   core does not hard-code the count, but the session is 2-player.
 - **Loopback + LAN only.** No encryption (DTLS), no NAT traversal,
-  no internet play. The wire protocol has no authentication: anyone
-  who can reach the UDP port can join.
+  no internet play. The wire protocol has a host-set token handshake
+  (`Hello` carries the token; a mismatch is answered `AuthRejected`
+  and never connects), but the token travels in cleartext and is not
+  encryption: a host with no token configured still accepts any
+  Hello, and internet play must NOT be claimed secure until DTLS
+  lands.
 - **LAN latency beyond loopback, NAT traversal, and internet play
   still need two real machines** (and a network between them). What
   was proven here: two instances on one machine, real UDP, forced

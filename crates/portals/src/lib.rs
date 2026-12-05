@@ -9,13 +9,18 @@
 //! crate — traversal is streaming, never a load.
 //!
 //! Streaming integration: the interior cell's chunks are prefetched
-//! through the [`ChunkPrefetcher`] trait. The world-streaming crate
-//! (open-world foundation round) does not exist yet in this workspace,
-//! so this crate defines the trait and the streaming worker implements
-//! it — see README.md. This crate never depends on the streamer.
+//! through the [`ChunkPrefetcher`] trait, implemented against the
+//! world-streaming scheduler by [`StreamingChunkPrefetcher`] (see
+//! below). The world-streaming crate is the open-world foundation
+//! round, and this crate drives its public scheduler API —
+//! `request_chunks_for` under the `"portals"` owner — never its
+//! internals. Prefetching never blocks on a load and never requests
+//! a loading screen; the scheduler dedupes repeat calls.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use thiserror::Error;
+use world_streaming::{ChunkId, StreamingScheduler};
 
 #[derive(Debug, Error)]
 pub enum PortalError {
@@ -376,17 +381,134 @@ pub fn traverse(
     (out, None)
 }
 
-// -- Streaming integration (trait; the streamer implements it) --------
+// -- Streaming integration (trait + scheduler implementation) ------
 
 /// What the portal system asks the world-streaming scheduler to do:
 /// make sure the chunks of `cell_id` are loaded (or loading) before
-/// the player gets there. Implemented by the world-streaming crate
-/// when it lands; this crate only defines the contract.
+/// the player gets there. Implemented by [`StreamingChunkPrefetcher`]
+/// against the real world-streaming scheduler; games with their own
+/// streamer can implement the trait instead.
 pub trait ChunkPrefetcher {
     /// Request the chunks of `cell_id` (idempotent — repeat calls are
     /// cheap; the scheduler dedupes). Must never block on a load and
     /// must never request a loading screen.
     fn prefetch_cell(&mut self, cell_id: &str);
+}
+
+/// A [`ChunkPrefetcher`] implemented against the real
+/// world-streaming [`StreamingScheduler`].
+///
+/// The scheduler works in chunks, not cells, so the game registers
+/// which chunks each cell covers ([`register_cell`](Self::register_cell)
+/// or [`register_cell_around`](Self::register_cell_around));
+/// `prefetch_cell` then requests those chunks **plus their
+/// neighbours** (a Chebyshev ring of [`neighbour_radius`](Self::neighbour_radius)
+/// chunks around each cell chunk, 1 by default) under the
+/// `"portals"` owner, so walking through the door lands in loaded
+/// ground on both sides. The requests are explicit: the chunks stay
+/// wanted until released (see `StreamingScheduler::release_chunks_for`
+/// with owner `"portals"`), even if the player walks away — release
+/// them when the player leaves the cell behind.
+///
+/// A cell id with no registration prefetches nothing: a bare id
+/// cannot be mapped to chunks without layout data, and guessing
+/// would warm the wrong ground.
+pub struct StreamingChunkPrefetcher<'a> {
+    scheduler: &'a mut StreamingScheduler,
+    /// Cell id -> chunks the cell covers.
+    cells: HashMap<String, Vec<ChunkId>>,
+    /// Neighbour ring prefetched around every cell chunk, in chunks
+    /// (Chebyshev distance; 1 = the 8 surrounding chunks).
+    pub neighbour_radius: i32,
+}
+
+impl<'a> StreamingChunkPrefetcher<'a> {
+    pub fn new(scheduler: &'a mut StreamingScheduler) -> Self {
+        Self {
+            scheduler,
+            cells: HashMap::new(),
+            neighbour_radius: 1,
+        }
+    }
+
+    /// Register the chunks one cell covers, by chunk id.
+    pub fn register_cell(&mut self, cell_id: impl Into<String>, chunks: Vec<ChunkId>) {
+        self.cells.insert(cell_id.into(), chunks);
+    }
+
+    /// Register a cell by its world-space centre: the cell covers
+    /// every chunk within `radius_chunks` (Chebyshev) of the chunk
+    /// containing `center_world`. A non-finite centre or a negative
+    /// radius registers nothing.
+    pub fn register_cell_around(
+        &mut self,
+        cell_id: impl Into<String>,
+        center_world: (f64, f64),
+        radius_chunks: i32,
+    ) {
+        if radius_chunks < 0 {
+            return;
+        }
+        let Ok(center) = ChunkId::from_world(
+            center_world.0,
+            center_world.1,
+            self.scheduler.chunk_size(),
+        ) else {
+            return;
+        };
+        let mut chunks = Vec::new();
+        for dx in -radius_chunks..=radius_chunks {
+            for dz in -radius_chunks..=radius_chunks {
+                if let (Some(x), Some(z)) =
+                    (center.x.checked_add(dx), center.z.checked_add(dz))
+                {
+                    chunks.push(ChunkId::new(x, z));
+                }
+            }
+        }
+        self.cells.insert(cell_id.into(), chunks);
+    }
+
+    /// Chunks registered for a cell, if any.
+    pub fn cell_chunks(&self, cell_id: &str) -> Option<&[ChunkId]> {
+        self.cells.get(cell_id).map(Vec::as_slice)
+    }
+
+    /// The scheduler this prefetcher drives.
+    pub fn scheduler(&self) -> &StreamingScheduler {
+        self.scheduler
+    }
+
+    /// Mutable access to the scheduler (e.g. to release the
+    /// `"portals"` owner when the player leaves the cell behind).
+    pub fn scheduler_mut(&mut self) -> &mut StreamingScheduler {
+        self.scheduler
+    }
+}
+
+impl ChunkPrefetcher for StreamingChunkPrefetcher<'_> {
+    fn prefetch_cell(&mut self, cell_id: &str) {
+        let Some(chunks) = self.cells.get(cell_id).cloned() else {
+            return;
+        };
+        let radius = self.neighbour_radius.max(0);
+        let mut wanted: Vec<ChunkId> = Vec::new();
+        for chunk in &chunks {
+            for dx in -radius..=radius {
+                for dz in -radius..=radius {
+                    if let (Some(x), Some(z)) =
+                        (chunk.x.checked_add(dx), chunk.z.checked_add(dz))
+                    {
+                        let id = ChunkId::new(x, z);
+                        if !wanted.contains(&id) {
+                            wanted.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        self.scheduler.request_chunks_for("portals", &wanted);
+    }
 }
 
 /// Prefetch plan for one portal: which cell to warm up, and why.
@@ -784,6 +906,84 @@ mod tests {
         let mut prefetcher2 = RecordingPrefetcher::default();
         assert!(prefetch_nearby(&far, &pairs, 5.0, &mut prefetcher2).is_empty());
         assert!(prefetcher2.prefetched.is_empty());
+    }
+
+    #[test]
+    fn streaming_prefetcher_warms_destination_cell_plus_neighbours() {
+        use world_streaming::{ChunkId, StreamingScheduler};
+        let mut scheduler = StreamingScheduler::with_defaults();
+        // The tavern interior sits in chunk (1, 0) (chunk size 64 m).
+        let mut prefetcher = StreamingChunkPrefetcher::new(&mut scheduler);
+        prefetcher.register_cell("tavern", vec![ChunkId::new(1, 0)]);
+        prefetcher.prefetch_cell("tavern");
+        let wanted = prefetcher.scheduler().wanted_chunks();
+        // The cell chunk plus its 8 neighbours: the 3x3 ring.
+        assert_eq!(wanted.len(), 9, "wanted chunks: {wanted:?}");
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                assert!(
+                    wanted.contains(&ChunkId::new(1 + dx, dz)),
+                    "neighbour chunk (1+{dx}, {dz}) must be wanted"
+                );
+            }
+        }
+        // Idempotent: a repeat call adds nothing.
+        prefetcher.prefetch_cell("tavern");
+        assert_eq!(prefetcher.scheduler().wanted_chunks().len(), 9);
+        // An unregistered cell prefetches nothing (no guessing).
+        prefetcher.prefetch_cell("cell-nobody-registered");
+        assert_eq!(prefetcher.scheduler().wanted_chunks().len(), 9);
+        // Release the portal owner: the chunks stop being wanted.
+        let wanted = prefetcher.scheduler().wanted_chunks();
+        prefetcher
+            .scheduler_mut()
+            .release_chunks_for("portals", &wanted);
+        assert!(prefetcher.scheduler().wanted_chunks().is_empty());
+    }
+
+    #[test]
+    fn streaming_prefetcher_registers_cells_by_world_centre() {
+        use world_streaming::{ChunkId, StreamingScheduler};
+        let mut scheduler = StreamingScheduler::with_defaults();
+        let mut prefetcher = StreamingChunkPrefetcher::new(&mut scheduler);
+        // Centre (100, 0) is chunk (1, 0) at 64 m chunks; radius 0
+        // registers exactly that chunk.
+        prefetcher.register_cell_around("tavern", (100.0, 0.0), 0);
+        assert_eq!(
+            prefetcher.cell_chunks("tavern"),
+            Some([ChunkId::new(1, 0)].as_slice())
+        );
+        // Radius 1 registers the 3x3 block around it.
+        prefetcher.register_cell_around("village", (0.0, 0.0), 1);
+        assert_eq!(prefetcher.cell_chunks("village").unwrap().len(), 9);
+        // A bad centre / negative radius registers nothing.
+        prefetcher.register_cell_around("bad", (f64::NAN, 0.0), 0);
+        assert_eq!(prefetcher.cell_chunks("bad"), None);
+        prefetcher.register_cell_around("bad2", (0.0, 0.0), -1);
+        assert_eq!(prefetcher.cell_chunks("bad2"), None);
+    }
+
+    #[test]
+    fn prefetch_nearby_drives_the_streaming_scheduler_on_approach() {
+        use world_streaming::{ChunkId, StreamingScheduler};
+        let pairs = vec![doorway()];
+        let mut scheduler = StreamingScheduler::with_defaults();
+        let mut prefetcher = StreamingChunkPrefetcher::new(&mut scheduler);
+        prefetcher.register_cell("tavern", vec![ChunkId::new(1, 0)]);
+        // Player 3 m from the door: on approach, the destination
+        // cell + neighbours are wanted in the real scheduler.
+        let player = Player::new("village", Vec3::new(-3.0, 0.0, 0.0), 90.0);
+        let plans = prefetch_nearby(&player, &pairs, 5.0, &mut prefetcher);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].cell_id, "tavern");
+        assert_eq!(prefetcher.scheduler().wanted_chunks().len(), 9);
+        // Far away, nothing is prefetched and nothing is wanted.
+        let mut scheduler2 = StreamingScheduler::with_defaults();
+        let mut prefetcher2 = StreamingChunkPrefetcher::new(&mut scheduler2);
+        prefetcher2.register_cell("tavern", vec![ChunkId::new(1, 0)]);
+        let far = Player::new("village", Vec3::new(-50.0, 0.0, 0.0), 90.0);
+        assert!(prefetch_nearby(&far, &pairs, 5.0, &mut prefetcher2).is_empty());
+        assert!(prefetcher2.scheduler().wanted_chunks().is_empty());
     }
 
     #[test]

@@ -421,6 +421,7 @@ pub fn proof_scene() -> (Scene, [String; 2]) {
         background: [0.1, 0.12, 0.18],
         lighting_quality: QualityMode::Auto,
         frame_gen: FrameGenMode::Auto,
+        respawn_point: None,
     };
     (scene, ["p1".to_string(), "p2".to_string()])
 }

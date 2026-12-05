@@ -57,7 +57,7 @@ pub mod package;
 pub mod publish;
 pub mod serve;
 
-pub use export::{export_html, verify_bundle, BundleInfo, ExportOutcome};
+pub use export::{export_html, verify_bundle, wasm_module_header_valid, BundleInfo, ExportOutcome};
 pub use package::{create_zip, list_zip, verify_zip_contains, ZipInfo};
 pub use publish::{
     butler_available, butler_command, publish, publish_dry_run, ButlerCommand, ButlerUploader,

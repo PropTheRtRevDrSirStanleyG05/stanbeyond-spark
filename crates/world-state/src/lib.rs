@@ -13,6 +13,13 @@
 //! and a stored delta set and returns the scene with the deltas
 //! applied. A delta for an object that no longer exists in the scene
 //! is ignored cleanly (no error, no panic).
+//!
+//! Versions: the current format is [`FORMAT_VERSION`] (1). Older saves
+//! do not silently start fresh — [`migrate`] loads them with
+//! version-branching: v1 loads as-is, and a v0 save (a pre-feature
+//! plain-variables object, before world state existed) migrates its
+//! mappable variables into a v1 delta set. Unknown versions are an
+//! error, never a silent reset.
 
 use save_system::GameSave;
 use serde::{Deserialize, Serialize};
@@ -295,6 +302,135 @@ impl WorldStateStore {
         }
         WorldState::from_json(&fs::read_to_string(path)?)
     }
+
+    /// Load the stored delta set, migrating an older format when
+    /// needed. A file with `format_version` 1 loads as-is; a file
+    /// with no `format_version` (a pre-feature plain-variables save)
+    /// migrates v0 -> v1 through [`migrate`]. A missing file is
+    /// still an empty world state; an unknown version is an error,
+    /// never a silent fresh start.
+    pub fn load_migrated(&self) -> Result<WorldState, WorldStateError> {
+        let path = self.path();
+        if !path.exists() {
+            return Ok(WorldState::new());
+        }
+        let text = fs::read_to_string(path)?;
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        let version = match value.get("format_version") {
+            None => 0,
+            Some(v) => v.as_u64().ok_or_else(|| {
+                WorldStateError::BadSaveData(
+                    "format_version must be a non-negative integer".to_string(),
+                )
+            })?,
+        };
+        let version = u32::try_from(version).map_err(|_| {
+            WorldStateError::BadSaveData(format!(
+                "format_version {version} does not fit in u32"
+            ))
+        })?;
+        migrate(version, &text)
+    }
+}
+
+/// Load a world state from JSON of a given format version, migrating
+/// older formats forward. This is the version-branching loader:
+///
+/// * `old_version == FORMAT_VERSION` (1, the only version that has
+///   shipped): plain [`WorldState::from_json`] — validated, no changes.
+/// * `old_version == 0`: a pre-feature save — a plain JSON object of
+///   the save's variables, from before world state existed. Variables
+///   that map to world facts are carried over (the `kind:object_id`
+///   key scheme documented on `migrate_v0` below); anything else is
+///   dropped, never erroring the load. The result is a v1
+///   [`WorldState`].
+/// * Any other version: [`WorldStateError::UnsupportedFormatVersion`].
+///   A future v2 ships a `2 => ...` arm here; an unknown version is
+///   never silently treated as a fresh world.
+///
+/// Malformed JSON is a serde error, not a fresh start.
+pub fn migrate(old_version: u32, json: &str) -> Result<WorldState, WorldStateError> {
+    match old_version {
+        FORMAT_VERSION => WorldState::from_json(json),
+        0 => migrate_v0(json),
+        other => Err(WorldStateError::UnsupportedFormatVersion(other)),
+    }
+}
+
+/// Migrate a v0 save: a plain JSON object of the old save's variables
+/// (no `format_version`, no `deltas` wrapper — world state did not
+/// exist yet, so world facts lived as ordinary variables). The key
+/// scheme, `kind:object_id`:
+///
+/// * `"destroyed:<id>": true` → the object was destroyed.
+/// * `"looted:<id>": true` → the object was looted.
+/// * `"moved:<id>": [x, y, z]` (or `{"x","y","z"}`) → moved position.
+/// * `"npc_position:<id>": [x, y, z]` → the NPC's last-known position.
+///
+/// `false` values record nothing (a `false` is "not destroyed", not a
+/// fact worth keeping). Keys with no `:` or an empty id, values of the
+/// wrong shape, and non-finite positions are unmappable and skipped:
+/// a v0 variable was never validated, so a bad one is dropped rather
+/// than failing the whole migration. Everything else (scores,
+/// settings, ...) is not world state and is dropped too.
+fn migrate_v0(json: &str) -> Result<WorldState, WorldStateError> {
+    let value: serde_json::Value = serde_json::from_str(json)?;
+    let vars = value.as_object().ok_or_else(|| {
+        WorldStateError::BadSaveData(
+            "v0 world state must be a JSON object of plain variables".to_string(),
+        )
+    })?;
+    let mut state = WorldState::new();
+    for (key, val) in vars {
+        let Some((kind, id)) = key.split_once(':') else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        match kind {
+            "destroyed" if val.as_bool() == Some(true) => state.destroy(id),
+            "looted" if val.as_bool() == Some(true) => state.loot(id),
+            "moved" => {
+                if let Some(pos) = parse_v0_position(val) {
+                    if pos.is_finite() {
+                        let _ = state.move_object(id, pos);
+                    }
+                }
+            }
+            "npc_position" => {
+                if let Some(pos) = parse_v0_position(val) {
+                    if pos.is_finite() {
+                        let _ = state.set_npc_position(id, pos);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    state.prune_empty();
+    Ok(state)
+}
+
+/// Read a `[x, y, z]` array or an `{"x","y","z"}` object as a
+/// position. `None` when the shape is wrong.
+fn parse_v0_position(value: &serde_json::Value) -> Option<Vec3> {
+    if let Some(arr) = value.as_array() {
+        if arr.len() == 3 {
+            let x = arr[0].as_f64()? as f32;
+            let y = arr[1].as_f64()? as f32;
+            let z = arr[2].as_f64()? as f32;
+            return Some(Vec3::new(x, y, z));
+        }
+        return None;
+    }
+    if let Some(obj) = value.as_object() {
+        let x = obj.get("x")?.as_f64()? as f32;
+        let y = obj.get("y")?.as_f64()? as f32;
+        let z = obj.get("z")?.as_f64()? as f32;
+        return Some(Vec3::new(x, y, z));
+    }
+    None
 }
 
 /// One object in a freshly loaded scene, before world deltas are
@@ -465,6 +601,117 @@ mod tests {
         // Must not error, must not touch any real object.
         let scene = apply_on_load(&fresh_scene(), &state);
         assert_eq!(scene, fresh_scene());
+    }
+
+    #[test]
+    fn migrate_v0_plain_variables_become_v1_world_state() {
+        let v0 = serde_json::json!({
+            "score": 12,
+            "destroyed:barrel-1": true,
+            "looted:chest-1": true,
+            "destroyed:rock-1": false,
+            "moved:rock-1": [21.0, 0.0, 19.0],
+            "npc_position:npc-mara": {"x": 42.0, "y": 0.0, "z": 7.0},
+            "unrelated-key": "whatever",
+        })
+        .to_string();
+        let state = migrate(0, &v0).unwrap();
+        assert_eq!(state.format_version, FORMAT_VERSION);
+        assert!(state.is_destroyed("barrel-1"));
+        assert!(state.is_looted("chest-1"));
+        assert!(!state.is_destroyed("rock-1"), "false records nothing");
+        assert_eq!(
+            state.delta("rock-1").unwrap().moved_position,
+            Some(Vec3::new(21.0, 0.0, 19.0))
+        );
+        assert_eq!(
+            state.delta("npc-mara").unwrap().npc_position,
+            Some(Vec3::new(42.0, 0.0, 7.0))
+        );
+        // The migrated state applies to a fresh scene like a native
+        // v1 save — the old save does not silently start fresh.
+        let scene = apply_on_load(&fresh_scene(), &state);
+        assert!(scene.get("barrel-1").unwrap().destroyed);
+        assert!(scene.get("chest-1").unwrap().looted);
+        assert_eq!(
+            scene.get("npc-mara").unwrap().position,
+            Vec3::new(42.0, 0.0, 7.0)
+        );
+        // ...and it round-trips as v1 from here on.
+        let back = WorldState::from_json(&state.to_json().unwrap()).unwrap();
+        assert_eq!(state, back);
+    }
+
+    #[test]
+    fn migrate_v1_is_just_loading_and_unknown_versions_error() {
+        let mut state = WorldState::new();
+        state.destroy("barrel-1");
+        let json = state.to_json().unwrap();
+        assert_eq!(migrate(1, &json).unwrap(), state);
+        assert!(matches!(
+            migrate(2, &json),
+            Err(WorldStateError::UnsupportedFormatVersion(2))
+        ));
+        assert!(matches!(
+            migrate(99, "{}"),
+            Err(WorldStateError::UnsupportedFormatVersion(99))
+        ));
+        // Malformed JSON is a serde error, not a silent fresh start.
+        assert!(migrate(0, "not json").is_err());
+        assert!(migrate(1, "not json").is_err());
+    }
+
+    #[test]
+    fn migrate_v0_skips_unmappable_entries() {
+        // Note: a JSON number outside f64 range (e.g. 1e999) is not
+        // "wrong-shaped" — serde_json rejects the whole document at
+        // parse time, so the migration errors (see the test below),
+        // it is not skipped. Non-finite positions cannot otherwise
+        // arrive from JSON; `parse_v0_position` still guards them.
+        let v0 = r#"{"moved:rock-1": "not-a-position", "moved:barrel-1": [1.0, 2.0], "moved:crate-1": [1.0, "two", 3.0], "destroyed:": true, "destroyed:chest-1": true}"#;
+        let state = migrate(0, v0).unwrap();
+        assert!(state.is_destroyed("chest-1"));
+        assert!(state.delta("rock-1").is_none(), "wrong shape is dropped");
+        assert!(
+            state.delta("barrel-1").is_none(),
+            "wrong-length position is dropped"
+        );
+        assert!(
+            state.delta("crate-1").is_none(),
+            "non-numeric component is dropped"
+        );
+        assert!(state.delta("").is_none(), "empty id is dropped");
+    }
+
+    #[test]
+    fn migrate_v0_number_out_of_f64_range_is_a_parse_error() {
+        // serde_json rejects a number outside f64 range while
+        // parsing the document ("number out of range"), so the
+        // migration fails loudly instead of silently starting fresh
+        // — the save is corrupt, not merely unmappable.
+        let v0 = r#"{"moved:barrel-1": [1e999, 0.0, 0.0]}"#;
+        assert!(migrate(0, v0).is_err());
+    }
+
+    #[test]
+    fn store_load_migrated_reads_a_v0_file() {
+        let dir = temp_dir("migrate-v0");
+        let store = WorldStateStore::new(&dir);
+        let v0 = r#"{"destroyed:barrel-1": true, "looted:chest-1": true}"#;
+        fs::write(store.path(), v0).unwrap();
+        let state = store.load_migrated().unwrap();
+        assert_eq!(state.format_version, FORMAT_VERSION);
+        assert!(state.is_destroyed("barrel-1"));
+        assert!(state.is_looted("chest-1"));
+        // A v1 file loads the same way, and a missing file is empty.
+        let dir2 = temp_dir("migrate-v1");
+        let store2 = WorldStateStore::new(&dir2);
+        let mut s = WorldState::new();
+        s.destroy("rock-1");
+        store2.save(&s).unwrap();
+        assert!(store2.load_migrated().unwrap().is_destroyed("rock-1"));
+        let store3 = WorldStateStore::new(temp_dir("migrate-missing"));
+        assert!(store3.load_migrated().unwrap().deltas.is_empty());
     }
 
     #[test]

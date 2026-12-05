@@ -10,11 +10,15 @@
 //! crashed on launch.
 //!
 //! What `android_main` does:
-//! * owns one [`EditorState`] (example scene), one shared
+//! * owns one [`EditorState`] — the saved project from internal
+//!   storage when one exists, else the example scene — one shared
 //!   [`editor::ChatSession`] and one [`AndroidUiState`] — the
 //!   full-wgpu Android UI, no GPUI on Android;
 //! * polls lifecycle, touch and key events; the chat uses the shared
 //!   session for BYOK sends, unchecked balance review and gated apply;
+//! * persists the project JSON to internal storage on `Pause` and
+//!   on `SaveState` (and into the OS saved-state slot on
+//!   `SaveState`, restored from the `Resume` loader when present);
 //! * on window/redraw/resize/input renders one frame through the
 //!   real wgpu pipeline and presents it to the `ANativeWindow`
 //!   surface (`render_frame` below): the surface is created from
@@ -36,7 +40,9 @@ use android_activity::{
     AndroidApp, InputStatus, MainEvent, PollEvent,
 };
 use editor::{android_ui::AndroidUiState, ChatSession, EditorState};
+use engine_core::Project;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Pixels per dp at this density, from the config dpi
@@ -402,18 +408,111 @@ fn initialize_chat(editor: &EditorState) -> (Option<ChatSession>, String) {
     }
 }
 
+/// Project JSON file name in the app's internal storage
+/// (`AndroidApp::internal_data_path()`).
+pub const ANDROID_PROJECT_FILE: &str = "stanbeyond-project.json";
+
+/// Internal-storage path for the project file, or `None` when the
+/// app reports no internal data dir.
+pub fn android_project_path(app: &AndroidApp) -> Option<PathBuf> {
+    app.internal_data_path()
+        .map(|dir| dir.join(ANDROID_PROJECT_FILE))
+}
+
+/// Build the `Project` the editor currently holds: the scene plus
+/// the script panel's breakpoints and watches. (Bindings are not
+/// included: Android has no `BindingsMenuState` of its own — the
+/// bindings panel edits the project directly through the shell.)
+pub fn project_from_editor(editor: &EditorState) -> Project {
+    let mut project = Project::new(&editor.scene.name);
+    project.scenes = vec![editor.scene.clone()];
+    project.script_breakpoints = editor.scripts_panel.breakpoints_snapshot();
+    project.script_watches = editor.scripts_panel.watches_snapshot();
+    project
+}
+
+/// Rebuild an `EditorState` from a loaded project (first scene),
+/// restoring breakpoints + watches into the script panel. A project
+/// with no scenes yields the example scene.
+pub fn editor_from_project(project: Project) -> EditorState {
+    let scene = project
+        .scenes
+        .into_iter()
+        .next()
+        .unwrap_or_else(engine_core::example_scene);
+    let mut editor = EditorState::new(scene);
+    editor
+        .scripts_panel
+        .restore_breakpoints(project.script_breakpoints);
+    editor
+        .scripts_panel
+        .restore_watches(project.script_watches);
+    editor
+}
+
+/// Serialise the editor's project to JSON. Pure (no fs) so the
+/// `SaveState` arm can hand the same bytes to the OS saved-state
+/// slot as well as to the file.
+pub fn project_json(editor: &EditorState) -> Result<String, String> {
+    project_from_editor(editor)
+        .to_json()
+        .map_err(|e| e.to_string())
+}
+
+/// Save the editor's project as JSON to `path` (creating parent
+/// dirs). Pure fs + serde — host-testable in shape; the module is
+/// only compiled for Android, so these tests run under an
+/// Android-target `cargo check` / test build, not on the host.
+pub fn save_project_to_path(editor: &EditorState, path: &Path) -> Result<(), String> {
+    let json = project_json(editor)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, json).map_err(|e| e.to_string())
+}
+
+/// Parse project JSON bytes. Returns `None` for bad JSON — callers
+/// fall back to the example scene.
+pub fn project_from_json(bytes: &[u8]) -> Option<Project> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    Project::from_json(text).ok()
+}
+
+/// Load a project JSON from `path`. `None` when the file is missing
+/// or unparseable — callers fall back to the example scene.
+pub fn load_project_from_path(path: &Path) -> Option<Project> {
+    let bytes = std::fs::read(path).ok()?;
+    project_from_json(&bytes)
+}
+
 /// The NativeActivity main-loop thread entry point, spawned by the
 /// `android-activity` glue from `ANativeActivity_onCreate`.
 /// Signature + `#[unsafe(no_mangle)]` are exactly what the glue
 /// declares (`extern "Rust" fn android_main(app: AndroidApp)`).
 ///
-/// Returns when the activity is destroyed. `SaveState` is currently
-/// a no-op: the editor project is not yet persisted on Android
-/// (the app always starts from the example scene in v0.1).
+/// Returns when the activity is destroyed. Project persistence
+/// (v0.1.1): the project JSON is loaded from internal storage on
+/// start (example scene when nothing is saved), written back to
+/// internal storage on `Pause` and on `SaveState`, and also handed
+/// to the OS saved-state slot on `SaveState` (restored from the
+/// `Resume` loader when present, so a process kill + resume keeps
+/// the project even if the file write raced it).
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
     eprintln!("stanbeyond-engine: android_main started (STANBEYOND Spark v0.1)");
-    let mut editor = EditorState::new(engine_core::example_scene());
+    // Load the saved project when one exists; fall back to the
+    // example scene when nothing is saved (or the file is bad).
+    let project_path = android_project_path(&app);
+    let mut editor = match project_path
+        .as_ref()
+        .and_then(|p| load_project_from_path(p))
+    {
+        Some(project) => {
+            eprintln!("stanbeyond-engine: loaded saved project from internal storage");
+            editor_from_project(project)
+        }
+        None => EditorState::new(engine_core::example_scene()),
+    };
     let (mut chat, chat_status) = initialize_chat(&editor);
     eprintln!("stanbeyond-engine: {chat_status}");
     let mut ui: Option<AndroidUiState> = None;
@@ -440,11 +539,59 @@ pub fn android_main(app: AndroidApp) {
                     presenter = None;
                 }
             }
+            PollEvent::Main(MainEvent::Pause) => {
+                // The app is going to the background: persist now —
+                // the process may be killed before it resumes.
+                if let Some(path) = &project_path {
+                    match save_project_to_path(&editor, path) {
+                        Ok(()) => {
+                            eprintln!("stanbeyond-engine: project saved on pause")
+                        }
+                        Err(e) => {
+                            eprintln!("stanbeyond-engine: save on pause failed: {e}")
+                        }
+                    }
+                }
+            }
+            PollEvent::Main(MainEvent::SaveState { saver, .. }) => {
+                // Belt + braces: the OS saved-state slot (handed
+                // back on the next Resume) AND the internal-storage
+                // file. Either one alone restores the project.
+                match project_json(&editor) {
+                    Ok(json) => {
+                        saver.store(json.as_bytes());
+                        if let Some(path) = &project_path {
+                            if let Err(e) = std::fs::write(path, &json) {
+                                eprintln!(
+                                    "stanbeyond-engine: save-state file write failed: {e}"
+                                );
+                            }
+                        }
+                        eprintln!("stanbeyond-engine: project saved to state slot");
+                    }
+                    Err(e) => {
+                        eprintln!("stanbeyond-engine: save-state serialise failed: {e}")
+                    }
+                }
+            }
             PollEvent::Main(MainEvent::InitWindow { .. })
             | PollEvent::Main(MainEvent::WindowResized { .. })
             | PollEvent::Main(MainEvent::ContentRectChanged { .. })
-            | PollEvent::Main(MainEvent::RedrawNeeded { .. })
-            | PollEvent::Main(MainEvent::Resume { .. }) => {
+            | PollEvent::Main(MainEvent::RedrawNeeded { .. }) => {
+                needs_render = true;
+            }
+            PollEvent::Main(MainEvent::Resume { loader, .. }) => {
+                // Prefer the OS saved-state slot (freshest — it was
+                // written at SaveState); fall back to the file, then
+                // to the editor already in memory.
+                if let Some(bytes) = loader.load() {
+                    if let Some(project) = project_from_json(&bytes) {
+                        eprintln!(
+                            "stanbeyond-engine: restored project from saved state"
+                        );
+                        editor = editor_from_project(project);
+                    }
+                }
                 needs_render = true;
             }
             PollEvent::Main(MainEvent::InputAvailable) => {
@@ -475,4 +622,101 @@ pub fn android_main(app: AndroidApp) {
         }
     }
     eprintln!("stanbeyond-engine: android_main exiting");
+}
+
+#[cfg(test)]
+mod android_persistence_tests {
+    use super::{
+        editor_from_project, load_project_from_path, project_from_editor, project_from_json,
+        project_json, save_project_to_path, ANDROID_PROJECT_FILE,
+    };
+    use editor::EditorState;
+    use engine_core::{example_scene, GameObject, Project};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "stanbeyond-android-2b-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn project_round_trips_through_internal_storage_path() {
+        let dir = tmp_dir("round-trip");
+        let path = dir.join(ANDROID_PROJECT_FILE);
+        let mut editor = EditorState::new(example_scene());
+        // A moved object + a breakpoint + a watch must survive.
+        editor.scene.objects[0].position.x = 9.0;
+        assert!(editor
+            .scripts_panel
+            .toggle_breakpoint("main.lua", 3));
+        editor.scripts_panel.add_watch("score");
+        save_project_to_path(&editor, &path).unwrap();
+        assert!(path.exists());
+        let loaded = load_project_from_path(&path).expect("saved project parses");
+        let restored = editor_from_project(loaded);
+        assert_eq!(restored.scene.objects[0].position.x, 9.0);
+        assert!(restored
+            .scripts_panel
+            .breakpoints_for("main.lua")
+            .contains(&3));
+        assert_eq!(restored.scripts_panel.watches(), &["score"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_falls_back_when_nothing_is_saved_or_the_file_is_bad() {
+        let dir = tmp_dir("fallback");
+        let missing = dir.join(ANDROID_PROJECT_FILE);
+        assert!(load_project_from_path(&missing).is_none());
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "{not json").unwrap();
+        assert!(load_project_from_path(&bad).is_none());
+        assert!(project_from_json(b"{not json").is_none());
+        assert!(project_from_json(b"").is_none());
+        // A project with no scenes still yields the example scene.
+        let mut project = Project::new("Empty");
+        project.scenes = Vec::new();
+        let editor = editor_from_project(project);
+        assert_eq!(editor.scene.name, example_scene().name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_json_matches_the_saved_file_bytes() {
+        let dir = tmp_dir("json");
+        let path = dir.join(ANDROID_PROJECT_FILE);
+        let mut editor = EditorState::new(example_scene());
+        editor.scene.objects.push(GameObject::sprite_2d(
+            "obj-201",
+            "Added on Android",
+            "sprites/x.png",
+        ));
+        let json = project_json(&editor).unwrap();
+        save_project_to_path(&editor, &path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), json);
+        // The same bytes parse back (the SaveState-slot path).
+        let project = project_from_json(json.as_bytes()).expect("json parses");
+        assert_eq!(project.scenes[0].objects.len(), 4);
+        assert_eq!(project.scenes[0].objects[3].id, "obj-201");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_from_editor_carries_breakpoints_and_watches() {
+        let mut editor = EditorState::new(example_scene());
+        assert!(editor.scripts_panel.toggle_breakpoint("hero.lua", 2));
+        editor.scripts_panel.add_watch("player.x");
+        let project = project_from_editor(&editor);
+        assert!(project.script_breakpoints["hero.lua"].contains(&2));
+        assert_eq!(project.script_watches, vec!["player.x"]);
+    }
 }

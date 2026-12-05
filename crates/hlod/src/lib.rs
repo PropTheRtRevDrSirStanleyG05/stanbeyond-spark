@@ -15,6 +15,11 @@
 //! * [`select_level`] / [`HlodSwapper`] — camera distance ->
 //!   which level is active, with hysteresis so the level does
 //!   not flicker at a boundary. Pure functions.
+//! * [`transition`] / [`LevelTransition`] — the cross-fade that
+//!   leads up to a switch: a blend factor in (0, 1) while the
+//!   camera is inside the hysteresis band around a boundary,
+//!   0 outside it and 1 where the discrete switch lands, so the
+//!   two levels dissolve into each other instead of popping.
 //!
 //! No GPU work here: the renderer calls these per frame and
 //! draws whatever level is active. See `README.md` for the seam.
@@ -489,6 +494,23 @@ pub fn generate_impostor(
 
 // ---------------------------------------------------------------- swap
 
+/// A cross-fade between two HLOD levels: the renderer draws `from`
+/// with weight `1 - blend` and `to` with weight `blend` (alpha fade,
+/// or dithered by `blend` for opaque geometry). `blend` is 0 outside
+/// a transition band (fully `from`), 1 once the switch is complete
+/// (fully `to`), and strictly between 0 and 1 inside the band — so a
+/// camera moving through the hysteresis margin sees the two levels
+/// dissolve into each other instead of a hard pop.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LevelTransition {
+    /// Level the camera is leaving.
+    pub from: usize,
+    /// Level the camera is moving toward.
+    pub to: usize,
+    /// Weight of `to` (0.0 = fully `from`, 1.0 = fully `to`).
+    pub blend: f32,
+}
+
 /// Pick the active level index for `distance`, given the
 /// currently active level (`None` on first frame) and the
 /// model's hysteresis margin.
@@ -500,6 +522,11 @@ pub fn generate_impostor(
 /// margin band the current level stays, so a camera hovering
 /// at a boundary — or jittering a few metres — never
 /// flip-flops. Pure function: no state, no time.
+///
+/// The discrete switch this returns is the *end* of a transition:
+/// use [`transition`] for the cross-fade that leads up to it — the
+/// blend ramps 0 -> 1 across the same hysteresis band and reaches 1
+/// exactly where this function switches.
 pub fn select_level(model: &HlodModel, distance: f32, current: Option<usize>) -> usize {
     let target = model.level_at(distance);
     let Some(cur) = current else {
@@ -532,6 +559,99 @@ pub fn select_level(model: &HlodModel, distance: f32, current: Option<usize>) ->
     }
 }
 
+/// Cross-fade transition for `distance`, given the currently active
+/// level (`None` on first frame).
+///
+/// The transition band is the hysteresis band around a boundary:
+/// for a boundary at threshold `T` with hysteresis `h`, the band is
+/// `[T - h, T + h]`. Inside the band, `blend` is the camera's
+/// progress through it — 0 at the edge nearest the current level,
+/// 1 at the edge where [`select_level`] switches. Outside every
+/// band the transition is `from == to == current` with `blend` 0
+/// (nothing is fading). With zero hysteresis the band has zero
+/// width, so the blend is a step: 0 or 1.
+///
+/// When the plain threshold lookup already disagrees with the
+/// current level (the camera is past the threshold but hysteresis
+/// is still holding the old level), the transition runs between
+/// the two levels with the blend from the same band formula. When
+/// they agree, the transition runs toward the *nearest* boundary
+/// the camera is inside the band of, so the fade starts before
+/// the threshold is even reached. Pure function: no state, no time.
+pub fn transition(
+    model: &HlodModel,
+    distance: f32,
+    current: Option<usize>,
+) -> LevelTransition {
+    let target = model.level_at(distance);
+    let Some(cur) = current else {
+        return LevelTransition {
+            from: target,
+            to: target,
+            blend: 0.0,
+        };
+    };
+    let cur = cur.min(model.levels.len() - 1);
+    let h = model.hysteresis;
+    // Progress through the band [T - h, T + h] in the direction of
+    // travel: 0 at the near edge, 1 at the far edge (the switch point).
+    let band_blend = |threshold: f32, outgoing: bool| -> f32 {
+        if h <= 0.0 {
+            return 1.0;
+        }
+        let t = if outgoing {
+            (distance - (threshold - h)) / (2.0 * h)
+        } else {
+            ((threshold + h) - distance) / (2.0 * h)
+        };
+        t.clamp(0.0, 1.0)
+    };
+    if target != cur {
+        let boundary = cur.max(target);
+        let threshold = model.levels[boundary].min_distance;
+        return LevelTransition {
+            from: cur,
+            to: target,
+            blend: band_blend(threshold, target > cur),
+        };
+    }
+    if h > 0.0 {
+        // Nearest boundary whose band we are inside, if any.
+        let mut best: Option<(f32, usize, bool)> = None; // (|d - T|, to, outgoing)
+        if cur + 1 < model.levels.len() {
+            let threshold = model.levels[cur + 1].min_distance;
+            if distance >= threshold - h {
+                best = Some(((distance - threshold).abs(), cur + 1, true));
+            }
+        }
+        if cur > 0 {
+            let threshold = model.levels[cur].min_distance;
+            if distance <= threshold + h {
+                let candidate = ((distance - threshold).abs(), cur - 1, false);
+                if best.is_none_or(|(best_d, _, _)| candidate.0 < best_d) {
+                    best = Some(candidate);
+                }
+            }
+        }
+        if let Some((_, to, outgoing)) = best {
+            let threshold = model.levels[to.max(cur)].min_distance;
+            let blend = band_blend(threshold, outgoing);
+            if blend > 0.0 {
+                return LevelTransition {
+                    from: cur,
+                    to,
+                    blend,
+                };
+            }
+        }
+    }
+    LevelTransition {
+        from: cur,
+        to: cur,
+        blend: 0.0,
+    }
+}
+
 /// Stateful wrapper around [`select_level`]: keeps the current
 /// level per region so the renderer can call one method per
 /// frame. The swap decision itself stays in the pure function.
@@ -555,6 +675,18 @@ impl HlodSwapper {
         let next = select_level(&self.model, distance, self.current);
         self.current = Some(next);
         next
+    }
+
+    /// Feed the camera distance for this frame; returns the
+    /// cross-fade transition in progress (see [`transition`]).
+    /// The discrete level still updates exactly as
+    /// [`HlodSwapper::update`] does — the transition describes the
+    /// blend for *this* frame, and its `blend` is 1 on the frame
+    /// the switch lands.
+    pub fn transition(&mut self, distance: f32) -> LevelTransition {
+        let t = transition(&self.model, distance, self.current);
+        self.current = Some(select_level(&self.model, distance, self.current));
+        t
     }
 
     /// Convenience: feed a camera position instead of a distance.
@@ -626,6 +758,98 @@ mod tests {
         assert_eq!(s.update(155.0), 1, "retreat inside band: stays simplified");
         assert_eq!(s.update(145.0), 1, "still inside band (150 - 10 = 140)");
         assert_eq!(s.update(139.0), 0, "below 150 - 10: back to full");
+    }
+
+    #[test]
+    fn cross_fade_blends_inside_the_hysteresis_band() {
+        let m = town(); // boundaries at 150 / 400 m, hysteresis 10 m.
+        // Approaching the simplified boundary from full detail: the
+        // blend ramps 0 -> 1 across [140, 160].
+        let t = transition(&m, 140.0, Some(0));
+        assert_eq!(
+            (t.from, t.to, t.blend),
+            (0, 0, 0.0),
+            "at the band edge nothing is fading yet"
+        );
+        let t = transition(&m, 145.0, Some(0));
+        assert_eq!((t.from, t.to), (0, 1));
+        assert!((t.blend - 0.25).abs() < 1e-6, "blend = {}", t.blend);
+        let t = transition(&m, 150.0, Some(0));
+        assert!((t.blend - 0.5).abs() < 1e-6, "blend = {}", t.blend);
+        let t = transition(&m, 155.0, Some(0));
+        assert!((t.blend - 0.75).abs() < 1e-6, "blend = {}", t.blend);
+        // At the far band edge the blend is complete — and that is
+        // exactly where select_level switches.
+        let t = transition(&m, 160.0, Some(0));
+        assert_eq!((t.from, t.to, t.blend), (0, 1, 1.0));
+        assert_eq!(select_level(&m, 160.0, Some(0)), 1);
+        // Outside every band: no transition, blend 0.
+        assert_eq!(
+            transition(&m, 100.0, Some(0)),
+            LevelTransition {
+                from: 0,
+                to: 0,
+                blend: 0.0
+            }
+        );
+        assert_eq!(
+            transition(&m, 500.0, Some(2)),
+            LevelTransition {
+                from: 2,
+                to: 2,
+                blend: 0.0
+            }
+        );
+        // Retreat: current simplified, approaching the full boundary.
+        // The blend is the weight of the richer level, so it runs
+        // 0 -> 1 as the camera closes from 160 m to 140 m.
+        let t = transition(&m, 155.0, Some(1));
+        assert_eq!((t.from, t.to), (1, 0));
+        assert!((t.blend - 0.25).abs() < 1e-6, "blend = {}", t.blend);
+        let t = transition(&m, 145.0, Some(1));
+        assert!((t.blend - 0.75).abs() < 1e-6, "blend = {}", t.blend);
+        let t = transition(&m, 140.0, Some(1));
+        assert_eq!((t.from, t.to, t.blend), (1, 0, 1.0));
+        // No current level yet: no blend, fully the threshold level.
+        assert_eq!(
+            transition(&m, 155.0, None),
+            LevelTransition {
+                from: 1,
+                to: 1,
+                blend: 0.0
+            }
+        );
+        // Zero hysteresis: the blend is a step, 0 or 1.
+        let mut no_h = town();
+        no_h.hysteresis = 0.0;
+        assert_eq!(transition(&no_h, 155.0, Some(0)).blend, 1.0);
+        assert_eq!(transition(&no_h, 149.0, Some(0)).blend, 0.0);
+    }
+
+    #[test]
+    fn swapper_transition_reports_the_blend_per_frame() {
+        let m = town();
+        let mut s = HlodSwapper::new(m);
+        assert_eq!(
+            s.transition(100.0),
+            LevelTransition {
+                from: 0,
+                to: 0,
+                blend: 0.0
+            }
+        );
+        assert_eq!(s.current(), Some(0));
+        let t = s.transition(155.0);
+        assert_eq!((t.from, t.to), (0, 1));
+        assert!((t.blend - 0.75).abs() < 1e-6, "blend = {}", t.blend);
+        assert_eq!(
+            s.current(),
+            Some(0),
+            "still full: the discrete switch waits for the band edge"
+        );
+        let t = s.transition(160.0);
+        assert_eq!(t.blend, 1.0);
+        assert_eq!(s.current(), Some(1), "blend complete: switched");
     }
 
     #[test]

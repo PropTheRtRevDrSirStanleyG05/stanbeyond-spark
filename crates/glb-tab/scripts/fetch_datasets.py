@@ -23,6 +23,9 @@ Outputs (relative to the glb-tab crate dir):
   data/rag_examples.json       -- RAG few-shot examples (prompt + Three.js
                                   code) sampled from both datasets'
                                   conversations configs
+  (A third RAG source, ccore/ThreeJS-3D-Scenes-v2, is sampled by
+  scripts/fetch_scenes_v2_sample.py into
+  data/rag_examples_scenes_v2.json — same schema, source "scenes-v2".)
 
 Notes:
 - The GLB bytes live inside parquet files in the repo (meshes/*.parquet);

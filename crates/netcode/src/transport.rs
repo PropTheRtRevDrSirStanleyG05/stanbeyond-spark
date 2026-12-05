@@ -13,8 +13,32 @@
 //! [magic "SPK1" (4B)] [version u8] [type u8] [payload...]
 //! ```
 //!
-//! * `Hello` (0): join request. Payload: empty. Sent (and re-sent
-//!   until acknowledged) by the joiner.
+//! * `Hello` (0): join request. Payload: `[token_len u8]
+//!   [token bytes]` — the joiner's session token (see
+//!   [`SessionAuth`](crate::session::SessionAuth)). Empty when the
+//!   joiner has no token. The host accepts the Hello only when the
+//!   token matches its configured token (or when the host set no
+//!   token — see below); on a mismatch it answers `AuthRejected`
+//!   and never connects. Sent (and re-sent until acknowledged) by
+//!   the joiner.
+//! * `AuthRejected` (6): the host refused the join: the Hello's
+//!   token did not match the host's configured token. Payload:
+//!   `[reason_len u8] [reason bytes]` — a human-readable reason
+//!   that never contains the token. The joiner records it and
+//!   stops re-sending Hello until the token is corrected (see
+//!   [`NetSession::set_join_token`](crate::session::NetSession::set_join_token)).
+//!
+//! Authentication (Phase 2b): a host-set shared token, carried in
+//! `Hello` and checked by the host before any `JoinAck`. The token
+//! is configuration, never a hardcoded secret: the host sets it
+//! with [`NetSession::host_with_token`](crate::session::NetSession::host_with_token)
+//! (or leaves it unset — the default, which accepts any Hello,
+//! preserving the loopback/LAN-open behaviour of v0.1). The token
+//! travels in cleartext inside the UDP datagram — there is NO
+//! encryption here, so this stops casual joiners on a LAN, not an
+//! attacker on the path. Full DTLS for internet play is the
+//! follow-up; internet play must NOT be claimed secure on this
+//! handshake alone.
 //! * `JoinAck` (1): host accepts the joiner. Payload: `assigned_slot
 //!   u8, start_tick u64`. The joiner is always slot 1 in v0.1.
 //! * `Input` (2): one player's inputs for a run of ticks. Payload:
@@ -58,6 +82,12 @@ pub const INPUT_REDUNDANCY: usize = 8;
 /// Largest datagram this layer will send or accept (8 inputs * 4 B +
 /// header is far below this; anything larger is rejected).
 pub const MAX_DATAGRAM: usize = 1024;
+/// Longest session token accepted in a `Hello` (bytes). Longer
+/// tokens are refused at encode time.
+pub const MAX_AUTH_TOKEN_LEN: usize = 128;
+/// Longest auth-rejection reason accepted in an `AuthRejected`
+/// (bytes). Longer reasons are refused at encode time.
+pub const MAX_AUTH_REASON_LEN: usize = 200;
 
 const TYPE_HELLO: u8 = 0;
 const TYPE_JOIN_ACK: u8 = 1;
@@ -65,6 +95,24 @@ const TYPE_INPUT: u8 = 2;
 const TYPE_CHECKSUM: u8 = 3;
 const TYPE_ENTITY: u8 = 4;
 const TYPE_SNAPSHOT_ACK: u8 = 5;
+const TYPE_AUTH_REJECTED: u8 = 6;
+
+/// Compare two tokens without short-circuiting on the first
+/// differing byte (lengths still leak, values do not). The token
+/// is a low-value LAN shared secret, not a cryptographic key, but
+/// there is no reason to hand an observer a timing oracle for it.
+pub fn tokens_equal(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..ab.len() {
+        diff |= ab[i] ^ bb[i];
+    }
+    diff == 0
+}
 
 /// True when a [`Message::decode`] error is a protocol-version
 /// rejection (as opposed to other garbage). Sessions count these
@@ -76,7 +124,16 @@ pub fn is_version_mismatch_error(err: &str) -> bool {
 /// One decoded message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
-    Hello,
+    Hello {
+        /// The joiner's session token (empty when the joiner has
+        /// none). Checked by the host against its configured token.
+        token: String,
+    },
+    /// The host refused the join: the Hello's token did not match
+    /// the host's configured token. `reason` never contains the token.
+    AuthRejected {
+        reason: String,
+    },
     JoinAck {
         slot: u8,
         start_tick: u64,
@@ -139,6 +196,18 @@ impl Message {
                     "Entity message exceeds maximum datagram size of {MAX_DATAGRAM} bytes"
                 ));
             }
+            Message::Hello { token } if token.len() > MAX_AUTH_TOKEN_LEN => {
+                return Err(format!(
+                    "auth token is {} bytes; maximum is {MAX_AUTH_TOKEN_LEN}",
+                    token.len()
+                ));
+            }
+            Message::AuthRejected { reason } if reason.len() > MAX_AUTH_REASON_LEN => {
+                return Err(format!(
+                    "auth rejection reason is {} bytes; maximum is {MAX_AUTH_REASON_LEN}",
+                    reason.len()
+                ));
+            }
             _ => {}
         }
 
@@ -146,7 +215,16 @@ impl Message {
         out.extend_from_slice(&MAGIC);
         out.push(PROTOCOL_VERSION);
         match self {
-            Message::Hello => out.push(TYPE_HELLO),
+            Message::Hello { token } => {
+                out.push(TYPE_HELLO);
+                out.push(token.len() as u8);
+                out.extend_from_slice(token.as_bytes());
+            }
+            Message::AuthRejected { reason } => {
+                out.push(TYPE_AUTH_REJECTED);
+                out.push(reason.len() as u8);
+                out.extend_from_slice(reason.as_bytes());
+            }
             Message::JoinAck { slot, start_tick } => {
                 out.push(TYPE_JOIN_ACK);
                 out.push(*slot);
@@ -206,10 +284,56 @@ impl Message {
         }
         match bytes[5] {
             TYPE_HELLO => {
-                if bytes.len() != 6 {
-                    return Err(format!("Hello must be 6 bytes, got {}", bytes.len()));
+                if bytes.len() < 7 {
+                    return Err(format!(
+                        "Hello must be at least 7 bytes, got {}",
+                        bytes.len()
+                    ));
                 }
-                Ok(Message::Hello)
+                let len = bytes[6] as usize;
+                if bytes.len() != 7 + len {
+                    return Err(format!(
+                        "Hello length mismatch: {} bytes for a {len}-byte token",
+                        bytes.len()
+                    ));
+                }
+                if len > MAX_AUTH_TOKEN_LEN {
+                    return Err(format!(
+                        "Hello token is {len} bytes; maximum is {MAX_AUTH_TOKEN_LEN}"
+                    ));
+                }
+                match std::str::from_utf8(&bytes[7..]) {
+                    Ok(token) => Ok(Message::Hello {
+                        token: token.to_string(),
+                    }),
+                    Err(_) => Err("Hello token is not valid UTF-8".to_string()),
+                }
+            }
+            TYPE_AUTH_REJECTED => {
+                if bytes.len() < 7 {
+                    return Err(format!(
+                        "AuthRejected must be at least 7 bytes, got {}",
+                        bytes.len()
+                    ));
+                }
+                let len = bytes[6] as usize;
+                if bytes.len() != 7 + len {
+                    return Err(format!(
+                        "AuthRejected length mismatch: {} bytes for a {len}-byte reason",
+                        bytes.len()
+                    ));
+                }
+                if len > MAX_AUTH_REASON_LEN {
+                    return Err(format!(
+                        "AuthRejected reason is {len} bytes; maximum is {MAX_AUTH_REASON_LEN}"
+                    ));
+                }
+                match std::str::from_utf8(&bytes[7..]) {
+                    Ok(reason) => Ok(Message::AuthRejected {
+                        reason: reason.to_string(),
+                    }),
+                    Err(_) => Err("AuthRejected reason is not valid UTF-8".to_string()),
+                }
             }
             TYPE_JOIN_ACK => {
                 if bytes.len() != 15 {
@@ -327,6 +451,27 @@ impl UdpTransport {
         self.socket.connect(peer)
     }
 
+    /// Disconnect the socket: drop it and rebind a fresh
+    /// unconnected socket to the same local address, so the peer
+    /// can receive from anyone again. (Rust's std `UdpSocket`
+    /// has no disconnect; rebinding is the only way back, and for
+    /// UDP the port is freed the moment the old socket closes —
+    /// there is no TIME_WAIT. Datagrams queued on the old socket
+    /// are lost, which UDP tolerates.)
+    ///
+    /// Used by the auth-rejection path: the host answers a
+    /// rejected `Hello` by connecting briefly to the sender,
+    /// sending `AuthRejected`, and disconnecting again — the
+    /// rejection must reach the sender, and the host must stay
+    /// able to hear the next (good) `Hello` afterwards.
+    pub fn disconnect(&mut self) -> io::Result<()> {
+        let addr = self.socket.local_addr()?;
+        let socket = UdpSocket::bind(addr)?;
+        socket.set_nonblocking(true)?;
+        self.socket = socket;
+        Ok(())
+    }
+
     /// Send one datagram to the connected peer. Returns the bytes sent.
     /// Fails (silently dropped by the caller) when no peer is connected yet.
     pub fn send(&self, bytes: &[u8]) -> io::Result<usize> {
@@ -370,7 +515,15 @@ mod tests {
     #[test]
     fn message_round_trips_are_exact() {
         let messages = [
-            Message::Hello,
+            Message::Hello {
+                token: String::new(),
+            },
+            Message::Hello {
+                token: "spark-session-7f3a".to_string(),
+            },
+            Message::AuthRejected {
+                reason: "authentication failed: token mismatch".to_string(),
+            },
             Message::JoinAck {
                 slot: 1,
                 start_tick: 0,
@@ -443,20 +596,32 @@ mod tests {
     }
     #[test]
     fn decoder_rejects_garbage_without_panicking() {
-        let mut v3 = Message::Hello.encode();
+        let mut v3 = Message::Hello {
+            token: String::new(),
+        }
+        .encode();
         v3[4] = 3;
         assert!(is_version_mismatch_error(
             &Message::decode(&v3).unwrap_err()
         ));
         assert!(Message::decode(&[]).is_err());
         assert!(Message::decode(b"SPK1").is_err());
-        let mut bad_magic = Message::Hello.encode();
+        let mut bad_magic = Message::Hello {
+            token: String::new(),
+        }
+        .encode();
         bad_magic[0] = b'X';
         assert!(Message::decode(&bad_magic).is_err());
-        let mut bad_version = Message::Hello.encode();
+        let mut bad_version = Message::Hello {
+            token: String::new(),
+        }
+        .encode();
         bad_version[4] = 99;
         assert!(Message::decode(&bad_version).is_err());
-        let mut bad_type = Message::Hello.encode();
+        let mut bad_type = Message::Hello {
+            token: String::new(),
+        }
+        .encode();
         bad_type[5] = 77;
         assert!(Message::decode(&bad_type).is_err());
         // Truncated input packet.
@@ -527,10 +692,61 @@ mod tests {
     }
 
     #[test]
+    fn hello_carries_a_token_and_rejects_bad_tokens() {
+        // Empty, short, and max-length tokens all round-trip.
+        for token in ["", "spark-1", &"t".repeat(MAX_AUTH_TOKEN_LEN)] {
+            let msg = Message::Hello {
+                token: token.to_string(),
+            };
+            assert_eq!(Message::decode(&msg.encode()).unwrap(), msg);
+        }
+        // Over-long tokens are refused at encode time, never sent.
+        let too_long = Message::Hello {
+            token: "t".repeat(MAX_AUTH_TOKEN_LEN + 1),
+        };
+        assert!(too_long.try_encode().is_err());
+        // A lying length byte is rejected at decode time.
+        let mut lying = Message::Hello {
+            token: "abc".to_string(),
+        }
+        .encode();
+        lying[6] = 9;
+        assert!(Message::decode(&lying).is_err());
+        // Non-UTF-8 token bytes are rejected, never panicking.
+        let mut bad_utf8 = Message::Hello {
+            token: "ab".to_string(),
+        }
+        .encode();
+        bad_utf8[7] = 0xFF;
+        assert!(Message::decode(&bad_utf8).is_err());
+        // AuthRejected round-trips; over-long reasons are refused.
+        let rej = Message::AuthRejected {
+            reason: "authentication failed: token mismatch".to_string(),
+        };
+        assert_eq!(Message::decode(&rej.encode()).unwrap(), rej);
+        let long_reason = Message::AuthRejected {
+            reason: "r".repeat(MAX_AUTH_REASON_LEN + 1),
+        };
+        assert!(long_reason.try_encode().is_err());
+    }
+
+    #[test]
+    fn token_comparison_is_exact_and_length_sensitive() {
+        assert!(tokens_equal("spark-1", "spark-1"));
+        assert!(tokens_equal("", ""));
+        assert!(!tokens_equal("spark-1", "spark-2"));
+        assert!(!tokens_equal("spark-1", "spark-12"));
+        assert!(!tokens_equal("", "x"));
+    }
+
+    #[test]
     fn old_protocol_version_is_rejected_with_a_clear_error() {
         // Older peers' datagrams must be rejected as a version mismatch,
         // never silently misparsed after the v3 entity layout change.
-        let mut v1_hello = Message::Hello.encode();
+        let mut v1_hello = Message::Hello {
+            token: String::new(),
+        }
+        .encode();
         v1_hello[4] = 1;
         let err = Message::decode(&v1_hello).unwrap_err();
         assert!(
@@ -538,15 +754,26 @@ mod tests {
             "v1 datagram must name the version, got: {err}"
         );
         assert!(is_version_mismatch_error(&err));
-        let mut v2_hello = Message::Hello.encode();
+        let mut v2_hello = Message::Hello {
+            token: String::new(),
+        }
+        .encode();
         v2_hello[4] = 2;
         assert!(Message::decode(&v2_hello)
             .unwrap_err()
             .contains("unsupported protocol version: 2"));
         // The current version still decodes.
         assert_eq!(
-            Message::decode(&Message::Hello.encode()).unwrap(),
-            Message::Hello
+            Message::decode(
+                &Message::Hello {
+                    token: String::new()
+                }
+                .encode()
+            )
+            .unwrap(),
+            Message::Hello {
+                token: String::new()
+            }
         );
         assert!(!is_version_mismatch_error("bad magic"));
         assert!(!is_version_mismatch_error("unknown message type: 77"));
@@ -607,7 +834,13 @@ mod tests {
         assert_ne!(a_addr, b_addr);
         a.connect_peer(b_addr).unwrap();
         b.connect_peer(a_addr).unwrap();
-        a.send(&Message::Hello.encode()).unwrap();
+        a.send(
+            &Message::Hello {
+                token: String::new(),
+            }
+            .encode(),
+        )
+        .unwrap();
         // Loopback delivery is fast but not synchronous: poll briefly.
         let mut got = Vec::new();
         for _ in 0..100 {
@@ -619,7 +852,12 @@ mod tests {
         }
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1, a_addr);
-        assert_eq!(Message::decode(&got[0].0).unwrap(), Message::Hello);
+        assert_eq!(
+            Message::decode(&got[0].0).unwrap(),
+            Message::Hello {
+                token: String::new()
+            }
+        );
         assert!(b.recv_all().is_empty(), "second drain must be empty");
     }
 
@@ -654,7 +892,13 @@ mod tests {
         datagram.push(0xAA);
         // Bypass the public send guard to simulate an oversized peer.
         a.socket.send(&datagram).unwrap();
-        a.send(&Message::Hello.encode()).unwrap();
+        a.send(
+            &Message::Hello {
+                token: String::new(),
+            }
+            .encode(),
+        )
+        .unwrap();
 
         let mut received = Vec::new();
         for _ in 0..100 {
@@ -665,7 +909,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(received.len(), 1);
-        assert_eq!(Message::decode(&received[0].0).unwrap(), Message::Hello);
+        assert_eq!(
+            Message::decode(&received[0].0).unwrap(),
+            Message::Hello {
+                token: String::new()
+            }
+        );
     }
 
     #[test]

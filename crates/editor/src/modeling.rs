@@ -30,9 +30,12 @@
 //!
 //! **Honesty notes.** Search URLs are signed and expire: a library
 //! hit stores `glb_url` as captured and `glb_resolve_url` for
-//! re-resolution; [`import_library_asset`] adds the object
-//! referencing the resolve URL and says so — it does not claim the
-//! file was downloaded. Export needs Node + `three` installed
+//! re-resolution; [`import_library_asset`] runs the import guard
+//! first ([`glb_tab::GlbAsset::check_importable`] — poisoned rows
+//! are refused, never fetched) and stores the resolve URL only,
+//! refusing a row with no resolve URL instead of storing its
+//! expired captured URL — it does not claim the file was
+//! downloaded. Export needs Node + `three` installed
 //! (`npm install three` in `crates/glb-tab`); when they are
 //! missing the export fails with that reason in `state.error`,
 //! and the validation field records it instead of pretending.
@@ -305,11 +308,23 @@ pub fn import_exported(
 }
 
 /// Import a library-search hit into the scene as a Model3d object.
-/// The hit's GLB is a signed URL that EXPIRES: the object stores
-/// the stable re-resolution URL (`glb_resolve_url`, falling back
-/// to the captured `glb_url`) as its asset, and the returned note
-/// says so — download/re-resolve the file before the model can
-/// render. Returns (object id, note).
+/// The import guard runs FIRST: [`glb_tab::GlbAsset::check_importable`]
+/// refuses a poisoned row (`mesh_unavailable_via_api` — the
+/// datasets server 500s on its /rows call, so its mesh cannot be
+/// fetched at all) with a clear `MeshUnavailable` error, and the
+/// import never fetches anything for it.
+///
+/// The hit's GLB is a signed URL that EXPIRES (the stored
+/// `glb_url`s all expired 2026-11-28): the object stores the
+/// stable re-resolution URL (`glb_resolve_url`) as its asset, and
+/// the actual download re-resolves a fresh signed URL on demand
+/// through [`glb_tab::resolve_glb_url`] — refresh is on-demand,
+/// never bulk. When a row has NO resolve URL, the import is
+/// refused with a clear "URL expired, re-resolve" error instead
+/// of storing the dead stored URL as the object's asset. The
+/// returned note says the asset is a re-resolution link —
+/// download/re-resolve the file before the model can render.
+/// Returns (object id, note).
 pub fn import_library_asset(
     editor: &mut EditorState,
     backend: &ModelingBackend,
@@ -321,11 +336,28 @@ pub fn import_library_asset(
         .iter()
         .find(|a| a.id == hit_id)
         .ok_or_else(|| anyhow::anyhow!("no library asset with id '{hit_id}'"))?;
-    let asset_ref = asset
-        .glb_resolve_url
-        .clone()
-        .or_else(|| asset.glb_url.clone())
-        .unwrap_or_default();
+    // Import guard: refuse poisoned rows before preferring any
+    // URL or fetching anything (see the module docs in glb-tab).
+    asset
+        .check_importable()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // The stored glb_url is a signed URL captured at fetch time
+    // and expired 2026-11-28 — it is never stored as the object's
+    // asset. Only the stable re-resolution URL is importable: the
+    // download re-resolves a fresh signed URL on demand. A row
+    // with no resolve URL cannot be imported honestly.
+    let asset_ref = match &asset.glb_resolve_url {
+        Some(url) => url.clone(),
+        None => {
+            return Err(anyhow::anyhow!(
+                "asset '{}' ({}) has no re-resolution URL — its stored GLB URL expired \
+                 2026-11-28; re-resolve a fresh URL via the datasets-server /rows call \
+                 (or re-run scripts/fetch_datasets.py) before importing",
+                asset.id,
+                asset.title
+            ));
+        }
+    };
     let mut n = editor.scene.objects.len() + 1;
     let id = loop {
         let candidate = format!("obj-model-{n}");
@@ -631,6 +663,95 @@ mod tests {
         assert!(
             note.contains("re-resolution"),
             "note must be honest: {note}"
+        );
+    }
+
+    #[test]
+    fn import_library_asset_refuses_poisoned_rows() {
+        // The 3 server-poisoned rows (their meshes cannot be
+        // fetched at all): the guard refuses them with a clear
+        // MeshUnavailable error and adds NOTHING to the scene —
+        // never a silent download failure, never a dead URL.
+        let b = backend();
+        let poisoned: Vec<&glb_tab::GlbAsset> = b
+            .index
+            .assets
+            .iter()
+            .filter(|a| a.mesh_unavailable_via_api)
+            .collect();
+        assert_eq!(poisoned.len(), 3, "the index flags exactly 3 poisoned rows");
+        for asset in poisoned {
+            assert!(asset.check_importable().is_err());
+            let mut editor = EditorState::new_empty("PoisonedImport");
+            let err = import_library_asset(&mut editor, &b, &asset.id)
+                .expect_err("a poisoned row must never import");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("mesh unavailable via the API"),
+                "guard error must name the cause: {msg}"
+            );
+            assert!(
+                msg.contains(&asset.id),
+                "guard error must name the asset: {msg}"
+            );
+            assert!(
+                editor.scene.objects.is_empty(),
+                "a refused import adds no object"
+            );
+        }
+    }
+
+    #[test]
+    fn import_library_asset_refuses_row_without_resolve_url() {
+        // A row with no glb_resolve_url has only its stored
+        // glb_url — a signed URL captured at fetch time that
+        // expired 2026-11-28. The import refuses it with a clear
+        // "expired, re-resolve" error instead of storing the dead
+        // link as the object's asset. (No shipped row lacks a
+        // resolve URL, so the row is hand-built here.)
+        let asset = glb_tab::GlbAsset {
+            id: "asset-stale".to_string(),
+            title: "Stale".to_string(),
+            domain: "test".to_string(),
+            split: "train".to_string(),
+            row_idx: 0,
+            size_bytes: Some(1234),
+            glb_url: Some(
+                "https://cdn-lfs.hf.co/stale-signed-url-that-expired-2026-11-28".to_string(),
+            ),
+            glb_resolve_url: None,
+            mesh_unavailable_via_api: false,
+            hf_dataset_url: String::new(),
+        };
+        let backend = ModelingBackend {
+            index: glb_tab::AssetIndex {
+                dataset: "test".to_string(),
+                config: "meshes".to_string(),
+                fetched_at: String::new(),
+                count: 1,
+                expected_count: 1,
+                assets: vec![asset],
+            },
+            rag: glb_tab::RagExampleSet {
+                sources: Vec::new(),
+                count: 0,
+                sampled: false,
+                examples: Vec::new(),
+            },
+            domains: vec!["test".to_string()],
+        };
+        let mut editor = EditorState::new_empty("StaleImport");
+        let err = import_library_asset(&mut editor, &backend, "asset-stale")
+            .expect_err("a row with no resolve URL must never import its expired URL");
+        let msg = err.to_string();
+        assert!(msg.contains("expired"), "error must say the URL expired: {msg}");
+        assert!(
+            msg.contains("re-resolve"),
+            "error must say how to get a fresh URL: {msg}"
+        );
+        assert!(
+            editor.scene.objects.is_empty(),
+            "a refused import adds no object"
         );
     }
 

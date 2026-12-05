@@ -13,6 +13,7 @@
 //! the seam in README.md); this crate never touches the physics engine.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -344,6 +345,113 @@ pub fn fracture(
     Ok(FractureResult::Fractured { pieces })
 }
 
+// ---------------------------------------------------------------------------
+// Play-loop runtime
+// ---------------------------------------------------------------------------
+
+/// One impact fed to the runtime in a tick: which prop was hit, how
+/// hard (same force units as [`FracturePlan::fracture_threshold` —
+/// the play seam derives it from the colliding bodies' relative
+/// speed), where the hit landed, and which way the hitter travelled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Impact {
+    /// Prop name, as registered with [`DestructibleRuntime::register`].
+    pub prop_name: String,
+    pub force: f32,
+    pub point: [f32; 3],
+    pub direction: [f32; 3],
+}
+
+/// One fracture produced by the runtime: the prop that broke and the
+/// pieces it became. The play loop removes the prop's scene object
+/// and spawns one object per piece (see `Piece::hull_vertices` for
+/// the physics shape of each piece).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FractureEvent {
+    pub prop_name: String,
+    pub pieces: Vec<Piece>,
+}
+
+/// Stateful play-loop registry of breakable props. The play loop
+/// registers each destructible scene object once (at Play start),
+/// then calls [`check_impacts`](Self::check_impacts) once per tick
+/// with the tick's collision-derived impacts. A fractured prop is
+/// removed from the registry by the impact that breaks it — it
+/// cannot fracture twice.
+#[derive(Debug, Clone, Default)]
+pub struct DestructibleRuntime {
+    props: HashMap<String, Prop>,
+}
+
+impl DestructibleRuntime {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a prop. Validates its fracture plan; an invalid plan
+    /// is refused and the prop is not registered.
+    pub fn register(&mut self, prop: Prop) -> Result<(), DestructibleError> {
+        prop.plan.validate()?;
+        self.props.insert(prop.name.clone(), prop);
+        Ok(())
+    }
+
+    /// Remove a prop by name (e.g. when its scene object is deleted
+    /// in the editor). Returns the prop, if it was registered.
+    pub fn remove(&mut self, name: &str) -> Option<Prop> {
+        self.props.remove(name)
+    }
+
+    /// Borrow a registered prop by name.
+    pub fn prop(&self, name: &str) -> Option<&Prop> {
+        self.props.get(name)
+    }
+
+    /// Number of registered props.
+    pub fn prop_count(&self) -> usize {
+        self.props.len()
+    }
+
+    /// Check one impact against the named prop. Returns `Ok(None)`
+    /// when the prop is unknown or the impact is below its fracture
+    /// threshold (the prop stays whole), `Ok(Some(event))` when it
+    /// fractures (the prop is removed from the registry), and `Err`
+    /// for non-finite / otherwise invalid impact data.
+    pub fn impact(&mut self, impact: &Impact) -> Result<Option<FractureEvent>, DestructibleError> {
+        let Some(prop) = self.props.get(&impact.prop_name).cloned() else {
+            return Ok(None);
+        };
+        match fracture(
+            &prop,
+            impact.force,
+            impact.point,
+            impact.direction,
+        )? {
+            FractureResult::Intact { .. } => Ok(None),
+            FractureResult::Fractured { pieces } => {
+                self.props.remove(&impact.prop_name);
+                Ok(Some(FractureEvent {
+                    prop_name: impact.prop_name.clone(),
+                    pieces,
+                }))
+            }
+        }
+    }
+
+    /// Check a tick's impacts in order, collecting the fractures.
+    /// An impact with invalid data is skipped (it never fractures a
+    /// prop); unknown props are skipped too.
+    pub fn check_impacts(&mut self, impacts: &[Impact]) -> Vec<FractureEvent> {
+        let mut events = Vec::new();
+        for impact in impacts {
+            if let Ok(Some(event)) = self.impact(impact) {
+                events.push(event);
+            }
+        }
+        events
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,5 +675,97 @@ mod tests {
             fracture(&prop, 30.0, [0.0; 3], [1.0, 0.0, 0.0]),
             Err(DestructibleError::InvalidInput(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    fn prop(name: &str) -> Prop {
+        Prop {
+            name: name.to_string(),
+            center: [0.0, 0.0, 0.0],
+            half_extents: [1.0, 1.0, 1.0],
+            plan: FracturePlan::default(),
+        }
+    }
+
+    #[test]
+    fn runtime_fractures_above_threshold_and_removes_prop() {
+        let mut runtime = DestructibleRuntime::new();
+        runtime.register(prop("vase")).unwrap();
+        assert_eq!(runtime.prop_count(), 1);
+        // Soft tap: intact, prop stays.
+        let tapped = runtime
+            .impact(&Impact {
+                prop_name: "vase".to_string(),
+                force: 5.0,
+                point: [0.0, 0.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+            })
+            .unwrap();
+        assert!(tapped.is_none());
+        assert_eq!(runtime.prop_count(), 1);
+        // Hard hit: fractures, prop is gone.
+        let broken = runtime
+            .impact(&Impact {
+                prop_name: "vase".to_string(),
+                force: 30.0,
+                point: [0.0, 0.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+            })
+            .unwrap()
+            .expect("must fracture");
+        assert_eq!(broken.prop_name, "vase");
+        assert_eq!(broken.pieces.len(), 8);
+        assert_eq!(runtime.prop_count(), 0);
+        // A second hit on the same (now gone) prop does nothing.
+        let again = runtime
+            .impact(&Impact {
+                prop_name: "vase".to_string(),
+                force: 30.0,
+                point: [0.0, 0.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+            })
+            .unwrap();
+        assert!(again.is_none());
+    }
+
+    #[test]
+    fn check_impacts_skips_unknown_props_and_bad_data() {
+        let mut runtime = DestructibleRuntime::new();
+        runtime.register(prop("vase")).unwrap();
+        let events = runtime.check_impacts(&[
+            Impact {
+                prop_name: "ghost".to_string(),
+                force: 99.0,
+                point: [0.0, 0.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+            },
+            Impact {
+                prop_name: "vase".to_string(),
+                force: f32::NAN,
+                point: [0.0, 0.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+            },
+            Impact {
+                prop_name: "vase".to_string(),
+                force: 30.0,
+                point: [0.0, 0.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+            },
+        ]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].prop_name, "vase");
+    }
+
+    #[test]
+    fn register_refuses_an_invalid_plan() {
+        let mut runtime = DestructibleRuntime::new();
+        let mut bad = prop("bad");
+        bad.plan.piece_count = 1;
+        assert!(runtime.register(bad).is_err());
+        assert_eq!(runtime.prop_count(), 0);
     }
 }

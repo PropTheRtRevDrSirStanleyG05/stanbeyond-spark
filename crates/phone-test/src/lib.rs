@@ -539,10 +539,31 @@ mod tests {
     }
 
     #[test]
-    fn status_reports_adb_missing_in_this_vm() {
-        // Ground truth for this VM: `adb` is not installed.
-        let pt = PhoneTest::new("/tmp");
-        assert_eq!(pt.status(), PhoneStatus::AdbMissing);
+    fn real_sdk_adb_is_found_when_given_its_path() {
+        // Corrected ground truth for this VM (Phase 2b): `adb` IS
+        // installed at ~/Android/Sdk/platform-tools/adb — it is
+        // just not on PATH in a fresh shell, which is why the
+        // PATH-based lookup (`PhoneTest::new`) reports it missing
+        // and why packaging/phone-test.sh adds the SDK
+        // platform-tools dir to PATH. With the SDK path given
+        // explicitly, `adb version` runs and — with no phone
+        // connected — status is NoDevice, not AdbMissing.
+        let home = std::env::var("HOME").expect("HOME must be set");
+        let sdk_adb = PathBuf::from(home).join("Android/Sdk/platform-tools/adb");
+        if !sdk_adb.is_file() {
+            // Not this VM's SDK layout: the explicit path must
+            // then still fail honestly as AdbMissing.
+            let pt = PhoneTest::with_adb(sdk_adb.to_string_lossy().as_ref(), "/tmp");
+            assert_eq!(pt.status(), PhoneStatus::AdbMissing);
+            return;
+        }
+        let pt = PhoneTest::with_adb(sdk_adb.to_string_lossy().as_ref(), "/tmp");
+        assert!(
+            pt.adb_available(),
+            "SDK adb at {} must run",
+            sdk_adb.display()
+        );
+        assert_eq!(pt.status(), PhoneStatus::NoDevice);
     }
 
     #[test]

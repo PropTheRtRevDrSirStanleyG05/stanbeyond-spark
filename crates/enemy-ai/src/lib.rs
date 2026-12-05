@@ -7,6 +7,11 @@
 //! rows, transitions state, and emits movement / attack intents as plain
 //! data ([`AiIntent`]) that the game loop (physics / combat) consumes.
 //!
+//! Seeded variation (item 12): [`Enemy::apply_seed_variation`]
+//! shuffles the patrol route and jitters speed by ±10% per run
+//! seed, so N balance runs actually differ; the host play loop
+//! calls it once per run, before stepping.
+//!
 //! # Row evaluation
 //!
 //! Rows are checked in list order, but only rows whose `state` equals the
@@ -174,6 +179,30 @@ impl Enemy {
         }
     }
 
+    /// Seeded behaviour variation for one auto-play run (item 12):
+    /// deterministically shuffles the patrol route (Fisher-Yates)
+    /// and jitters `speed` by ±10%. Same seed → same route and
+    /// speed, so a run is reproducible; different seeds → different
+    /// behaviour, so N balance runs actually differ instead of
+    /// replaying one playthrough N times. The host play loop calls
+    /// this once per run, before stepping, with the run's seed.
+    /// `health` / `damage` / `attack_range` are untouched — only
+    /// movement varies, never lethality. Seed 0 is unseeded: the
+    /// enemy is left exactly as-is (legacy behaviour).
+    pub fn apply_seed_variation(&mut self, seed: u64) {
+        if seed == 0 {
+            return;
+        }
+        let mut rng = seed;
+        let n = self.patrol_points.len();
+        for i in (1..n).rev() {
+            let j = (next_rand(&mut rng) % (i as u64 + 1)) as usize;
+            self.patrol_points.swap(i, j);
+        }
+        let jitter = (next_rand(&mut rng) % 1000) as f32 / 1000.0; // [0, 1)
+        self.speed *= 0.9 + 0.2 * jitter;
+    }
+
     pub fn distance_to(&self, pos: (f32, f32)) -> f32 {
         let dx = pos.0 - self.position.0;
         let dy = pos.1 - self.position.1;
@@ -269,6 +298,23 @@ impl Enemy {
     pub fn from_json(json: &str) -> Result<Self, EnemyAiError> {
         Ok(serde_json::from_str(json)?)
     }
+}
+
+/// Deterministic xorshift64* step — the crate's one seeded-RNG
+/// primitive (no `rand` dependency), shared with the playtester's
+/// own xorshift (different salts, so the two jitters are
+/// independent).
+fn next_rand(state: &mut u64) -> u64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    let out = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    *state = x;
+    out
 }
 
 /// A small registry of enemies, for the game loop to step in bulk.
@@ -610,5 +656,58 @@ mod tests {
         let e = guard();
         let back = Enemy::from_json(&e.to_json().unwrap()).unwrap();
         assert_eq!(e, back);
+    }
+
+    #[test]
+    fn seed_variation_shuffles_patrol_and_jitters_speed() {
+        let base = || {
+            let mut e = Enemy::new("walker", (0.0, 0.0));
+            e.patrol_points = vec![(0.0, 0.0), (6.0, 0.0), (6.0, 6.0), (0.0, 6.0), (3.0, 3.0)];
+            e
+        };
+        // Same seed → same route and speed (reproducible).
+        let mut a = base();
+        a.apply_seed_variation(7);
+        let mut b = base();
+        b.apply_seed_variation(7);
+        assert_eq!(a.patrol_points, b.patrol_points);
+        assert_eq!(a.speed, b.speed);
+        // Speed stays within ±10% of 3.0, and health / damage /
+        // attack range are untouched — only movement varies.
+        assert!((2.7..=3.3).contains(&a.speed), "speed {}", a.speed);
+        assert_eq!(a.health, 100.0);
+        assert_eq!(a.damage, 10.0);
+        assert_eq!(a.attack_range, 1.5);
+        // Different seeds vary: across 10 seeds, neither the route
+        // nor the speed is the same every time.
+        let mut routes = std::collections::HashSet::new();
+        let mut speeds = std::collections::HashSet::new();
+        for seed in 1..=10u64 {
+            let mut e = base();
+            e.apply_seed_variation(seed);
+            // f32 has no Hash: compare bit patterns instead.
+            routes.insert(
+                e.patrol_points
+                    .iter()
+                    .map(|p| (p.0.to_bits(), p.1.to_bits()))
+                    .collect::<Vec<_>>(),
+            );
+            speeds.insert(e.speed.to_bits());
+        }
+        assert!(routes.len() >= 5, "10 seeds must vary the route");
+        assert!(speeds.len() >= 5, "10 seeds must vary the speed");
+    }
+
+    #[test]
+    fn seed_zero_leaves_the_enemy_untouched() {
+        let mut e = Enemy::new("walker", (0.0, 0.0));
+        e.patrol_points = vec![(0.0, 0.0), (6.0, 0.0)];
+        e.apply_seed_variation(0);
+        assert_eq!(e.patrol_points, vec![(0.0, 0.0), (6.0, 0.0)]);
+        assert_eq!(e.speed, 3.0);
+        // No patrol points at all: no panic, speed still jitters.
+        let mut e2 = Enemy::new("sentry", (0.0, 0.0));
+        e2.apply_seed_variation(3);
+        assert!((2.7..=3.3).contains(&e2.speed));
     }
 }

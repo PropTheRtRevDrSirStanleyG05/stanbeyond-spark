@@ -5,8 +5,76 @@
 //! over the existing MCP server as a library (`SharedState` /
 //! `handle_request` — the `mcp-server` crate is not modified).
 //! Tests use the scripted driver in [`crate::testing`].
+//!
+//! # What counts as a death / damage (the play loop's contract)
+//!
+//! The scene has no health or death counters of its own; the play
+//! loop owns one [`engine_core::PlayStats`] — in the MCP server,
+//! `EngineState.play_stats` — and records events into it as the
+//! game runs. [`McpDriver::snapshot`] reads those counters from
+//! `read_scene`; it never invents them and never hardcodes 0.
+//!
+//! * **Death** — one of: the player falls out of the world (its `y`
+//!   drops below [`KILL_PLANE_Y`]); an enemy attack reduces the
+//    player's health to 0; collision damage reduces it to 0. One
+//!    death per event: a fall is recorded once, on the crossing
+//!    below the kill plane — the play loop must respawn the player
+//!    (or end the run) before the crossing can fire again, so a
+//!    player resting below the plane does not rack up a death per
+//!    tick.
+//! * **Damage** — the magnitude of one hit, in hit points: an enemy
+//!   attack's `damage` value, or a collision impulse converted to
+//!   hit points by the play loop. Cumulative (`damage_taken`).
+//! * **Kill** — an enemy whose health reaches 0 (its
+//!   `EnemyComponent` health in the scene, or the enemy-ai `Enemy`
+//!   health in the host loop).
+//! * **Fall** — the player crossing below the kill plane, counted
+//!   alongside the death it causes, so falls and combat deaths can
+//!   be told apart (`falls` vs `deaths - falls`).
+//!
+//! # `record_*` call-site spec (for the host play loop)
+//!
+//! After each physics tick the host loop locks the MCP state and
+//! diffs the scene against the previous tick:
+//!
+//! ```ignore
+//! let mut s = state.lock().unwrap();
+//! // Player fell out of the world (record once, on the crossing):
+//! if prev_player_y >= KILL_PLANE_Y && player.y < KILL_PLANE_Y {
+//!     s.play_stats.record_fall();
+//!     s.play_stats.record_death();
+//!     // …then respawn the player (or end the run).
+//! }
+//! // An enemy attack landed this tick (damage = the attack's damage):
+//! s.play_stats.record_damage(attack.damage);
+//! if player_health <= 0.0 {
+//!     s.play_stats.record_death();
+//! }
+//! // An enemy died this tick:
+//! s.play_stats.record_kill();
+//! ```
+//!
+//! The stepper callback itself (`PhysicsStepper`) cannot do this:
+//! it runs while `run_play_test` holds the state lock, so recording
+//! from inside it would deadlock — the host records after each
+//! `run_play_test` call returns, from the synced scene.
+//!
+//! # Seeded runs (item 12)
+//!
+//! [`PlayDriver::begin_run`] resets the scene to a seed-derived
+//! start before each auto-play run (varied start policy — see
+//! [`McpDriver::begin_run`]). The default is a no-op for drivers
+//! with no resettable state. Combined with the runner's seeded
+//! movement policy ([`crate::runner::PlaytestRunner::run_for_balance_seeded`]),
+//! N balance runs actually differ instead of replaying one
+//! playthrough N times.
 
 use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+
+/// The kill plane: a player whose `y` drops below this has fallen
+/// out of the world. See the module docs for the death contract.
+pub const KILL_PLANE_Y: f32 = -10.0;
 
 /// What one `run_play_test` step reports back.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +99,22 @@ pub struct DriverSnapshot {
     pub live_physics: bool,
 }
 
+/// Deterministic xorshift64* step — the crate's one seeded-RNG
+/// primitive (no `rand` dependency). The runner and the driver both
+/// derive their per-seed variation from it, with different salts.
+pub(crate) fn xorshift64star(mut state: u64) -> u64 {
+    // Zero is a fixed point of xorshift; map it to a nonzero seed so
+    // seed 0 still varies (callers that want legacy behaviour check
+    // for 0 themselves before calling this).
+    if state == 0 {
+        state = 0x9E37_79B9_7F4A_7C15;
+    }
+    state ^= state >> 12;
+    state ^= state << 25;
+    state ^= state >> 27;
+    state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
 /// The minimal surface the runner needs. A driver never calls a
 /// model; it only reads the scene, steps it, and moves the player.
 pub trait PlayDriver {
@@ -44,6 +128,24 @@ pub trait PlayDriver {
     fn player_id(&self) -> Option<String>;
     /// Tool-call failures logged by the server (`get_errors`).
     fn errors(&self) -> Result<Vec<String>, String>;
+    /// Begin one seeded auto-play run: reset the scene to a
+    /// seed-derived start state so N runs actually differ (varied
+    /// start policy). Default: no-op — drivers without resettable
+    /// state (scripted drivers) just run the same script. Best
+    /// effort: a failure to reset must not fail the run; the
+    /// runner's seeded movement policy still varies the run.
+    fn begin_run(&self, _seed: u64) {}
+}
+
+/// Seed-derived start offset for one auto-play run: ±2 world units
+/// on x and z, deterministic per seed, so each run starts somewhere
+/// slightly different (but still in the same level).
+pub(crate) fn seeded_start_offset(seed: u64) -> (f32, f32) {
+    let mut rng = seed ^ 0x51ED_5EED_0000_0001;
+    let x = (xorshift64star(rng) % 4001) as f32 / 1000.0 - 2.0;
+    rng = xorshift64star(rng);
+    let z = (xorshift64star(rng) % 4001) as f32 / 1000.0 - 2.0;
+    (x, z)
 }
 
 /// Call one MCP tool on a shared state and return its parsed result
@@ -82,20 +184,34 @@ pub fn mcp_call(state: &mcp_server::SharedState, name: &str, args: Value) -> Res
 ///   when the scene has no such object; the runner then observes
 ///   without moving anything.
 /// * Objective = the object named `Goal` or `Exit` (case-insensitive).
-/// * `deaths` / `damage_taken` are always 0: the scene has no health
-///   or death counters, and this driver never invents them (see the
-///   crate docs). Difficulty verdicts from this driver therefore rest
-///   on completion time + stalls + lost spots.
+/// * `deaths` / `damage_taken` are read LIVE from the play loop's
+///   `PlayStats` (`EngineState.play_stats`, reported by
+///   `read_scene`) — see the module docs for what counts as a death
+///   / damage and the `record_*` call-site spec. They are 0 only
+///   when the play loop has recorded nothing (e.g. the standalone
+///   server's simulated play test, where nothing ever hits the
+///   player). Difficulty verdicts from a live MCP session can
+///   therefore rest on real deaths, including the `TooHard` branch
+///   (`deaths_per_minute >= 3.0 || deaths >= 10`).
 /// * `live_physics` comes from `run_play_test` and is `false` in the
 ///   standalone server (simulated play test) — reported honestly.
 #[derive(Debug, Clone)]
 pub struct McpDriver {
     state: mcp_server::SharedState,
+    /// The player's position when this driver first saw it: the
+    /// canonical start for [`PlayDriver::begin_run`] resets. The
+    /// host constructs a fresh driver per balance pass (see
+    /// `ChatSession::call_ai_balance`), so a stale start from an
+    /// earlier pass can never leak into a later one.
+    start_pos: Arc<Mutex<Option<[f32; 3]>>>,
 }
 
 impl McpDriver {
     pub fn new(state: mcp_server::SharedState) -> Self {
-        Self { state }
+        Self {
+            state,
+            start_pos: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn state(&self) -> &mcp_server::SharedState {
@@ -168,8 +284,19 @@ impl PlayDriver for McpDriver {
         Ok(DriverSnapshot {
             tick,
             player_pos,
-            deaths: 0,
-            damage_taken: 0.0,
+            // Live counters from the play loop's PlayStats (reported
+            // by read_scene). Absent (older server) reads as zero —
+            // never invented, never hardcoded.
+            deaths: scene
+                .get("play_stats")
+                .and_then(|ps| ps.get("deaths"))
+                .and_then(|d| d.as_u64())
+                .unwrap_or(0) as u32,
+            damage_taken: scene
+                .get("play_stats")
+                .and_then(|ps| ps.get("damage_taken"))
+                .and_then(|d| d.as_f64())
+                .unwrap_or(0.0) as f32,
             objective_pos,
             object_count: objects.len(),
             live_physics: false, // read_scene says nothing; step() reports it.
@@ -204,6 +331,24 @@ impl PlayDriver for McpDriver {
             .ok()
             .flatten()
             .map(|(id, _)| id)
+    }
+
+    fn begin_run(&self, seed: u64) {
+        // Varied start policy: record the player's position on
+        // first sight (the canonical start), then reset the player
+        // to start + a small seed-derived offset before each run.
+        // Best effort throughout: no player, or a failed move,
+        // leaves the scene as-is and the run still proceeds — the
+        // runner's seeded movement policy varies the run anyway.
+        let Ok(Some((_, pos))) = self.find_named(&["Player"]) else {
+            return;
+        };
+        let base = match self.start_pos.lock() {
+            Ok(mut slot) => *slot.get_or_insert(pos),
+            Err(poisoned) => *poisoned.into_inner().get_or_insert(pos),
+        };
+        let (ox, oz) = seeded_start_offset(seed);
+        let _ = self.move_player([base[0] + ox, base[1], base[2] + oz]);
     }
 
     fn errors(&self) -> Result<Vec<String>, String> {
@@ -301,6 +446,60 @@ mod tests {
         assert_eq!(snap.object_count, 0);
         assert!(driver.player_id().is_none());
         assert!(driver.move_player([1.0, 0.0, 0.0]).is_err());
+    }
+
+    #[test]
+    fn mcp_driver_snapshot_reads_live_play_stats() {
+        // The play loop's counters (scripted here by writing them
+        // straight into EngineState.play_stats, exactly as the host
+        // loop does after each tick) must reach the snapshot — never
+        // hardcoded 0.
+        let state = state_with_player_and_goal();
+        {
+            let mut s = state.lock().unwrap();
+            s.play_stats.record_death();
+            s.play_stats.record_death();
+            s.play_stats.record_damage(12.5);
+            s.play_stats.record_damage(7.5);
+            s.play_stats.record_kill();
+            s.play_stats.record_fall();
+        }
+        let driver = McpDriver::new(state);
+        let snap = driver.snapshot().unwrap();
+        assert_eq!(snap.deaths, 2, "live deaths must reach the snapshot");
+        assert!((snap.damage_taken - 20.0).abs() < f32::EPSILON);
+        // And a fresh state reports zeros, never invented values.
+        let fresh = McpDriver::new(state_with_player_and_goal());
+        let snap = fresh.snapshot().unwrap();
+        assert_eq!(snap.deaths, 0);
+        assert_eq!(snap.damage_taken, 0.0);
+    }
+
+    #[test]
+    fn mcp_driver_begin_run_resets_to_a_seeded_start() {
+        let driver = McpDriver::new(state_with_player_and_goal());
+        // First sight records (0,0,0) as the canonical start.
+        driver.begin_run(1);
+        let first = driver.snapshot().unwrap().player_pos.unwrap();
+        assert!(
+            (first[0].abs() <= 2.0) && (first[2].abs() <= 2.0),
+            "seeded start must stay near the level start: {first:?}"
+        );
+        // Same seed, same start (reproducible); another seed, a
+        // different start (varied); and a reset after the player
+        // walked to the goal puts it back near the start.
+        driver.move_player([10.0, 0.0, 0.0]).unwrap();
+        driver.begin_run(1);
+        let again = driver.snapshot().unwrap().player_pos.unwrap();
+        assert_eq!(first, again, "same seed must reset to the same start");
+        driver.move_player([10.0, 0.0, 0.0]).unwrap();
+        driver.begin_run(2);
+        let other = driver.snapshot().unwrap().player_pos.unwrap();
+        assert_ne!(first, other, "another seed must start somewhere else");
+        // No player at all: best effort, no panic, no error.
+        let no_player = McpDriver::new(mcp_server::EngineState::new_shared());
+        no_player.begin_run(1);
+        assert!(no_player.snapshot().unwrap().player_pos.is_none());
     }
 
     #[test]

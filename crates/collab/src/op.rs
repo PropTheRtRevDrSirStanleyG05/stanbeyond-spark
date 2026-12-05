@@ -139,6 +139,14 @@ pub enum OpKind {
 ///   `max(local, op.lamport)` on receipt, so stamps stay causal.
 /// * `origin` — the peer id that created the op (the peer's display
 ///   name + a per-session suffix, unique per session).
+/// * `scene` — the project scene this op addresses, by index into
+///   `Project::scenes` (0 = the main scene). Ops route to the
+///   addressed scene only — an edit to scene 1 never touches scene
+///   0, and the same object id in two scenes is two independent
+///   objects (see `CollabDoc`). Old op JSON without `scene` loads
+///   as scene 0 (`#[serde(default)]`), so pre-Phase-2b op logs
+///   still parse. An op whose scene does not exist in the
+///   receiving project is rejected, never misrouted.
 ///
 /// Conflict rule (last-writer-wins per object field): two ops that
 /// touch the same `(object id, field)` compare stamps
@@ -153,6 +161,9 @@ pub struct Op {
     pub seq: u64,
     pub lamport: u64,
     pub origin: String,
+    /// Scene index this op addresses (`Project::scenes[scene]`).
+    #[serde(default)]
+    pub scene: usize,
     #[serde(flatten)]
     pub kind: OpKind,
 }
@@ -172,6 +183,7 @@ impl PartialEq for Op {
         self.seq == other.seq
             && self.lamport == other.lamport
             && self.origin == other.origin
+            && self.scene == other.scene
             && self.kind == other.kind
     }
 }
@@ -531,6 +543,7 @@ mod tests {
             seq: 1,
             lamport: 1,
             origin: "alice".to_string(),
+            scene: 0,
             kind: OpKind::SetProperty {
                 id: "obj-coin".to_string(),
                 field: field.to_string(),
@@ -540,12 +553,30 @@ mod tests {
     }
 
     #[test]
+    fn op_json_without_scene_defaults_to_scene_zero() {
+        // Pre-Phase-2b op JSON has no "scene" key: it must still
+        // parse, addressing the main scene.
+        let bytes =
+            br#"{"seq":1,"lamport":1,"origin":"alice","type":"set_property","id":"obj-coin","field":"name","value":"Gold"}"#;
+        let op = Op::from_json(bytes).unwrap();
+        assert_eq!(op.scene, 0);
+        assert_eq!(op.seq, 1);
+        // And a scene-carrying op round-trips with its scene.
+        let mut op = set_prop("name", json!("Gold"));
+        op.scene = 2;
+        let back = Op::from_json(&op.to_json().unwrap()).unwrap();
+        assert_eq!(back, op);
+        assert_eq!(back.scene, 2);
+    }
+
+    #[test]
     fn op_json_round_trips_for_every_kind() {
         let ops = vec![
             Op {
                 seq: 1,
                 lamport: 1,
                 origin: "alice".to_string(),
+                scene: 0,
                 kind: OpKind::CreateObject {
                     object: GameObject::sprite_2d("obj-a", "A", "a.png"),
                 },
@@ -554,6 +585,7 @@ mod tests {
                 seq: 2,
                 lamport: 2,
                 origin: "alice".to_string(),
+                scene: 0,
                 kind: OpKind::MoveObject {
                     id: "obj-a".to_string(),
                     position: Vec3::new(1.0, 2.0, 3.0),
@@ -567,6 +599,7 @@ mod tests {
                 seq: 3,
                 lamport: 3,
                 origin: "bob".to_string(),
+                scene: 0,
                 kind: OpKind::DeleteObject {
                     id: "obj-a".to_string(),
                 },
@@ -575,6 +608,7 @@ mod tests {
                 seq: 4,
                 lamport: 4,
                 origin: "bob".to_string(),
+                scene: 0,
                 kind: OpKind::AddEventRow {
                     row: EventRow::new("on_start", "always", "add_score"),
                 },
@@ -684,6 +718,7 @@ mod tests {
             seq: 1,
             lamport: 1,
             origin: "a".to_string(),
+            scene: 0,
             kind: OpKind::AddEventRow {
                 row: EventRow::new("on_teleport", "always", "play_sound"),
             },
@@ -693,6 +728,7 @@ mod tests {
             seq: 1,
             lamport: 1,
             origin: "a".to_string(),
+            scene: 0,
             kind: OpKind::AddEventRow {
                 row: EventRow::new("on_start", "always", "explode"),
             },
@@ -704,6 +740,7 @@ mod tests {
             seq: 1,
             lamport: 1,
             origin: "a".to_string(),
+            scene: 0,
             kind: OpKind::CreateObject {
                 object: obj.clone()
             },
@@ -715,6 +752,7 @@ mod tests {
             seq: 1,
             lamport: 1,
             origin: "a".to_string(),
+            scene: 0,
             kind: OpKind::CreateObject {
                 object: obj.clone()
             },
@@ -726,6 +764,7 @@ mod tests {
             seq: 1,
             lamport: 1,
             origin: "a".to_string(),
+            scene: 0,
             kind: OpKind::CreateObject { object: obj },
         })
         .is_err());
@@ -775,6 +814,7 @@ mod tests {
                 seq: 1,
                 lamport: 1,
                 origin: "alice".to_string(),
+                scene: 0,
                 kind: OpKind::CreateObject { object },
             };
             assert!(validate_op(&op).is_err());

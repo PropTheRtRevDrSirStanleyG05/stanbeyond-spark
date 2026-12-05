@@ -24,9 +24,10 @@
 # Renderer: wgpu, Vulkan preferred wherever available on the device
 # (GLES fallback where the device has no Vulkan); no DirectX.
 #
-# Verification needs a real Android device: `adb` is NOT installed
-# in this VM and no emulator is present, so install + launch is done
-# by packaging/phone-test.sh on Stanley's phone.
+# Verification needs a real Android device: `adb` IS installed in this
+# VM at ~/Android/Sdk/platform-tools/adb (not on PATH by default),
+# but no emulator is present, so install + launch is done by
+# packaging/phone-test.sh on Stanley's phone.
 
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
@@ -76,6 +77,29 @@ export TARGET_AR="$AR_aarch64_linux_android"
 [ -x "$CC_aarch64_linux_android" ] || { echo "ERROR: NDK clang missing: $CC_aarch64_linux_android" >&2; exit 1; }
 [ -x "$AR_aarch64_linux_android" ] || { echo "ERROR: NDK llvm-ar missing: $AR_aarch64_linux_android" >&2; exit 1; }
 
+# --- Release signing keystore (release only) ---
+# cargo-apk signs release builds with the keystore from
+# CARGO_APK_RELEASE_KEYSTORE + CARGO_APK_RELEASE_KEYSTORE_PASSWORD
+# (or [package.metadata.android.signing.release] in app/Cargo.toml).
+# Default to the project's release-signing dir, which lives OUTSIDE
+# the repo tree (~/workspace/spark-release-signing/) so it can never
+# be swept into a snapshot push. A different keystore can be supplied
+# through the same env vars. The password is read from the file at
+# build time — it is NEVER written into this script or the repo.
+if [ "$PROFILE" = "release" ]; then
+    SIGNING_DIR="${SPARK_SIGNING_DIR:-$HOME/workspace/spark-release-signing}"
+    if [ -z "${CARGO_APK_RELEASE_KEYSTORE:-}" ] && [ -f "$SIGNING_DIR/spark-release.keystore" ]; then
+        export CARGO_APK_RELEASE_KEYSTORE="$SIGNING_DIR/spark-release.keystore"
+    fi
+    if [ -z "${CARGO_APK_RELEASE_KEYSTORE_PASSWORD:-}" ] && [ -f "$SIGNING_DIR/KEYSTORE-PASSWORDS.txt" ]; then
+        export CARGO_APK_RELEASE_KEYSTORE_PASSWORD="$(sed -n 's/^store_password: //p' "$SIGNING_DIR/KEYSTORE-PASSWORDS.txt" | head -n 1)"
+    fi
+    if [ -z "${CARGO_APK_RELEASE_KEYSTORE:-}" ] || [ -z "${CARGO_APK_RELEASE_KEYSTORE_PASSWORD:-}" ]; then
+        echo "ERROR: release build needs a keystore: set CARGO_APK_RELEASE_KEYSTORE + CARGO_APK_RELEASE_KEYSTORE_PASSWORD, or place spark-release.keystore + KEYSTORE-PASSWORDS.txt in \$SPARK_SIGNING_DIR (default ~/workspace/spark-release-signing/)" >&2
+        exit 1
+    fi
+fi
+
 echo "== STANBEYOND Spark — Android .APK ($PROFILE) =="
 note_renderer
 resolve_preset apk "$OVERRIDE"
@@ -91,6 +115,8 @@ APK_ARGS=(apk build -p stanbeyond-engine --lib --target aarch64-linux-android \
 # The APK file is named after the LIB (underscores), not the bin:
 # target/debug/apk/stanbeyond_engine.apk.
 CANDIDATES=(
+    "$ROOT/target/$PROFILE/apk/stanbeyond_engine.apk"
+    "$ROOT/target/$PROFILE/apk/stanbeyond-game-engine.apk"
     "$ROOT/target/android-artifacts/app/build/outputs/apk/$PROFILE/app-$PROFILE.apk"
     "$ROOT/target/debug/apk/stanbeyond_engine.apk"
     "$ROOT/target/debug/apk/stanbeyond-game-engine.apk"
@@ -118,25 +144,44 @@ for c in "${CANDIDATES[@]}"; do
 done
 [ -n "$APK" ] || { echo "ERROR: no APK produced at any conventional path (cargo-apk status $CARGO_APK_STATUS)" >&2; exit 1; }
 
-# In-place-sign fallback (debug only): if the APK does not verify,
-# sign it to a fresh file and move it into place. Release builds
-# need a real keystore, so a failed release sign is a hard error.
-if [ "$PROFILE" = "debug" ]; then
-    APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
-    if [ -n "${APKSIGNER:-}" ] && [ -x "$APKSIGNER" ]; then
-        if ! "$APKSIGNER" verify "$APK" >/dev/null 2>&1; then
-            echo "APK did not verify (cargo-apk's in-place sign failed) — signing via apksigner --out..."
-            SIGNED_TMP="${APK%.apk}-signed.apk"
-            "$APKSIGNER" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --out "$SIGNED_TMP" "$APK"
-            mv "$SIGNED_TMP" "$APK"
-            "$APKSIGNER" verify "$APK" || { echo "ERROR: APK still does not verify after --out signing" >&2; exit 1; }
-            echo "signed via --out fallback (cargo-apk status was $CARGO_APK_STATUS)"
-        fi
+# In-place-sign fallback: if the APK does not verify, sign it to a
+# fresh file and move it into place. cargo-apk's in-place apksigner
+# call fails on this VM's btrfs volume ("No space left on device"
+# on a ~500 MB rewrite even with free space); --out writes succeed.
+# Debug uses the debug keystore; release uses the release keystore
+# (CARGO_APK_RELEASE_KEYSTORE[_PASSWORD], defaulted above) and a
+# failed release sign is a hard error.
+APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+if [ -z "${APKSIGNER:-}" ] || [ ! -x "$APKSIGNER" ]; then
+    echo "warning: apksigner not found under \$ANDROID_HOME/build-tools — cannot verify/sign the APK" >&2
+elif ! "$APKSIGNER" verify "$APK" >/dev/null 2>&1; then
+    echo "APK did not verify (cargo-apk's in-place sign failed) — signing via apksigner --out..."
+    SIGNED_TMP="${APK%.apk}-signed.apk"
+    if [ "$PROFILE" = "debug" ]; then
+        "$APKSIGNER" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --out "$SIGNED_TMP" "$APK"
     else
-        echo "warning: apksigner not found under \$ANDROID_HOME/build-tools — cannot verify/sign the APK" >&2
+        "$APKSIGNER" sign --ks "$CARGO_APK_RELEASE_KEYSTORE" --ks-pass "pass:$CARGO_APK_RELEASE_KEYSTORE_PASSWORD" --out "$SIGNED_TMP" "$APK"
     fi
+    mv "$SIGNED_TMP" "$APK"
+    "$APKSIGNER" verify "$APK" || { echo "ERROR: APK still does not verify after --out signing" >&2; exit 1; }
+    echo "signed via --out fallback (cargo-apk status was $CARGO_APK_STATUS)"
 fi
 cp "$APK" "$OUT/stanbeyond-spark-$PROFILE.apk"
+# Final verification of the shipped file (both profiles): it must
+# verify, and a release APK must not be debuggable.
+if [ -z "${APKSIGNER:-}" ] || [ ! -x "$APKSIGNER" ]; then
+    echo "ERROR: apksigner not found — cannot verify the shipped APK, refusing to ship it unverified" >&2; exit 1
+fi
+"$APKSIGNER" verify "$OUT/stanbeyond-spark-$PROFILE.apk" || { echo "ERROR: shipped APK does not verify: $OUT/stanbeyond-spark-$PROFILE.apk" >&2; exit 1; }
+if [ "$PROFILE" = "release" ]; then
+    AAPT2="$(ls -d "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [ -n "${AAPT2:-}" ] && [ -x "$AAPT2" ]; then
+        "$AAPT2" dump badging "$OUT/stanbeyond-spark-$PROFILE.apk" | grep -q "application-debuggable" && { echo "ERROR: release APK is debuggable" >&2; exit 1; }
+        echo "verified: release APK is not debuggable"
+    else
+        echo "warning: aapt2 not found — debuggable check skipped (verify on device)" >&2
+    fi
+fi
 print_artifact "$OUT/stanbeyond-spark-$PROFILE.apk"
 echo "done: $OUT/stanbeyond-spark-$PROFILE.apk"
 echo "install/launch needs a real device: packaging/phone-test.sh"

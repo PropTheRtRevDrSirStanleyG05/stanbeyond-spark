@@ -54,7 +54,7 @@ impl<'a, D: PlayDriver> PlaytestRunner<'a, D> {
         if !self.config.playtest_on() {
             return Err(PlaytestError::Disabled);
         }
-        self.run_session(interpreter)
+        self.run_session(interpreter, 0)
     }
 
     /// Run the deterministic session WITHOUT the playtest-gate
@@ -72,16 +72,33 @@ impl<'a, D: PlayDriver> PlaytestRunner<'a, D> {
     /// keep using [`PlaytestRunner::run`]: calling this from there
     /// would bypass the playtest opt-in.
     pub fn run_for_balance(&self) -> Result<PlaytestReport, PlaytestError> {
-        self.run_session(None)
+        self.run_session(None, 0)
+    }
+
+    /// Like [`PlaytestRunner::run_for_balance`], but for one SEEDED
+    /// run of a balance pass: the driver resets the scene to a
+    /// seed-derived start ([`crate::driver::PlayDriver::begin_run`])
+    /// and the movement policy is jittered by the seed (see
+    /// [`seeded_step_multiplier`]), so N runs with different seeds
+    /// actually differ instead of replaying one playthrough N
+    /// times. Same seed → same run (reproducible). Seed 0 is
+    /// unseeded legacy behaviour (exact old policy, no reset).
+    pub fn run_for_balance_seeded(&self, seed: u64) -> Result<PlaytestReport, PlaytestError> {
+        if seed != 0 {
+            self.driver.begin_run(seed);
+        }
+        self.run_session(None, seed)
     }
 
     /// The session itself, after gating. Shared by [`PlaytestRunner::run`]
     /// (playtest-gated, optionally model-interpreted) and
-    /// [`PlaytestRunner::run_for_balance`] (balance-gated by the
-    /// caller, never model-interpreted).
+    /// [`PlaytestRunner::run_for_balance`] / [`PlaytestRunner::run_for_balance_seeded`]
+    /// (balance-gated by the caller, never model-interpreted).
+    /// `policy_seed` 0 means the legacy unseeded policy.
     fn run_session(
         &self,
         interpreter: Option<&dyn ModelInterpreter>,
+        policy_seed: u64,
     ) -> Result<PlaytestReport, PlaytestError> {
         let mut stall = StallDetector::new(self.config.stall_ticks, self.config.stall_epsilon);
         let mut lost = LostDetector::new();
@@ -94,6 +111,20 @@ impl<'a, D: PlayDriver> PlaytestRunner<'a, D> {
         let mut deaths = 0u32;
         let mut damage = 0.0f32;
         let mut initial_dist: Option<f32> = None;
+        // Seeded movement policy: seed 0 is the exact legacy policy
+        // (step = move_step, patrol +x); any other seed jitters the
+        // step by ±20% and may flip the no-objective patrol
+        // direction, so seeded runs genuinely play differently.
+        let move_step = if policy_seed == 0 {
+            self.config.move_step
+        } else {
+            self.config.move_step * seeded_step_multiplier(policy_seed)
+        };
+        let patrol_sign = if policy_seed == 0 {
+            1.0
+        } else {
+            seeded_patrol_sign(policy_seed)
+        };
 
         for _ in 0..self.config.max_ticks {
             let snap = self.driver.snapshot().map_err(PlaytestError::Driver)?;
@@ -139,7 +170,7 @@ impl<'a, D: PlayDriver> PlaytestRunner<'a, D> {
 
             // Deterministic policy move, then one physics tick.
             if let (Some(p), Some(g)) = (snap.player_pos, snap.objective_pos) {
-                let next = step_toward(p, g, self.config.move_step);
+                let next = step_toward(p, g, move_step);
                 // A missing player is not fatal: the session observes
                 // without moving. A failed move (e.g. player deleted
                 // mid-run) ends the run with the findings so far.
@@ -147,7 +178,7 @@ impl<'a, D: PlayDriver> PlaytestRunner<'a, D> {
                     break;
                 }
             } else if let Some(p) = snap.player_pos {
-                let next = [p[0] + self.config.move_step, p[1], p[2]];
+                let next = [p[0] + patrol_sign * move_step, p[1], p[2]];
                 if self.driver.move_player(next).is_err() {
                     break;
                 }
@@ -244,6 +275,26 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
+/// Seeded movement-step multiplier: 0.8–1.2× the configured
+/// `move_step`, deterministic per seed (same seed → same
+/// multiplier, so a run is reproducible). Derived from the crate's
+/// xorshift primitive with a salt distinct from the driver's.
+pub(crate) fn seeded_step_multiplier(seed: u64) -> f32 {
+    let r = crate::driver::xorshift64star(seed ^ 0x57ED_57ED_0000_0002);
+    0.8 + (r % 1000) as f32 / 1000.0 * 0.4
+}
+
+/// Seeded no-objective patrol direction: +1.0 or -1.0, deterministic
+/// per seed.
+pub(crate) fn seeded_patrol_sign(seed: u64) -> f32 {
+    let r = crate::driver::xorshift64star(seed ^ 0x57ED_57ED_0000_0003);
+    if r % 2 == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
 fn step_toward(from: [f32; 3], to: [f32; 3], step: f32) -> [f32; 3] {
     let d = dist(from, to);
     if d <= step || d <= f32::EPSILON {
@@ -335,5 +386,82 @@ mod tests {
             "{}",
             report.summary
         );
+    }
+
+    #[test]
+    fn too_hard_branch_is_reachable_from_live_driver_counters() {
+        // The audit consequence: DifficultyAssessor's TooHard branch
+        // (deaths_per_minute >= 3.0 || deaths >= 10) must be
+        // reachable from LIVE driver data, not just a hand-built
+        // RunSummary. A scripted driver whose cumulative deaths
+        // climb to 12 over a 30-tick session is live data as far as
+        // the runner is concerned — and the verdict must be TooHard.
+        use crate::observe::DifficultyVerdict;
+        let cfg = AiAssist {
+            ai_enabled: true,
+            playtest_enabled: true,
+            max_ticks: 30,
+            stall_ticks: 30,
+            ..AiAssist::default()
+        };
+        let mut script = frozen_script(30, [1.0, 0.0, 0.0]);
+        for (i, obs) in script.iter_mut().enumerate() {
+            obs.deaths = (i as u32).min(12);
+            obs.damage_taken = i as f32 * 2.5;
+        }
+        let driver = ScriptedDriver::new(script);
+        let report = runner_for(&cfg, &driver).run(None).unwrap();
+        assert_eq!(report.deaths, 12);
+        assert_eq!(report.difficulty, DifficultyVerdict::TooHard);
+        assert!(report
+            .difficulty_evidence
+            .iter()
+            .any(|e| e.contains("12 death")));
+    }
+
+    #[test]
+    fn seeded_policy_multipliers_vary_but_stay_in_range() {
+        for seed in 1..=20u64 {
+            let m = seeded_step_multiplier(seed);
+            assert!(
+                (0.8..1.2).contains(&m),
+                "seed {seed} multiplier out of range: {m}"
+            );
+            assert_eq!(m, seeded_step_multiplier(seed), "same seed must repeat");
+            assert!(matches!(seeded_patrol_sign(seed), 1.0 | -1.0));
+        }
+        let multipliers: Vec<f32> = (1..=20).map(seeded_step_multiplier).collect();
+        let distinct = multipliers
+            .iter()
+            .map(|m| m.to_bits())
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        assert!(
+            distinct >= 10,
+            "20 seeds must give varied multipliers, got {distinct} distinct: {multipliers:?}"
+        );
+        let signs: std::collections::HashSet<u32> =
+            (1..=20).map(|s| seeded_patrol_sign(s).to_bits()).collect();
+        assert_eq!(signs.len(), 2, "patrol direction must flip across seeds");
+    }
+
+    #[test]
+    fn seeded_run_reproduces_the_same_session() {
+        // Same seed, same script, same session: the seeded policy
+        // must be deterministic, not random per call.
+        let cfg = AiAssist {
+            ai_enabled: true,
+            playtest_enabled: true,
+            stall_ticks: 5,
+            max_ticks: 30,
+            ..AiAssist::default()
+        };
+        let mk = || {
+            let driver = ScriptedDriver::new(frozen_script(30, [1.0, 0.0, 0.0]));
+            let runner = PlaytestRunner::new(&cfg, &driver);
+            let report = runner.run_for_balance_seeded(7).unwrap();
+            (report.ticks_run, report.stuck_points.len(), driver.moves())
+        };
+        assert_eq!(mk(), mk(), "seed 7 must replay identically");
     }
 }

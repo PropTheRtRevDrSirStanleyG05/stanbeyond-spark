@@ -2,7 +2,10 @@
 //!
 //! The tools are invoked as subprocesses and are not bundled with the engine.
 
-use super::{VideoDecoder, VideoError, VideoFrame};
+use super::{
+    audio::{AudioTrack, VideoAudioSource},
+    VideoDecoder, VideoError, VideoFrame,
+};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
@@ -14,6 +17,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const MAX_DECODED_FRAME_BYTES: usize = 256 * 1024 * 1024;
+/// Cap on extracted audio PCM: 256 MiB of mono f32 ≈ 22 minutes at 48 kHz.
+/// Longer tracks are rejected rather than buffered unboundedly.
+const MAX_AUDIO_PCM_BYTES: usize = 256 * 1024 * 1024;
+/// Audio extraction sample rate (mono f32le). Fixed so the sync layer and
+/// the Kira sink never need to resample.
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const FRAME_TIMESTAMP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DIAGNOSTIC_LINES: usize = 32;
 const MAX_DIAGNOSTIC_CHARS: usize = 8 * 1024;
@@ -25,8 +34,10 @@ type DiagnosticLog = Arc<Mutex<VecDeque<String>>>;
 ///
 /// The default executable names are resolved through `PATH`. Use
 /// [`FfmpegCliDecoder::with_binaries`] to provide explicit executable paths.
-/// Seeking is correct but currently decodes forward from the start of the
-/// file, so it may be slow for long videos.
+/// Seeking is fast: the decode process is restarted with ffmpeg's input
+/// `-ss` (keyframe seek) plus `-copyts` (absolute presentation timestamps
+/// are preserved), then at most a short forward scan to the first frame at
+/// or after the target — instead of re-decoding from the start of the file.
 pub struct FfmpegCliDecoder {
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
@@ -35,6 +46,10 @@ pub struct FfmpegCliDecoder {
     height: u32,
     duration_secs: f32,
     frame_bytes: usize,
+    /// Input-seek offset for the running ffmpeg process (0 = from start).
+    start_offset_secs: f32,
+    /// Whether the open file has an audio stream (set by [`Self::probe`]).
+    has_audio_stream: bool,
     child: Option<Child>,
     stdout: Option<ChildStdout>,
     timestamps: Option<Receiver<f32>>,
@@ -66,6 +81,8 @@ impl FfmpegCliDecoder {
             height: 0,
             duration_secs: 0.0,
             frame_bytes: 0,
+            start_offset_secs: 0.0,
+            has_audio_stream: false,
             child: None,
             stdout: None,
             timestamps: None,
@@ -81,15 +98,13 @@ impl FfmpegCliDecoder {
             && command_version_succeeds(Path::new("ffprobe"))
     }
 
-    fn probe(&self, path: &Path) -> Result<(u32, u32, f32, usize), VideoError> {
+    fn probe(&self, path: &Path) -> Result<(u32, u32, f32, usize, bool), VideoError> {
         let output = Command::new(&self.ffprobe)
             .args([
                 "-v",
                 "error",
-                "-select_streams",
-                "v:0",
                 "-show_entries",
-                "stream=width,height,duration:format=duration",
+                "stream=codec_type,width,height,duration:format=duration",
                 "-of",
                 "json",
             ])
@@ -107,11 +122,17 @@ impl FfmpegCliDecoder {
 
         let metadata: Value = serde_json::from_slice(&output.stdout)
             .map_err(|error| VideoError::Decoder(format!("invalid ffprobe JSON: {error}")))?;
-        let stream = metadata
+        let streams = metadata
             .get("streams")
             .and_then(Value::as_array)
-            .and_then(|streams| streams.first())
+            .ok_or_else(|| VideoError::Decoder("video file has no streams".to_string()))?;
+        let stream = streams
+            .iter()
+            .find(|stream| stream.get("codec_type").and_then(Value::as_str) == Some("video"))
             .ok_or_else(|| VideoError::Decoder("video file has no video stream".to_string()))?;
+        let has_audio = streams
+            .iter()
+            .any(|stream| stream.get("codec_type").and_then(Value::as_str) == Some("audio"));
         let width = stream
             .get("width")
             .and_then(Value::as_u64)
@@ -133,11 +154,8 @@ impl FfmpegCliDecoder {
                     "decoded frame is too large (limit: {MAX_DECODED_FRAME_BYTES} RGBA bytes)"
                 ))
             })?;
-        let duration_secs = metadata
-            .get("streams")
-            .and_then(Value::as_array)
-            .and_then(|streams| streams.first())
-            .and_then(|stream| stream.get("duration"))
+        let duration_secs = stream
+            .get("duration")
             .and_then(value_as_nonnegative_finite_f32)
             .or_else(|| {
                 metadata
@@ -147,7 +165,7 @@ impl FfmpegCliDecoder {
             })
             .unwrap_or(0.0);
 
-        Ok((width, height, duration_secs, frame_bytes))
+        Ok((width, height, duration_secs, frame_bytes, has_audio))
     }
 
     fn spawn_decoder(&mut self) -> Result<(), VideoError> {
@@ -155,15 +173,28 @@ impl FfmpegCliDecoder {
             .path
             .as_ref()
             .ok_or_else(|| VideoError::Decoder("decoder has no open file".to_string()))?;
-        let mut child = Command::new(&self.ffmpeg)
-            .args([
-                "-hide_banner",
-                "-nostdin",
-                "-nostats",
-                "-loglevel",
-                "info",
-                "-i",
-            ])
+        // Fast input seek: `-ss` before `-i` seeks to the nearest keyframe
+        // instead of decoding from 0, and `-copyts` keeps the absolute
+        // presentation timestamps the session syncs on (without it ffmpeg
+        // resets the first frame's pts to 0 — verified against system
+        // ffmpeg: `-ss 4.2` alone yields pts_time 0, with `-copyts` 4.2).
+        let start_offset = if self.start_offset_secs > 0.0 {
+            format!("{}", self.start_offset_secs)
+        } else {
+            String::new()
+        };
+        let mut command = Command::new(&self.ffmpeg);
+        command
+            .arg("-hide_banner")
+            .arg("-nostdin")
+            .arg("-nostats")
+            .arg("-loglevel")
+            .arg("info");
+        if !start_offset.is_empty() {
+            command.arg("-ss").arg(&start_offset).arg("-copyts");
+        }
+        let mut child = command
+            .arg("-i")
             .arg(path)
             .args([
                 "-map",
@@ -374,12 +405,15 @@ impl VideoDecoder for FfmpegCliDecoder {
         if !path_buf.exists() {
             return Err(VideoError::FileNotFound(path.to_string()));
         }
-        let (width, height, duration_secs, frame_bytes) = self.probe(&path_buf)?;
+        let (width, height, duration_secs, frame_bytes, has_audio) =
+            self.probe(&path_buf)?;
         self.path = Some(path_buf);
         self.width = width;
         self.height = height;
         self.duration_secs = duration_secs;
         self.frame_bytes = frame_bytes;
+        self.has_audio_stream = has_audio;
+        self.start_offset_secs = 0.0;
         if let Err(error) = self.spawn_decoder() {
             self.close();
             return Err(error);
@@ -408,6 +442,10 @@ impl VideoDecoder for FfmpegCliDecoder {
 
         self.pending_frame = None;
         self.stop_process();
+        // Input seek: ffmpeg jumps to the nearest keyframe at or before
+        // the target, so the forward scan below only covers the
+        // keyframe-to-target gap (frames, not the whole file).
+        self.start_offset_secs = timestamp_secs.max(0.0);
         self.spawn_decoder()?;
         loop {
             match self.read_frame()? {
@@ -425,6 +463,8 @@ impl VideoDecoder for FfmpegCliDecoder {
         self.stop_process();
         self.path = None;
         self.pending_frame = None;
+        self.start_offset_secs = 0.0;
+        self.has_audio_stream = false;
     }
 
     fn duration_secs(&self) -> f32 {
@@ -433,6 +473,78 @@ impl VideoDecoder for FfmpegCliDecoder {
 
     fn is_open(&self) -> bool {
         self.path.is_some()
+    }
+}
+
+impl VideoAudioSource for FfmpegCliDecoder {
+    fn extract_audio_track(&mut self) -> Result<Option<AudioTrack>, VideoError> {
+        let Some(path) = self.path.clone() else {
+            return Err(VideoError::Decoder(
+                "ffmpeg decoder is not open".to_string(),
+            ));
+        };
+        if !self.has_audio_stream {
+            return Ok(None);
+        }
+        // Whole-track decode to mono f32 PCM at a fixed rate. This runs
+        // ffmpeg to completion, so hosts should call it once (e.g. at
+        // preview open) and cache the track — never per frame.
+        let output = Command::new(&self.ffmpeg)
+            .args([
+                "-hide_banner",
+                "-nostdin",
+                "-v",
+                "error",
+                "-i",
+            ])
+            .arg(&path)
+            .args([
+                "-map",
+                "0:a:0",
+                "-ac",
+                "1",
+                "-ar",
+                AUDIO_SAMPLE_RATE.to_string().as_str(),
+                "-f",
+                "f32le",
+                "-",
+            ])
+            .output()
+            .map_err(|error| command_spawn_error(&self.ffmpeg, error))?;
+        if !output.status.success() {
+            return Err(VideoError::Decoder(format!(
+                "ffmpeg could not decode audio from '{}': {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        if output.stdout.len() > MAX_AUDIO_PCM_BYTES {
+            return Err(VideoError::Decoder(format!(
+                "audio track exceeds the {MAX_AUDIO_PCM_BYTES}-byte PCM cap"
+            )));
+        }
+        if output.stdout.len() % 4 != 0 {
+            return Err(VideoError::Decoder(
+                "ffmpeg returned a truncated audio sample".to_string(),
+            ));
+        }
+        let samples = output
+            .stdout
+            .chunks_exact(4)
+            .map(|chunk| {
+                let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if value.is_finite() {
+                    value.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect::<Vec<_>>();
+        Ok(Some(AudioTrack::new(AUDIO_SAMPLE_RATE, samples)))
+    }
+
+    fn has_audio(&self) -> bool {
+        self.has_audio_stream
     }
 }
 
@@ -610,5 +722,165 @@ mod tests {
             decoder.open(missing.to_str().unwrap()),
             Err(VideoError::FileNotFound(_))
         ));
+    }
+
+    fn make_clip_with_tone(dir: &Path, name: &str, seconds: u32) -> PathBuf {
+        let clip = dir.join(name);
+        let output = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                format!("color=c=red:s=64x64:r=10:d={seconds}").as_str(),
+                "-f",
+                "lavfi",
+                "-i",
+                format!("sine=frequency=440:d={seconds}").as_str(),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                "-y",
+            ])
+            .arg(&clip)
+            .output()
+            .expect("ffmpeg is available");
+        assert!(
+            output.status.success(),
+            "could not create test video with audio: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        clip
+    }
+
+    #[test]
+    fn extracts_mono_audio_track_from_generated_mp4_with_tone() {
+        if !FfmpegCliDecoder::is_available() {
+            eprintln!("skipping audio test: ffmpeg and ffprobe are not both available");
+            return;
+        }
+        let temp = TempDir::new();
+        let clip = make_clip_with_tone(&temp.0, "tone.mp4", 2);
+        let mut decoder = FfmpegCliDecoder::new();
+        decoder.open(clip.to_str().unwrap()).unwrap();
+        assert!(decoder.has_audio(), "generated clip has an audio stream");
+        let track = decoder
+            .extract_audio_track()
+            .unwrap()
+            .expect("audio track present");
+        assert_eq!(track.sample_rate, AUDIO_SAMPLE_RATE);
+        assert!(
+            (track.duration_secs() - 2.0).abs() < 0.15,
+            "audio duration ~2s, got {}",
+            track.duration_secs()
+        );
+        assert!(
+            track.peak() > 0.1,
+            "sine tone must not be silent (peak {})",
+            track.peak()
+        );
+        assert!(!track.is_silent(0.01));
+        decoder.close();
+    }
+
+    #[test]
+    fn video_without_audio_reports_no_audio_track() {
+        if !FfmpegCliDecoder::is_available() {
+            eprintln!("skipping audio test: ffmpeg and ffprobe are not both available");
+            return;
+        }
+        let temp = TempDir::new();
+        let clip = temp.0.join("silent.mp4");
+        let output = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=16x16:r=2:d=1",
+                "-frames:v",
+                "2",
+                "-c:v",
+                "mpeg4",
+                "-y",
+            ])
+            .arg(&clip)
+            .output()
+            .expect("ffmpeg is available");
+        assert!(output.status.success());
+        let mut decoder = FfmpegCliDecoder::new();
+        decoder.open(clip.to_str().unwrap()).unwrap();
+        assert!(!decoder.has_audio());
+        assert!(decoder.extract_audio_track().unwrap().is_none());
+        decoder.close();
+    }
+
+    #[test]
+    fn seek_uses_input_seek_and_lands_fast_on_a_long_clip() {
+        if !FfmpegCliDecoder::is_available() {
+            eprintln!("skipping seek test: ffmpeg and ffprobe are not both available");
+            return;
+        }
+        let temp = TempDir::new();
+        // 30 s at 10 fps: a from-zero rescan would decode ~300 frames;
+        // input seek jumps to the keyframe near the target instead.
+        let clip = temp.0.join("long.mp4");
+        let output = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=64x64:r=10:d=30",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "30",
+                "-y",
+            ])
+            .arg(&clip)
+            .output()
+            .expect("ffmpeg is available");
+        assert!(
+            output.status.success(),
+            "could not create long test video: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut decoder = FfmpegCliDecoder::new();
+        decoder.open(clip.to_str().unwrap()).unwrap();
+        assert!((decoder.duration_secs() - 30.0).abs() < 0.5);
+
+        // Warm the process once (first spawn pays process-start cost).
+        decoder.seek(1.0).unwrap();
+        let _ = decoder.next_frame().unwrap();
+
+        let start = std::time::Instant::now();
+        decoder.seek(25.0).unwrap();
+        let frame = decoder.next_frame().unwrap().expect("frame at 25s");
+        let elapsed = start.elapsed();
+        assert!(
+            frame.timestamp_secs >= 25.0 && frame.timestamp_secs < 26.0,
+            "seek must land on the first frame >= 25s, got {}",
+            frame.timestamp_secs
+        );
+        // Generous bound for a loaded CI/VM box: input seek + a short
+        // forward scan is far below a full 25-second rescan.
+        assert!(
+            elapsed.as_secs_f32() < 5.0,
+            "seek to 25s took {elapsed:?} — expected an input seek, not a rescan"
+        );
+        decoder.close();
     }
 }

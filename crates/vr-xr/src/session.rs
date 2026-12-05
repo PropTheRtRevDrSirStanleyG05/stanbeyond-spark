@@ -48,6 +48,13 @@ pub struct VrConfig {
     /// Which backend to use (dropdown).
     pub backend: BackendChoice,
     /// Eye separation in metres (50–80 mm, default 63 mm).
+    ///
+    /// Honest scope: this value drives the mock backend and the
+    /// `stereo_views` math. In Headset mode it is IGNORED — the
+    /// runtime-located eye poses already encode the headset's
+    /// physical IPD, and the hardware owns it. The panel says so
+    /// (see `vr_panel::VrPanelState::set_mode`); do not present
+    /// this slider as changing anything on a real headset.
     pub ipd_m: f32,
     /// Near clip plane in metres.
     pub near_m: f32,
@@ -136,6 +143,22 @@ pub struct VrSession {
     pub frames_tracking_lost: u64,
 }
 
+// Manual `Debug`: the backend is a trait object with no `Debug`
+// bound, so only its name + the session's own state are shown.
+// (The editor holds a live session inside `EditorState`, which
+// derives `Debug`, so this impl is load-bearing.)
+impl std::fmt::Debug for VrSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VrSession")
+            .field("config", &self.config)
+            .field("backend", &self.backend.name())
+            .field("state", &self.state)
+            .field("frames_produced", &self.frames_produced)
+            .field("frames_tracking_lost", &self.frames_tracking_lost)
+            .finish()
+    }
+}
+
 impl VrSession {
     /// Build a session for a config. The backend is chosen from
     /// `config.backend`; `Auto`/`Headset` build the real OpenXR
@@ -183,6 +206,62 @@ impl VrSession {
 
     pub fn backend_name(&self) -> &'static str {
         self.backend.name()
+    }
+
+    /// Install the renderer that draws each eye, on the
+    /// session's backend. This is the path for a session built
+    /// with [`VrSession::new`]: `new` cannot take a submitter
+    /// (the renderer's device does not exist yet when the
+    /// session is configured), so the renderer installs its
+    /// [`crate::openxr_backend::StereoSubmitter`] once it owns
+    /// one. Refused by backends with no stereo slot (mock,
+    /// null) and while a session is running — install before
+    /// `start`.
+    pub fn install_submitter(
+        &mut self,
+        submitter: Box<dyn crate::openxr_backend::StereoSubmitter>,
+    ) -> Result<(), VrError> {
+        self.backend.install_submitter(submitter)
+    }
+
+    /// Install the renderer's Vulkan handles on the session's
+    /// backend (same install path as [`Self::install_submitter`]:
+    /// refused by backends with no Vulkan session, and while a
+    /// session is running — install before `start`).
+    pub fn install_vulkan_handles(
+        &mut self,
+        handles: crate::openxr_backend::VulkanHandles,
+    ) -> Result<(), VrError> {
+        self.backend.install_vulkan_handles(handles)
+    }
+
+    /// Fire a haptic pulse on one controller (see
+    /// [`crate::runtime::XrRuntimeBackend::trigger_haptic`]).
+    pub fn trigger_haptic(
+        &mut self,
+        hand: Hand,
+        amplitude: f32,
+        duration_ms: u32,
+    ) -> Result<(), VrError> {
+        self.backend.trigger_haptic(hand, amplitude, duration_ms)
+    }
+
+    /// The backend's last controller-input error, if any (see
+    /// [`crate::runtime::XrRuntimeBackend::last_input_error`]).
+    pub fn last_input_error(&self) -> Option<String> {
+        self.backend.last_input_error()
+    }
+
+    /// Interaction profiles the backend bound controller actions
+    /// to (see [`crate::runtime::XrRuntimeBackend::bound_interaction_profiles`]).
+    pub fn bound_interaction_profiles(&self) -> Vec<&'static str> {
+        self.backend.bound_interaction_profiles()
+    }
+
+    /// The last runtime session state the backend observed (see
+    /// [`crate::runtime::XrRuntimeBackend::runtime_session_state`]).
+    pub fn runtime_session_state(&self) -> Option<&'static str> {
+        self.backend.runtime_session_state()
     }
 
     pub fn state(&self) -> SessionState {
@@ -327,6 +406,10 @@ mod tests {
         VrConfig {
             enabled: true,
             backend: BackendChoice::Mock,
+            // Stage space: poses are floor-relative, so the
+            // mock head starts at standing eye height (1.6 m)
+            // — the value the scene-driving tests assert on.
+            reference_space: crate::ReferenceSpace::Stage,
             ..VrConfig::default()
         }
     }
@@ -412,7 +495,7 @@ mod tests {
                     version: "0".into(),
                     reason: None,
                     recommended_view_size: (64, 64),
-                    horizontal_fov_deg: 90.0,
+                    horizontal_fov_deg: Some(90.0),
                 }
             }
             fn begin_session(&mut self, _config: &VrConfig) -> Result<(), VrError> {
@@ -494,7 +577,7 @@ mod tests {
                     version: "0".into(),
                     reason: None,
                     recommended_view_size: (64, 64),
-                    horizontal_fov_deg: 90.0,
+                    horizontal_fov_deg: Some(90.0),
                 }
             }
             fn begin_session(&mut self, _c: &VrConfig) -> Result<(), VrError> {
@@ -578,6 +661,104 @@ mod tests {
     }
 
     #[test]
+    fn install_submitter_and_handles_refused_by_mock_backend() {
+        use crate::openxr_backend::{StereoSubmitter, VulkanHandles};
+        use crate::views::{Eye, EyeView};
+        struct Dummy;
+        impl StereoSubmitter for Dummy {
+            fn draw_eye(
+                &mut self,
+                _eye: Eye,
+                _view: &EyeView,
+                _vk_image: *const std::ffi::c_void,
+                _image_index: u32,
+            ) -> Result<(), VrError> {
+                Ok(())
+            }
+        }
+        let mut session = VrSession::new(enabled_mock_config()).unwrap();
+        assert!(session.install_submitter(Box::new(Dummy)).is_err());
+        assert!(session
+            .install_vulkan_handles(VulkanHandles {
+                instance: std::ptr::null(),
+                physical_device: std::ptr::null(),
+                device: std::ptr::null(),
+                queue_family_index: 0,
+                queue_index: 0,
+            })
+            .is_err());
+        // The mock still works after the refused installs.
+        session.start().unwrap();
+        assert!(session.poll_frame().unwrap().is_some());
+    }
+
+    #[test]
+    fn trigger_haptic_ok_on_mock_session() {
+        let mut session = VrSession::new(enabled_mock_config()).unwrap();
+        session.start().unwrap();
+        assert!(session.trigger_haptic(Hand::Left, 0.5, 50).is_ok());
+        assert!(session.trigger_haptic(Hand::Right, 1.0, 200).is_ok());
+        assert!(session.last_input_error().is_none());
+        assert!(session.bound_interaction_profiles().is_empty());
+        assert!(session.runtime_session_state().is_none());
+    }
+
+    #[test]
+    fn session_debug_shows_backend_and_state() {
+        let session = VrSession::new(enabled_mock_config()).unwrap();
+        let debug = format!("{:?}", session);
+        assert!(debug.contains("VrSession"));
+        assert!(debug.contains("mock"));
+        assert!(debug.contains("Idle"));
+    }
+
+    #[test]
+    #[cfg(feature = "openxr")]
+    fn install_submitter_and_handles_accepted_by_real_backend() {
+        use crate::openxr_backend::{OpenXrRuntime, StereoSubmitter, VulkanHandles};
+        use crate::views::{Eye, EyeView};
+        struct Dummy;
+        impl StereoSubmitter for Dummy {
+            fn draw_eye(
+                &mut self,
+                _eye: Eye,
+                _view: &EyeView,
+                _vk_image: *const std::ffi::c_void,
+                _image_index: u32,
+            ) -> Result<(), VrError> {
+                Ok(())
+            }
+        }
+        // Direct backend install…
+        let mut backend = OpenXrRuntime::new();
+        assert!(backend.install_submitter(Box::new(Dummy)).is_ok());
+        assert!(backend
+            .install_vulkan_handles(VulkanHandles {
+                instance: std::ptr::null(),
+                physical_device: std::ptr::null(),
+                device: std::ptr::null(),
+                queue_family_index: 0,
+                queue_index: 0,
+            })
+            .is_ok());
+        // …and the session-level install path delegates to it.
+        let mut session =
+            VrSession::with_backend(enabled_mock_config(), Box::new(OpenXrRuntime::new())).unwrap();
+        assert!(session.install_submitter(Box::new(Dummy)).is_ok());
+        assert!(session
+            .install_vulkan_handles(VulkanHandles {
+                instance: std::ptr::null(),
+                physical_device: std::ptr::null(),
+                device: std::ptr::null(),
+                queue_family_index: 0,
+                queue_index: 0,
+            })
+            .is_ok());
+        // Re-installing replaces the previous submitter/handles.
+        assert!(session.install_submitter(Box::new(Dummy)).is_ok());
+    }
+
+    #[test]
     fn apply_to_scene_drives_camera_and_controllers() {
         use engine_core::{GameObject, ObjectKind};
         let mut session = VrSession::new(enabled_mock_config()).unwrap();
@@ -600,12 +781,16 @@ mod tests {
                 camera_settings: Some(Default::default()),
                 material: Default::default(),
                 auto_collider: Default::default(),
+                video: None,
+                enemy: None,
+                soft_body: None,
             }],
             events: vec![],
             active_camera_id: Some("cam".into()),
             background: [0.0; 3],
             lighting_quality: Default::default(),
             frame_gen: Default::default(),
+            respawn_point: None,
         };
         session.apply_to_scene(&mut scene);
         let cam = scene.objects.iter().find(|o| o.id == "cam").unwrap();

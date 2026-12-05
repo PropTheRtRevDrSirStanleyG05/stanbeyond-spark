@@ -226,7 +226,7 @@ fn reject_coincident_vertices(
     Ok(())
 }
 
-fn validate_closed_shell(
+pub(super) fn validate_closed_shell(
     points: &[Vec3],
     triangles: &[[usize; 3]],
     scale: f64,

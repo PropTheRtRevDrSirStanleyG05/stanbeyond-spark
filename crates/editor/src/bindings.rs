@@ -140,6 +140,12 @@ impl BindingsMenuState {
         )
     }
 
+    /// Menu state around an already-loaded `InputMap` (e.g. from
+    /// a project load), with desktop built-in devices.
+    pub fn from_map(map: InputMap) -> Self {
+        Self::new(map, &mut BuiltinDetector::desktop())
+    }
+
     /// Menu state for a project on Android: touch is the built-in
     /// device (keyboard/mouse appear if the device reports them).
     pub fn from_project_android(project: &Project) -> Self {
@@ -232,6 +238,34 @@ impl BindingsMenuState {
         let action = self.remap_action.take()?;
         self.map.active_mut().remap(&action, code);
         Some(action)
+    }
+
+    /// Dropdown remap flow: cycle the action's FIRST binding to
+    /// the next input the connected devices offer (wraps around).
+    /// Returns false when the action has no bindings or no inputs
+    /// are available. The other bindings are left alone.
+    pub fn cycle_binding(&mut self, action: &str) -> bool {
+        let available = self.available_inputs();
+        if available.is_empty() {
+            return false;
+        }
+        let current = match self.bindings_for(action).first() {
+            Some(b) => b.input.clone(),
+            None => return false,
+        };
+        let pos = available.iter().position(|c| *c == current).unwrap_or(0);
+        let next = available[(pos + 1) % available.len()].clone();
+        let profile = self.map.active_mut();
+        if let Some(binding) = profile
+            .bindings
+            .iter_mut()
+            .find(|b| b.action == action && b.input == current)
+        {
+            binding.input = next;
+            true
+        } else {
+            false
+        }
     }
 
     /// Add one more binding for an action (alternate), without
@@ -516,6 +550,47 @@ mod tests {
             back.input_bindings.active().bindings_for("jump")[0].input,
             InputCode::Key("J".into())
         );
+    }
+
+    #[test]
+    fn cycle_binding_steps_through_available_inputs_and_wraps() {
+        let mut state = desktop_state();
+        // jump's first binding is Space (desktop defaults); the
+        // keyboard list starts W, A, S, D, ... — cycling must
+        // move it to the next offered input, and wrap at the end.
+        let first = state.bindings_for("jump")[0].input.clone();
+        assert!(state.cycle_binding("jump"));
+        let second = state.bindings_for("jump")[0].input.clone();
+        assert_ne!(first, second);
+        assert!(state.available_inputs().contains(&second));
+        // Cycle through the whole list: back to the first input.
+        let count = state.available_inputs().len();
+        for _ in 1..count {
+            assert!(state.cycle_binding("jump"));
+        }
+        assert_eq!(state.bindings_for("jump")[0].input, first);
+        // Unknown action and an action with no bindings fail.
+        assert!(!state.cycle_binding("fly"));
+        state.map.active_mut().remap("jump", InputCode::Key("J".into()));
+        assert!(state.cycle_binding("jump"));
+    }
+
+    #[test]
+    fn from_map_round_trips_through_the_project() {
+        let mut project = Project::new("Test");
+        let mut state = desktop_state();
+        state
+            .map
+            .active_mut()
+            .remap("jump", InputCode::Key("J".into()));
+        state.save_to_project(&mut project);
+        let back = BindingsMenuState::from_map(project.input_bindings.clone());
+        assert_eq!(back.bindings_for("jump").len(), 1);
+        assert_eq!(
+            back.bindings_for("jump")[0].input,
+            InputCode::Key("J".into())
+        );
+        assert_eq!(back.devices.len(), 2);
     }
 
     #[test]

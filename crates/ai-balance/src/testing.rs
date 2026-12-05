@@ -104,7 +104,9 @@ impl<A: SuggestionApplier> SuggestionApplier for CountingApplier<A> {
 mod tests {
     use super::*;
     use crate::applier::InMemoryApplier;
-    use crate::session::{BalanceError, BalanceReport, BalanceSession, PlaytestRunDriver};
+    use crate::session::{
+        BalanceError, BalanceReport, BalanceRunDriver, BalanceSession, PlaytestRunDriver,
+    };
     use crate::suggest::{BalanceConfig, EnemyStats, TweakKind};
     use ai_playtest::AiAssist;
 
@@ -268,10 +270,11 @@ mod tests {
                     kind: TweakKind::Health,
                     before: 100.0,
                     after: 80.0,
+                    expected_health: None,
                     expected_mass_kg: None,
                     rationale: "too hard".to_string(),
                     accepted: true,
-                    mcp_mapping: Some("set_physics mass_kg".to_string()),
+                    mcp_mapping: Some("set_physics enemy_health".to_string()),
                 }],
                 summary: String::new(),
             };
@@ -340,5 +343,104 @@ mod tests {
             BalanceError::Disabled
         ));
         assert_eq!(runs.runs(), 0);
+    }
+
+    /// A level with a Player and a Goal, for the seeded-variation
+    /// proof: the runner moves the player toward the goal, so
+    /// completion time measures the run.
+    fn level_state() -> mcp_server::SharedState {
+        use ai_playtest::driver::mcp_call;
+        let state = mcp_server::EngineState::new_shared();
+        mcp_call(
+            &state,
+            "create_object",
+            serde_json::json!({"id": "obj-player", "name": "Player", "kind": "sprite_2d", "position": [0, 0, 0]}),
+        )
+        .unwrap();
+        mcp_call(
+            &state,
+            "create_object",
+            serde_json::json!({"id": "obj-goal", "name": "Goal", "kind": "sprite_2d", "position": [10, 0, 0]}),
+        )
+        .unwrap();
+        state
+    }
+
+    #[test]
+    fn balance_runs_with_different_seeds_produce_different_metrics() {
+        // THE audit fix (item 3): N runs must actually differ.
+        // Each run resets the player to a seed-derived start and
+        // jitters the movement policy by the seed, so completion
+        // times vary run to run instead of replaying run 1 five
+        // times. (The old driver passed the seed only into
+        // RunMetrics.seed and never used it.)
+        let cfg = AiAssist {
+            ai_enabled: true,
+            balance_enabled: true,
+            ..AiAssist::default()
+        };
+        let state = level_state();
+        let driver = ai_playtest::McpDriver::new(state);
+        let run_driver = PlaytestRunDriver::new(&cfg, &driver);
+        let applier = InMemoryApplier::new();
+        let session = BalanceSession::new(
+            &cfg,
+            BalanceConfig {
+                runs: 5,
+                ..BalanceConfig::default()
+            },
+            &run_driver,
+            &applier,
+        );
+        let report = session
+            .run_balance("obj-goblin", "Goblin", EnemyStats::default())
+            .expect("enabled pass must run");
+        assert_eq!(report.runs.len(), 5);
+        assert_eq!(
+            report.runs.iter().map(|r| r.seed).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5],
+            "seeds are distinct per run"
+        );
+        let completions: std::collections::HashSet<Option<u64>> =
+            report.runs.iter().map(|r| r.ticks_to_complete).collect();
+        assert!(
+            completions.len() >= 2,
+            "5 seeded runs must not all complete on the same tick: {:?}",
+            report.runs
+        );
+        let times: std::collections::HashSet<u32> = report
+            .runs
+            .iter()
+            .map(|r| r.time_seconds.to_bits())
+            .collect();
+        assert!(
+            times.len() >= 2,
+            "5 seeded runs must not all take the same time: {:?}",
+            report.runs
+        );
+    }
+
+    #[test]
+    fn same_seed_reproduces_the_same_run_metrics() {
+        // Seeded variation is deterministic, not random: the same
+        // seed on two identical fresh levels must give identical
+        // metrics, so a balance finding can be replayed.
+        let cfg = AiAssist {
+            ai_enabled: true,
+            balance_enabled: true,
+            ..AiAssist::default()
+        };
+        let run_once = |seed: u64| {
+            let state = level_state();
+            let driver = ai_playtest::McpDriver::new(state);
+            let run_driver = PlaytestRunDriver::new(&cfg, &driver);
+            run_driver.run_once(seed).expect("seeded run must succeed")
+        };
+        assert_eq!(run_once(7), run_once(7), "seed 7 must replay exactly");
+        assert_ne!(
+            run_once(7),
+            run_once(8),
+            "different seeds must play differently"
+        );
     }
 }

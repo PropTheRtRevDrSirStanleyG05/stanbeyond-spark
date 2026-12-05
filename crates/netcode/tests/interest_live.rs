@@ -362,7 +362,10 @@ fn protocol_version_mismatch_is_rejected_cleanly_and_session_carries_on() {
     let (mut host, mut join) = handshake_pair();
     // A v1 peer's datagram (pre-Entity-message): same bytes as a
     // v2 Hello except the version byte.
-    let mut v1_hello = Message::Hello.encode();
+    let mut v1_hello = Message::Hello {
+        token: String::new(),
+    }
+    .encode();
     v1_hello[4] = 1;
     assert_eq!(host.stats().version_mismatches, 0);
     let decoded_before = host.stats().messages_decoded;

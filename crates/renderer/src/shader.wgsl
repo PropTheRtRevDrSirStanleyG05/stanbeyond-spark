@@ -9,13 +9,21 @@
 // Light kinds: 0 = directional, 1 = point, 2 = spot, 3 = ambient,
 // 4 = hemisphere. Material kinds: 0 = PBR, 1 = Unlit, 2 = Emissive.
 //
-// PBR here is simplified: Lambert diffuse + Blinn-Phong specular
-// modulated by metallic/roughness — NOT full Cook-Torrance.
+// PBR here is Cook-Torrance: GGX normal distribution + Schlick
+// Fresnel + Smith (Schlick-GGX) geometry, with an
+// energy-conserving Lambert diffuse term scaled by
+// `(1 - metallic) * (1 - F)`. The scalar reference functions in
+// lighting.rs pin the same math.
 // Shadows (tier 1, real): a directional light with `shadows` on gets
 // a shadow map rendered from the light (see lighting.rs); the
 // fragment shader compares the fragment's light-space depth against
-// it. Point/spot `shadows` flags are accepted but have no effect in
-// v0.1 (no cube shadow maps yet).
+// it. A point or spot light with `shadows` on (the first such light
+// in the scene) gets a cube shadow map: the fragment shader
+// compares the fragment's distance from the light against the
+// cube depth. The omni caster is identified by matching the
+// light's position against `shadow_uniforms.omni_position`, so
+// other shadowed point/spot lights are not wrongly shadowed by
+// a map that is not theirs.
 
 struct LightData {
     kind: u32,
@@ -37,19 +45,44 @@ struct Uniforms {
 @group(0) @binding(0)
 var<uniform> uniforms: Uniforms;
 
-// Tier-1 shadow map (directional light only). binding 1 is the
-// light-space view-projection + active flag, binding 2 the depth
-// texture, binding 3 a comparison sampler.
+// Tier-1 shadow maps. binding 1 is the light-space
+// view-projection + active flag + the omni (point/spot cube)
+// caster's position, range and active flag; binding 2 the
+// directional depth texture, binding 3 a comparison sampler,
+// binding 4 the omni cube depth texture, binding 5 its
+// comparison sampler. Must match lighting::ShadowUniforms.
 struct ShadowUniforms {
     view_proj: mat4x4<f32>,
     shadow_active: u32,
+    omni_position: vec3<f32>,
+    omni_range: f32,
+    omni_active: u32,
 }
 @group(0) @binding(1)
 var<uniform> shadow_uniforms: ShadowUniforms;
+
+// Frame-generation uniforms (binding 6): the previous frame's
+// (jittered) view-projection, the render resolution, the explicit
+// exposure uniform, and this frame's jitter. Must match
+// frame_gen::FrameGenUniforms field for field (96 bytes).
+struct FrameGenUniforms {
+    prev_view_proj: mat4x4<f32>,
+    resolution: vec2<f32>,
+    exposure: f32,
+    _pad0: f32,
+    jitter: vec2<f32>,
+    _pad1: vec2<f32>,
+}
+@group(0) @binding(6)
+var<uniform> frame_gen: FrameGenUniforms;
 @group(0) @binding(2)
 var shadow_map: texture_depth_2d;
 @group(0) @binding(3)
 var shadow_sampler: sampler_comparison;
+@group(0) @binding(4)
+var point_shadow_map: texture_depth_cube;
+@group(0) @binding(5)
+var point_shadow_sampler: sampler_comparison;
 @group(1) @binding(0)
 var base_color_texture: texture_2d<f32>;
 @group(1) @binding(1)
@@ -129,8 +162,9 @@ fn vs_main(v: VertexInput, i: InstanceInput) -> VertexOutput {
     return out;
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+// The shaded colour for a fragment (lighting, shadows, material):
+// shared by the colour entry points so they can never drift apart.
+fn shade(in: VertexOutput) -> vec4<f32> {
     let texel = textureSample(base_color_texture, base_color_sampler, in.tex_coords);
     let albedo = in.albedo * in.shade * texel.rgb;
     let alpha = in.albedo_alpha * texel.a;
@@ -214,6 +248,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             } else {
                 attenuation = 1.0 / (1.0 + 0.05 * dist * dist);
             }
+            // Omni cube shadow: only when this light IS the cube
+            // caster (positions match exactly — both come from the
+            // same scene light) and its map is active.
+            if (light.shadows == 1u && shadow_uniforms.omni_active == 1u
+                && all(light.position == shadow_uniforms.omni_position)) {
+                let omni_dir = in.world_pos - shadow_uniforms.omni_position;
+                let omni_depth = length(omni_dir) / max(shadow_uniforms.omni_range, 0.001);
+                shadow_factor = textureSampleCompare(
+                    point_shadow_map, point_shadow_sampler, omni_dir, omni_depth - 0.005);
+            }
         } else if (light.kind == 2u) {
             // Spot: point falloff + cone test.
             let to_light = light.position - in.world_pos;
@@ -234,6 +278,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             } else {
                 attenuation = cone / (1.0 + 0.05 * dist * dist);
             }
+            // Spot lights share the omni cube shadow map when they
+            // are the caster (same position-match guard as point).
+            if (light.shadows == 1u && shadow_uniforms.omni_active == 1u
+                && all(light.position == shadow_uniforms.omni_position)) {
+                let omni_dir = in.world_pos - shadow_uniforms.omni_position;
+                let omni_depth = length(omni_dir) / max(shadow_uniforms.omni_range, 0.001);
+                shadow_factor = textureSampleCompare(
+                    point_shadow_map, point_shadow_sampler, omni_dir, omni_depth - 0.005);
+            }
         } else if (light.kind == 3u) {
             // Ambient: directionless wash.
             colour = colour + albedo * light_colour;
@@ -246,15 +299,116 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             continue;
         }
 
-        let diffuse = max(dot(n, l_dir), 0.0);
+        // Cook-Torrance: GGX distribution + Schlick Fresnel +
+        // Smith (Schlick-GGX) geometry, energy-conserving diffuse.
+        let n_dot_l = max(dot(n, l_dir), 0.0);
+        let n_dot_v = max(dot(n, v), 0.0);
         let h = normalize(l_dir + v);
-        let shininess = mix(128.0, 8.0, roughness);
-        let spec_strength = 0.04 + metallic * 0.6;
-        let specular = pow(max(dot(n, h), 0.0), shininess) * spec_strength;
-        colour = colour + (albedo * diffuse + vec3<f32>(specular)) * light_colour * attenuation * shadow_factor;
+        let n_dot_h = max(dot(n, h), 0.0);
+        let v_dot_h = max(dot(v, h), 0.0);
+        let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+        let alpha = roughness * roughness;
+        let alpha2 = alpha * alpha;
+        let ggx_denom = n_dot_h * n_dot_h * (alpha2 - 1.0) + 1.0;
+        let d = alpha2 / (3.14159265 * ggx_denom * ggx_denom);
+        let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+        let g1_v = n_dot_v / (n_dot_v * (1.0 - k) + k);
+        let g1_l = n_dot_l / (n_dot_l * (1.0 - k) + k);
+        let g = g1_v * g1_l;
+        let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - v_dot_h, 5.0);
+        let spec = d * g * f / max(4.0 * n_dot_l * n_dot_v, 0.001);
+        let k_d = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+        colour = colour + (k_d * albedo / 3.14159265 + spec)
+            * light_colour * n_dot_l * attenuation * shadow_factor;
     }
 
     return vec4<f32>(clamp(colour, vec3<f32>(0.0), vec3<f32>(1.0)), output_alpha);
+}
+
+// Colour-only entry point: the UI overlay pass (one colour
+// target, no velocity — HUD pixels have no motion vector).
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return shade(in);
+}
+
+// Motion-vector pass (separate from the colour pass — see
+// below): the per-instance input is just the current model
+// matrix and the previous frame's, read from the SAME
+// interleaved instance buffer as the colour pass (model at
+// byte offset 0, previous model at 160). Keeping the previous
+// model out of the colour pass's vertex attributes is what
+// keeps the colour pipelines under the 16-location vertex
+// attribute limit (locations 0..15 are already full).
+struct VelocityInstanceInput {
+    @location(1) m0: vec4<f32>,
+    @location(2) m1: vec4<f32>,
+    @location(3) m2: vec4<f32>,
+    @location(4) m3: vec4<f32>,
+    // Previous frame's model matrix (same layout as m0..m3).
+    // First frame / new object: identical to the current model,
+    // so the velocity is exactly zero.
+    @location(5) pm0: vec4<f32>,
+    @location(6) pm1: vec4<f32>,
+    @location(7) pm2: vec4<f32>,
+    @location(8) pm3: vec4<f32>,
+}
+
+struct VelocityOutput {
+    @builtin(position) position: vec4<f32>,
+    // Previous frame's clip-space position (jittered previous
+    // view-projection x previous model matrix): the fragment
+    // shader turns the current/previous NDC pair into a motion
+    // vector.
+    @location(0) prev_clip: vec4<f32>,
+}
+
+struct VelocityVertexInput {
+    @location(0) position: vec3<f32>,
+}
+
+@vertex
+fn vs_velocity(v: VelocityVertexInput, i: VelocityInstanceInput) -> VelocityOutput {
+    let model = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
+    let world = model * vec4<f32>(v.position, 1.0);
+    let prev_model = mat4x4<f32>(i.pm0, i.pm1, i.pm2, i.pm3);
+    let prev_clip = frame_gen.prev_view_proj * (prev_model * vec4<f32>(v.position, 1.0));
+    var out: VelocityOutput;
+    out.position = uniforms.view_proj * world;
+    out.prev_clip = prev_clip;
+    return out;
+}
+
+// Motion vector in pixels, FSR 3 / DLSS convention: current
+// pixel position + this vector = the surface point's position
+// in the previous frame (previous - current). Pixel x is
+// right and pixel y is DOWN, while NDC y is up — hence the
+// flipped sign on y. Both clip positions already include
+// their frame's camera jitter, so the vector includes jitter
+// (pass the jitter offset to the consumer alongside). A
+// previous clip w <= 0 means the point was behind the previous
+// camera: velocity (0, 0). Clamped to +-4096 px so a
+// degenerate reprojection can never emit inf/NaN.
+//
+// The velocity pass replays the scene geometry after the
+// colour pass, depth-testing against the scene depth the
+// colour pass just wrote (depth write off), so only the
+// front-most visible surface writes a velocity — exactly the
+// surface FSR/DLSS needs at each pixel. It has no colour
+// target and no lighting cost.
+@fragment
+fn fs_velocity(in: VelocityOutput) -> @location(0) vec2<f32> {
+    var mv = vec2<f32>(0.0);
+    if (in.prev_clip.w > 0.0001) {
+        let curr_ndc = in.position.xy / in.position.w;
+        let prev_ndc = in.prev_clip.xy / in.prev_clip.w;
+        mv = vec2<f32>(
+            (prev_ndc.x - curr_ndc.x) * frame_gen.resolution.x * 0.5,
+            (curr_ndc.y - prev_ndc.y) * frame_gen.resolution.y * 0.5,
+        );
+        mv = clamp(mv, vec2<f32>(-4096.0), vec2<f32>(4096.0));
+    }
+    return mv;
 }
 
 @fragment

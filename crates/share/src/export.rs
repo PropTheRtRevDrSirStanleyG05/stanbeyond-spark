@@ -31,12 +31,26 @@ pub struct ExportOutcome {
 }
 
 /// Verify a bundle directory is complete: loader page + WASM both
-/// exist and are non-empty. Returns their sizes.
+/// exist and are non-empty, and the WASM file is a real module
+/// (magic `\0asm` + version 1 — see
+/// [`wasm_module_header_valid`]). Returns their sizes.
 pub fn verify_bundle(dir: &Path) -> ShareResult<BundleInfo> {
     let html_path = dir.join(LOADER_PAGE);
     let wasm_path = dir.join(WASM_REL_PATH);
     let html_bytes = file_bytes(&html_path, "loader page")?;
     let wasm_bytes = file_bytes(&wasm_path, "WASM output")?;
+    let header = std::fs::read(&wasm_path).map_err(|e| {
+        ShareError::ExportFailed(format!(
+            "cannot read WASM output {}: {e}",
+            wasm_path.display()
+        ))
+    })?;
+    if !wasm_module_header_valid(&header) {
+        return Err(ShareError::ExportFailed(format!(
+            "WASM output is not a valid module (bad magic/version): {}",
+            wasm_path.display()
+        )));
+    }
     Ok(BundleInfo {
         dir: dir.to_path_buf(),
         html_path,
@@ -44,6 +58,16 @@ pub fn verify_bundle(dir: &Path) -> ShareResult<BundleInfo> {
         html_bytes,
         wasm_bytes,
     })
+}
+
+/// Header-level WASM module check: the first 8 bytes must be the
+/// `\0asm` magic followed by the version-1 little-endian word.
+/// This proves the file is a WASM module, not HTML, text, or a
+/// truncated download — it is not a full module validation (that
+/// needs a WASM parser; the end-to-end test additionally runs
+/// `wasm-opt` when it is installed, which parses the whole module).
+pub fn wasm_module_header_valid(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && &bytes[0..4] == b"\0asm" && bytes[4..8] == [1, 0, 0, 0]
 }
 
 fn file_bytes(path: &Path, what: &str) -> ShareResult<u64> {

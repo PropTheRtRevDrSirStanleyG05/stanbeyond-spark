@@ -354,6 +354,89 @@ impl EnvironmentPreset {
     }
 }
 
+// ------------------------------------------------------- play-loop state
+
+/// One frame of environment values, as the renderer consumes them.
+/// Produced by [`EnvironmentState::step`]; pure functions
+/// ([`sky_colors`], [`fog_density`], [`particle_count`]) stay the
+/// single source of truth for the values themselves.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentFrame {
+    /// Sky colours for the current time of day.
+    pub sky: SkyColors,
+    /// Unit sun direction (points from the scene toward the sun).
+    pub sun_direction: [f32; 3],
+    /// Overall daylight factor 0..1 (0 = night, 1 = noon).
+    pub daylight: f32,
+    /// Exponential fog factor 0..1 for the current weather.
+    pub fog_density: f32,
+    /// Weather particles (rain drops / snowflakes) over
+    /// [`EnvironmentState::weather_area_m2`].
+    pub weather_particle_count: u32,
+    /// Accumulated seconds; feed to [`ocean_height_at`] as `t`.
+    pub ocean_time: f32,
+}
+
+/// Stateful play-loop clock for the environment: advances time of day
+/// and ocean time once per tick. The play loop calls [`step`](Self::step)
+/// every tick and hands the returned frame to the renderer; nothing
+/// here touches the GPU. `day_length_secs` of 0 freezes time of day
+/// (the editor preview default); 240 s gives a four-minute day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentState {
+    pub sky: SkyParams,
+    pub weather: Weather,
+    pub ocean: OceanParams,
+    /// Real seconds for one full 24 h day; 0.0 = time of day frozen.
+    pub day_length_secs: f32,
+    /// Accumulated seconds fed to [`ocean_height_at`] as `t`.
+    pub ocean_time: f32,
+    /// Sky area in m² the weather particle count is computed over.
+    pub weather_area_m2: f32,
+}
+
+impl EnvironmentState {
+    /// State from a preset, with a frozen time of day (the preset's
+    /// own hour) and the default day length.
+    pub fn from_preset(preset: EnvironmentPreset) -> Self {
+        Self {
+            sky: preset.sky,
+            weather: preset.weather,
+            ocean: preset.ocean,
+            day_length_secs: 240.0,
+            ocean_time: 0.0,
+            weather_area_m2: 10_000.0,
+        }
+    }
+
+    /// Advance by `dt` seconds of game time and return this frame's
+    /// environment values. Invalid `dt` (non-finite / negative)
+    /// advances nothing but still returns the current frame.
+    pub fn step(&mut self, dt: f32) -> EnvironmentFrame {
+        let dt = if dt.is_finite() && dt >= 0.0 { dt } else { 0.0 };
+        self.ocean_time += dt;
+        if self.day_length_secs.is_finite() && self.day_length_secs > 0.0 {
+            let advance = dt * 24.0 / self.day_length_secs;
+            self.sky.time_of_day_hours =
+                (self.sky.time_of_day_hours + advance).rem_euclid(24.0);
+        }
+        let sky = sky_colors(self.sky);
+        EnvironmentFrame {
+            sky,
+            sun_direction: self.sky.sun_direction(),
+            daylight: sky.daylight,
+            fog_density: fog_density(self.weather),
+            weather_particle_count: particle_count(self.weather, self.weather_area_m2),
+            ocean_time: self.ocean_time,
+        }
+    }
+
+    /// Swap the weather (e.g. from a quest / dialogue cue).
+    pub fn set_weather(&mut self, weather: Weather) {
+        self.weather = weather;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,5 +781,47 @@ mod tests {
             assert!(colors.daylight.is_finite());
             assert!(params.sun_direction().iter().all(|v| v.is_finite()));
         }
+    }
+}
+
+#[cfg(test)]
+mod play_state_tests {
+    use super::*;
+
+    #[test]
+    fn step_advances_time_of_day_and_ocean_clock() {
+        let mut state = EnvironmentState::from_preset(EnvironmentPreset::sunny_day());
+        assert!((state.sky.time_of_day_hours - 12.0).abs() < 1e-6);
+        let frame = state.step(60.0);
+        // 60 s of a 240 s day = 6 hours.
+        assert!((state.sky.time_of_day_hours - 18.0).abs() < 1e-4);
+        assert!((frame.ocean_time - 60.0).abs() < 1e-6);
+        assert!((frame.daylight - sky_colors(state.sky).daylight).abs() < 1e-6);
+        assert!(frame.daylight < 1.0, "18:00 is past noon: {}", frame.daylight);
+        // Stormy night: fog + particles, no daylight.
+        let mut storm = EnvironmentState::from_preset(EnvironmentPreset::stormy_night());
+        storm.day_length_secs = 0.0; // frozen at 23:00
+        let frame = storm.step(1.0);
+        assert!(frame.fog_density > 0.0);
+        assert!(frame.weather_particle_count > 0);
+        assert!((frame.daylight - 0.0).abs() < 1e-6);
+        assert!((storm.sky.time_of_day_hours - 23.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn step_ignores_invalid_dt() {
+        let mut state = EnvironmentState::from_preset(EnvironmentPreset::sunny_day());
+        state.step(f32::NAN);
+        state.step(-5.0);
+        assert!((state.sky.time_of_day_hours - 12.0).abs() < 1e-6);
+        assert_eq!(state.ocean_time, 0.0);
+    }
+
+    #[test]
+    fn time_of_day_wraps_past_midnight() {
+        let mut state = EnvironmentState::from_preset(EnvironmentPreset::sunny_day());
+        state.sky.time_of_day_hours = 23.0;
+        state.step(120.0); // half a 240 s day = 12 h -> 11:00 next day
+        assert!((state.sky.time_of_day_hours - 11.0).abs() < 1e-4);
     }
 }

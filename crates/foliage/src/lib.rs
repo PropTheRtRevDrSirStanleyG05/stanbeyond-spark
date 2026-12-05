@@ -13,6 +13,10 @@
 //! * [`Wind`] + [`sway_offset`] — wind direction / strength /
 //!   gust as params; per-instance sway offset is a pure function
 //!   of position + time. Deterministic and bounded.
+//!   [`sway_offset_3d`] is the height-weighted version: the
+//!   offset tapers linearly from the tip to the base (the base
+//!   never moves) and the leaning tip drops vertically, with
+//!   [`bend_angle`] reporting the lean angle.
 //! * [`estimate_draw_calls`] / [`DrawCostEstimate`] — instance
 //!   count -> estimated draw calls with instancing vs without,
 //!   proving the "costs almost nothing" claim numerically.
@@ -557,6 +561,11 @@ impl Wind {
 /// to 0..1). Pure function of (position, time, wind): same
 /// inputs -> same offset, and `|offset| <= wind.max_sway()`
 /// always (proven by the bound test below).
+///
+/// This is the offset at the **top** of the plant (taper 1).
+/// For a vertex part-way up the stem — where the offset is
+/// smaller and the tip drops as it leans — use
+/// [`sway_offset_3d`], which tapers this value by height.
 pub fn sway_offset(wind: &Wind, instance: &Instance, time_secs: f32) -> [f32; 2] {
     if wind.direction.iter().any(|v| !v.is_finite())
         || !wind.strength.is_finite()
@@ -596,6 +605,76 @@ pub fn sway_offset(wind: &Wind, instance: &Instance, time_secs: f32) -> [f32; 2]
     let magnitude =
         (f64::from(wind.strength) * steady + f64::from(wind.gust_strength) * gust) as f32;
     [direction[0] * magnitude, direction[1] * magnitude]
+}
+
+/// Height-weighted bend: the sway offset of one *vertex* of a plant
+/// at time `t` seconds, as `[x, y, z]` metres.
+///
+/// The horizontal part is [`sway_offset`] (the top-of-plant value)
+/// tapered linearly by height: a vertex at `vertex_height_m` on a
+/// plant `plant_height_m` tall moves by `taper = vertex_height_m /
+/// plant_height_m` of the top offset, so the base (`vertex_height_m`
+/// = 0) never moves and the tip moves most — a tree sways at the
+/// crown, not at the trunk. The vertical part is the tip drop of a
+/// leaning stem: a stem of length `h` leaning far enough to displace
+/// its tip horizontally by `m` drops by `h - sqrt(h² - m²)` (the
+/// rigid-lean drop; `m` is capped at `h`, i.e. the lean saturates at
+/// a horizontal stem). So `y` is always `<= 0`, and `|y| <=
+/// vertex_height_m`.
+///
+/// Degenerate inputs fail closed to `[0, 0, 0]`: a non-positive or
+/// non-finite plant height, or a non-finite vertex height. A vertex
+/// above the plant top clamps to the top taper (1.0); below ground
+/// clamps to the base (0.0). Driven by the same gust-wave wind model
+/// as [`sway_offset`], so the bend travels across the forest with the
+/// gusts. Pure function of (position, time, wind, heights).
+pub fn sway_offset_3d(
+    wind: &Wind,
+    instance: &Instance,
+    time_secs: f32,
+    vertex_height_m: f32,
+    plant_height_m: f32,
+) -> [f32; 3] {
+    if !vertex_height_m.is_finite()
+        || !plant_height_m.is_finite()
+        || plant_height_m <= 0.0
+    {
+        return [0.0, 0.0, 0.0];
+    }
+    let taper = (vertex_height_m / plant_height_m).clamp(0.0, 1.0);
+    let flat = sway_offset(wind, instance, time_secs);
+    let hx = flat[0] * taper;
+    let hz = flat[1] * taper;
+    let h = vertex_height_m.max(0.0);
+    let m = (hx * hx + hz * hz).sqrt();
+    let drop = if h > 0.0 {
+        // Rigid-lean drop, with the horizontal lean capped at the
+        // stem length so the square root stays real.
+        let mc = m.min(h);
+        h - (h * h - mc * mc).max(0.0).sqrt()
+    } else {
+        0.0
+    };
+    [hx, -drop, hz]
+}
+
+/// Lean angle of the whole plant (radians from vertical) at time
+/// `t` seconds: `asin(top_offset / plant_height)`, where the top
+/// offset is [`sway_offset`]'s magnitude. 0 in calm air; a short
+/// plant leans further than a tall one under the same wind. 0 for a
+/// non-positive or non-finite plant height.
+pub fn bend_angle(
+    wind: &Wind,
+    instance: &Instance,
+    time_secs: f32,
+    plant_height_m: f32,
+) -> f32 {
+    if !plant_height_m.is_finite() || plant_height_m <= 0.0 {
+        return 0.0;
+    }
+    let flat = sway_offset(wind, instance, time_secs);
+    let m = (flat[0] * flat[0] + flat[1] * flat[1]).sqrt();
+    (m / plant_height_m).min(1.0).asin()
 }
 
 // ---------------------------------------------------------------- cost
@@ -917,6 +996,89 @@ mod tests {
         for inst in &list {
             assert_eq!(sway_offset(&calm, inst, 42.0), [0.0, 0.0]);
         }
+    }
+
+    #[test]
+    fn height_weighted_bend_tapers_to_the_base_and_drops_the_tip() {
+        let wind = Wind::new([1.0, 0.0], 0.3, 0.5, 0.5).unwrap();
+        let instance = Instance {
+            position: [0.0, 0.0, 0.0],
+            scale: 1.0,
+            rotation_y: 0.0,
+            sway_phase: std::f32::consts::FRAC_PI_2,
+        };
+        let plant_height = 4.0;
+        let t = 0.0;
+        // The base never moves.
+        assert_eq!(
+            sway_offset_3d(&wind, &instance, t, 0.0, plant_height),
+            [0.0, 0.0, 0.0]
+        );
+        // Mid-height: half the horizontal offset of the top.
+        let top = sway_offset_3d(&wind, &instance, t, plant_height, plant_height);
+        let mid = sway_offset_3d(&wind, &instance, t, plant_height / 2.0, plant_height);
+        assert!((mid[0] - top[0] / 2.0).abs() < 1e-6);
+        assert!((mid[2] - top[2] / 2.0).abs() < 1e-6);
+        // The top's horizontal offset is exactly the old 2D sway.
+        let flat = sway_offset(&wind, &instance, t);
+        assert!((top[0] - flat[0]).abs() < 1e-6 && (top[2] - flat[1]).abs() < 1e-6);
+        // The tip drops (y <= 0) whenever it leans, and the drop
+        // grows with the lean: stronger wind -> bigger drop.
+        assert!(top[1] < 0.0, "leaning tip must drop: {:?}", top);
+        let strong = Wind::new([1.0, 0.0], 1.0, 1.0, 0.5).unwrap();
+        let top_strong = sway_offset_3d(&strong, &instance, t, plant_height, plant_height);
+        assert!(
+            top_strong[1] < top[1],
+            "stronger wind must drop the tip further: {:?} vs {:?}",
+            top_strong,
+            top
+        );
+        // Calm wind: nothing moves at any height.
+        let calm = Wind::calm();
+        assert_eq!(
+            sway_offset_3d(&calm, &instance, t, plant_height, plant_height),
+            [0.0, 0.0, 0.0]
+        );
+        // Bounds at every height: horizontal never exceeds max_sway,
+        // drop never exceeds the vertex height.
+        for h in [0.5, 1.0, 2.0, 4.0] {
+            let o = sway_offset_3d(&strong, &instance, 3.7, h, plant_height);
+            assert!(
+                (o[0] * o[0] + o[2] * o[2]).sqrt() <= strong.max_sway() + 1e-6,
+                "horizontal sway exceeds max at h={h}: {o:?}"
+            );
+            assert!(o[1] <= 0.0 && o[1] >= -h, "drop out of range at h={h}: {o:?}");
+        }
+        // Degenerate heights fail closed to zero.
+        assert_eq!(
+            sway_offset_3d(&wind, &instance, t, 1.0, 0.0),
+            [0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            sway_offset_3d(&wind, &instance, t, f32::NAN, plant_height),
+            [0.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn bend_angle_is_zero_in_calm_air_and_grows_with_wind() {
+        let instance = Instance {
+            position: [0.0, 0.0, 0.0],
+            scale: 1.0,
+            rotation_y: 0.0,
+            sway_phase: std::f32::consts::FRAC_PI_2,
+        };
+        assert_eq!(bend_angle(&Wind::calm(), &instance, 0.0, 4.0), 0.0);
+        let wind = Wind::new([1.0, 0.0], 0.3, 0.5, 0.5).unwrap();
+        let angle = bend_angle(&wind, &instance, 0.0, 4.0);
+        assert!(angle > 0.0 && angle < std::f32::consts::FRAC_PI_2);
+        // At t=0 with phase pi/2 the top offset is max_sway 0.8 m on a
+        // 4 m plant: asin(0.8 / 4.0).
+        assert!((angle - 0.2f32.asin()).abs() < 1e-6, "angle = {angle}");
+        // A shorter plant leans further under the same wind.
+        assert!(bend_angle(&wind, &instance, 0.0, 1.0) > angle);
+        // Degenerate height: no lean.
+        assert_eq!(bend_angle(&wind, &instance, 0.0, 0.0), 0.0);
     }
 
     #[test]

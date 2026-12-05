@@ -291,3 +291,128 @@ fn presence_is_visible_on_both_sides() {
     assert_eq!(join_peers[0].name, "Alice");
     assert_eq!(join_peers[0].selected_object.as_deref(), Some("obj-coin"));
 }
+
+#[test]
+fn dropped_op_is_retransmitted_and_delivered_exactly_once() {
+    let mut pair = Pair::new();
+    pair.connect();
+
+    // Drop the next op the host sends (loss simulation): ack/retry
+    // must still deliver it, exactly once.
+    pair.host.set_test_drop_next_ops(1);
+    pair.host
+        .send_op(OpKind::MoveObject {
+            id: "obj-coin".to_string(),
+            position: Vec3::new(12.0, 1.0, 0.0),
+        })
+        .unwrap();
+    pair.pump_both(Duration::from_millis(800));
+    pair.assert_converged();
+
+    let coin = pair
+        .join
+        .doc()
+        .scene()
+        .objects
+        .iter()
+        .find(|o| o.id == "obj-coin")
+        .unwrap();
+    assert_eq!(coin.position.x, 12.0, "dropped op must still land");
+    assert_eq!(pair.join.stats().ops_applied, 1, "op applies exactly once");
+    assert!(
+        pair.host.stats().ops_retried >= 1,
+        "a retry must have been sent"
+    );
+    assert_eq!(pair.host.stats().ops_acked, 1);
+    assert_eq!(pair.host.stats().ops_unacked, 0);
+}
+
+#[test]
+fn multi_scene_edits_route_to_the_addressed_scene() {
+    // Host project gains a second scene before the joiner connects,
+    // so the snapshot carries both scenes.
+    let mut host_doc = CollabDoc::example("alice");
+    let mut second = engine_core::Scene {
+        name: "Level 2".to_string(),
+        objects: vec![
+            GameObject::sprite_2d("obj-coin", "Coin 2", "sprites/coin.png"),
+            GameObject::sprite_2d("obj-gem", "Gem", "sprites/gem.png"),
+        ],
+        events: vec![],
+        active_camera_id: None,
+        background: [0.0, 0.0, 0.0],
+        lighting_quality: engine_core::QualityMode::Auto,
+        frame_gen: engine_core::FrameGenMode::Auto,
+        respawn_point: None,
+    };
+    second.objects[0].position = Vec3::new(10.0, 0.0, 0.0);
+    host_doc.add_scene(second);
+
+    let mut host = CollabSession::host(host_doc, "Alice", "127.0.0.1:0").unwrap();
+    let host_addr = host.local_addr().unwrap();
+    let mut join = CollabSession::join(
+        CollabDoc::new(Project::new("My Own Game"), "bob"),
+        "Bob",
+        host_addr,
+    )
+    .unwrap();
+    let mut pair = Pair { host, join };
+    pair.connect();
+    assert_eq!(
+        pair.join.doc().scene_count(),
+        2,
+        "snapshot covers both scenes"
+    );
+
+    // Host moves the scene-1 coin; joiner renames the scene-1 gem.
+    // Scene 0 must be untouched on both sides.
+    pair.host
+        .send_op_in_scene(
+            OpKind::MoveObject {
+                id: "obj-coin".to_string(),
+                position: Vec3::new(11.0, 2.0, 0.0),
+            },
+            1,
+        )
+        .unwrap();
+    pair.join
+        .send_op_in_scene(
+            OpKind::SetProperty {
+                id: "obj-gem".to_string(),
+                field: "name".to_string(),
+                value: json!("Ruby"),
+            },
+            1,
+        )
+        .unwrap();
+    pair.pump_both(Duration::from_millis(500));
+    pair.assert_converged();
+
+    for doc in [pair.host.doc(), pair.join.doc()] {
+        let coin1 = doc
+            .scene_at(1)
+            .unwrap()
+            .objects
+            .iter()
+            .find(|o| o.id == "obj-coin")
+            .unwrap();
+        assert_eq!(coin1.position.x, 11.0);
+        let gem = doc
+            .scene_at(1)
+            .unwrap()
+            .objects
+            .iter()
+            .find(|o| o.id == "obj-gem")
+            .unwrap();
+        assert_eq!(gem.name, "Ruby");
+        // Same id, other scene: the scene-0 coin never moved.
+        let coin0 = doc
+            .scene()
+            .objects
+            .iter()
+            .find(|o| o.id == "obj-coin")
+            .unwrap();
+        assert_eq!(coin0.position.x, 2.0);
+        assert_eq!(coin0.name, "Coin");
+    }
+}

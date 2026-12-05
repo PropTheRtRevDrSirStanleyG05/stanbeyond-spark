@@ -95,13 +95,22 @@ prompt + Three.js code — from both conversation sets:
 - `ccore/ThreeJS-3D-Scenes`, config `default`
   (4,146 rows: train 3,933 + validation 213)
 
-Sample size: **240 examples (120 + 120)** at fetch time; code capped
+Sample size: **600 examples (300 + 300)** at fetch time; code capped
 at 8,000 chars per example (flagged `code_truncated`). It is a sample
 on purpose: the full conversation sets are ~225 MB (assets) +
 ~363 MB (scenes) of parquet and do not belong in the repo. Fetch the
 full set with `python3 scripts/fetch_datasets.py --full`, or download
 the parquet files from `data/` in each dataset repo and parse them
 with pyarrow/pandas.
+
+A third source lives in `data/rag_examples_scenes_v2.json` — **300
+stratified examples from `ccore/ThreeJS-3D-Scenes-v2`**, config
+`default` (3,445 scenes: train 3,263 + validation 182, across 50
+domains including 1,431 voxel scenes, MIT). Same `RagExample`
+schema, source tag `scenes-v2`; re-fetch with
+`python3 scripts/fetch_scenes_v2_sample.py`. Retrieval
+(`combined_rag_examples()`) scores all three sources together;
+the v1 file is untouched by the addition.
 
 Flow (`src/lib.rs`):
 

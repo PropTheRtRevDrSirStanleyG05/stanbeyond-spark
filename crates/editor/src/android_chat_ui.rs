@@ -6,25 +6,77 @@ use super::*;
 use crate::chat::ChatSession;
 
 impl AndroidLayout {
-    /// Reserve up to three chat-history rows, shrinking them when a
-    /// small screen must also fit suggestions, Apply and the input.
+    /// Reserve chat-history rows for the review column: as many
+    /// as fit in the window above the input once the suggestions
+    /// + Apply have their rows (up to three, none when even the
+    /// review itself overflows — the scroll offset below then
+    /// covers the rest). With no review there is no Apply row to
+    /// reserve for, so the plain-chat three rows stand.
     pub fn chat_review_message_row_count(&self, suggestion_count: usize) -> usize {
         if suggestion_count == 0 {
             return 3;
         }
         let row_h = LIST_ROW_DP * self.density;
-        let available_rows = (self.content.h / row_h).floor() as usize;
-        available_rows
-            .saturating_sub(suggestion_count.saturating_add(2))
-            .clamp(1, 3)
+        let window = (self.chat_input_rect().y - self.content.y).max(0.0);
+        let fits = (window / row_h).floor() as usize;
+        fits.saturating_sub(suggestion_count.saturating_add(1))
+            .clamp(0, 3)
+    }
+
+    /// Scroll offset (px) of the review column — history rows +
+    /// suggestion rows + Apply, one continuous list. The column
+    /// is scrollable: when it is taller than the window above the
+    /// input, it scrolls up (whole rows only, so a row is always
+    /// fully visible or fully hidden — never half-drawn over the
+    /// top bar) just far enough that Apply ends at the input top.
+    /// Zero whenever everything fits. The offset is derived, not
+    /// user-driven: no scroll gesture is wired yet, so rows
+    /// scrolled off the top (history first, then the earliest
+    /// suggestions on the smallest screens) cannot be scrolled
+    /// back to until a drag gesture lands — Apply and the latest
+    /// suggestions are always the visible ones.
+    pub fn chat_review_scroll_offset(&self, suggestion_count: usize) -> f32 {
+        if suggestion_count == 0 {
+            return 0.0;
+        }
+        let row_h = LIST_ROW_DP * self.density;
+        let message_rows = self.chat_review_message_row_count(suggestion_count);
+        let total = row_h * (message_rows + suggestion_count + 1) as f32;
+        let window = (self.chat_input_rect().y - self.content.y).max(0.0);
+        if total <= window {
+            return 0.0;
+        }
+        let offset = ((total - window) / row_h).ceil() * row_h;
+        // Never scroll Apply itself above the viewport top.
+        offset.min(row_h * (message_rows + suggestion_count) as f32)
+    }
+
+    /// History rows for the review column, shifted by the same
+    /// scroll offset as the suggestions + Apply so the column
+    /// stays one continuous list (see
+    /// `chat_review_scroll_offset`).
+    pub fn chat_review_message_rows(&self, suggestion_count: usize) -> Vec<PxRect> {
+        let offset = self.chat_review_scroll_offset(suggestion_count);
+        self.chat_message_rows(self.chat_review_message_row_count(suggestion_count))
+            .into_iter()
+            .map(|mut row| {
+                row.y -= offset;
+                row
+            })
+            .collect()
     }
 
     /// Balance suggestion rows follow the reserved chat-message rows.
-    /// Each suggestion row is a 48dp touch target.
+    /// Each suggestion row is a 48dp touch target. The rows are
+    /// shifted by the review scroll offset (see
+    /// `chat_review_scroll_offset`); on a small screen the earliest
+    /// rows scroll above the content top and the draw code skips
+    /// them — they are never drawn half-over the top bar.
     pub fn chat_balance_rows(&self, count: usize) -> Vec<PxRect> {
         let row_h = LIST_ROW_DP * self.density;
         let message_rows = self.chat_review_message_row_count(count);
-        let start_y = self.content.y + row_h * message_rows as f32;
+        let offset = self.chat_review_scroll_offset(count);
+        let start_y = self.content.y + row_h * message_rows as f32 - offset;
         (0..count)
             .map(|i| PxRect {
                 x: self.content.x,
@@ -37,12 +89,16 @@ impl AndroidLayout {
 
     /// Full-width Apply checked tweaks row immediately below the
     /// suggestions. It is absent when there is no review to apply.
+    /// The scroll offset keeps it ending at or above the input top
+    /// even when the column overflows (see
+    /// `chat_review_scroll_offset`).
     pub fn chat_balance_apply_rect(&self, count: usize) -> PxRect {
         let row_h = LIST_ROW_DP * self.density;
         let message_rows = self.chat_review_message_row_count(count);
+        let offset = self.chat_review_scroll_offset(count);
         PxRect {
             x: self.content.x,
-            y: self.content.y + row_h * (message_rows + count) as f32,
+            y: self.content.y + row_h * (message_rows + count) as f32 - offset,
             w: self.content.w,
             h: row_h,
         }
@@ -196,9 +252,20 @@ pub fn ui_overlay_rects_with_chat(
     let suggestions = chat
         .map(|session| session.balance_suggestions())
         .unwrap_or(&[]);
-    let rows = ui
+    // Review-column viewport: the window above the input. Rows
+    // the scroll offset pushed above it (history first) are
+    // dropped here, so neither their background nor their text is
+    // ever drawn half-over the top bar — rows are whole-row
+    // aligned (see `chat_review_scroll_offset`), so a row is
+    // fully inside this window or fully outside it.
+    let viewport_top = ui.layout.content.y;
+    let viewport_bottom = ui.layout.chat_input_rect().y;
+    let rows: Vec<PxRect> = ui
         .layout
-        .chat_message_rows(ui.layout.chat_review_message_row_count(suggestions.len()));
+        .chat_review_message_rows(suggestions.len())
+        .into_iter()
+        .filter(|row| row.y + row.h > viewport_top && row.y < viewport_bottom)
+        .collect();
     let text_colour = [0.90, 0.92, 0.97, 1.0];
     if ui.chat_status.is_empty() {
         let messages = chat.map(|session| session.messages()).unwrap_or_default();
@@ -274,6 +341,13 @@ pub fn ui_overlay_rects_with_chat(
         .zip(suggestions.iter())
         .enumerate()
     {
+        // Rows the scroll offset pushed above the viewport are
+        // not drawn at all (same viewport rule as the message
+        // rows above — the index is kept, so the visible rows
+        // still pair with their own suggestions).
+        if row.y + row.h <= viewport_top || row.y >= viewport_bottom {
+            continue;
+        }
         rects.push(PxRectColour {
             rect: *row,
             colour: if index % 2 == 0 {
@@ -342,26 +416,32 @@ pub fn ui_overlay_rects_with_chat(
 
     if !suggestions.is_empty() {
         let apply = ui.layout.chat_balance_apply_rect(suggestions.len());
-        let has_selection = suggestions
-            .iter()
-            .any(|review| review.suggestion.accepted && review.status.is_none());
-        rects.push(PxRectColour {
-            rect: apply,
-            colour: if has_selection {
-                colours::TAB_ACTIVE
-            } else {
-                colours::PLACEHOLDER
-            },
-        });
-        push_text(
-            &mut rects,
-            "APPLY CHECKED TWEAKS",
-            apply.x + 8.0 * density,
-            apply.y + 17.0 * density,
-            (apply.w - 16.0 * density).max(0.0),
-            density,
-            text_colour,
-        );
+        // Apply is kept inside the viewport by the scroll offset
+        // (see `chat_balance_apply_rect`); the guard is for
+        // absurd screen sizes where even one row cannot fit — the
+        // input below still draws.
+        if apply.y + apply.h > viewport_top && apply.y < viewport_bottom {
+            let has_selection = suggestions
+                .iter()
+                .any(|review| review.suggestion.accepted && review.status.is_none());
+            rects.push(PxRectColour {
+                rect: apply,
+                colour: if has_selection {
+                    colours::TAB_ACTIVE
+                } else {
+                    colours::PLACEHOLDER
+                },
+            });
+            push_text(
+                &mut rects,
+                "APPLY CHECKED TWEAKS",
+                apply.x + 8.0 * density,
+                apply.y + 17.0 * density,
+                (apply.w - 16.0 * density).max(0.0),
+                density,
+                text_colour,
+            );
+        }
     }
 
     let input = ui.layout.chat_input_rect();
@@ -635,7 +715,7 @@ mod tests {
         assert!(ui.chat_status.contains("Applied 1 selected tweak"));
         assert_eq!(
             chat.balance_suggestions()[0].status.as_deref(),
-            Some("Applied: mass_kg → 80.00")
+            Some("Applied: enemy.health → 80.00")
         );
         assert!(chat.balance_suggestions()[1..]
             .iter()

@@ -19,7 +19,16 @@
 //!   budget the shell supplies from `renderer.adapter_info()` +
 //!   device limits. wgpu exposes no "VRAM used" counter in v0.1, so
 //!   this is an estimate, labelled as such in every report — never
-//!   presented as a measured GPU allocation.
+//!   presented as a measured GPU allocation. The grounded variant
+//!   ([`estimate_vram_bytes_grounded`], fed by
+//!   [`GroundedVramInput`] — which the shell builds from
+//!   `renderer.gpu_stats_for_scene`, the renderer's real cache
+//!   figures) replaces the assumed per-object numbers with real
+//!   uploaded bytes wherever the renderer has them; only objects
+//!   the renderer has never uploaded keep an assumption, and the
+//!   input says how many those are. The result is still labelled
+//!   a grounded *estimate*, not a measurement, because wgpu
+//!   exposes no GPU-allocated-bytes counter.
 //!
 //! The shell displays [`FrameReport`] (serde-serializable, one
 //! struct, see README.md). Hints are plain language, e.g.
@@ -196,6 +205,73 @@ pub fn estimate_vram_bytes(scene: &Scene, width: u32, height: u32) -> u64 {
     bytes.saturating_add(framebuffer_bytes)
 }
 
+/// Real GPU-resource figures for a scene, as measured from the
+/// renderer's caches — the input to
+/// [`estimate_vram_bytes_grounded`]. The shell builds this from
+/// `renderer.gpu_stats_for_scene(scene)` (same field names, same
+/// meanings); it is a plain data struct on purpose, so the
+/// profiler never depends on the renderer crate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroundedVramInput {
+    /// Uploaded imported-mesh vertex bytes (vertices × 32).
+    pub mesh_vertex_bytes: u64,
+    /// Uploaded imported-mesh index bytes (indices × 4).
+    pub mesh_index_bytes: u64,
+    /// Uploaded imported-mesh texture bytes.
+    pub mesh_texture_bytes: u64,
+    /// Uploaded sprite texture bytes (real PNG dimensions).
+    pub sprite_texture_bytes: u64,
+    /// Number of distinct sprite textures behind the byte count.
+    pub sprite_texture_count: usize,
+    /// Shadow-map bytes for the active casters (directional
+    /// 1024×1024×4 + omni 6×1024×1024×4 when present).
+    pub shadow_map_bytes: u64,
+    /// Model3d objects whose asset was NOT in the mesh cache
+    /// (fallback cubes excluded — their real 36-vertex cost is
+    /// already in `mesh_vertex_bytes`).
+    pub uncached_model_objects: usize,
+    /// Sprite2d objects whose PNG was missing/undecodable and
+    /// fell back to the hash colour (no texture uploaded).
+    pub untextured_sprite_objects: usize,
+}
+
+/// Grounded VRAM estimate for a scene: the renderer's real
+/// uploaded bytes from `input` (mesh vertices/indices/textures,
+/// sprite textures, shadow maps) plus the framebuffer, plus the
+/// old assumptions ONLY for objects the renderer has never
+/// uploaded — one assumed 1,000-vertex model (32 KiB) per
+/// uncached model object and one assumed 256×256 RGBA texture
+/// (256 KiB) per untextured sprite. The result is a
+/// **grounded estimate**, not a measured allocation: wgpu
+/// exposes no GPU-allocated-bytes counter, so no function here
+/// can report one. Arithmetic saturates at `u64::MAX`.
+pub fn estimate_vram_bytes_grounded(
+    scene: &Scene,
+    width: u32,
+    height: u32,
+    input: &GroundedVramInput,
+) -> u64 {
+    // `scene` is accepted for call-site symmetry with
+    // `estimate_vram_bytes` (and so a future revision can count
+    // objects itself); every figure here comes from `input`,
+    // which the renderer measured from its caches.
+    let _ = scene;
+    let mut bytes: u64 = 0;
+    bytes = bytes.saturating_add(input.mesh_vertex_bytes);
+    bytes = bytes.saturating_add(input.mesh_index_bytes);
+    bytes = bytes.saturating_add(input.mesh_texture_bytes);
+    bytes = bytes.saturating_add(input.sprite_texture_bytes);
+    bytes = bytes.saturating_add(input.shadow_map_bytes);
+    bytes = bytes.saturating_add((input.uncached_model_objects as u64).saturating_mul(1_000 * 32));
+    bytes = bytes
+        .saturating_add((input.untextured_sprite_objects as u64).saturating_mul(256 * 256 * 4));
+    let framebuffer_bytes = (width as u64)
+        .saturating_mul(height as u64)
+        .saturating_mul(4)
+        .saturating_mul(2);
+    bytes.saturating_add(framebuffer_bytes)
+}
+
 /// Plain-language hints for a frame. Pure function of the report
 /// numbers, so the UI and tests use the same rules.
 pub fn hints_for(
@@ -355,6 +431,27 @@ impl Profiler {
             self.draw_calls = estimate_draw_calls(scene);
         }
         self.vram_estimate_bytes = estimate_vram_bytes(scene, width, height);
+    }
+
+    /// Record the scene's *grounded* VRAM estimate for this frame
+    /// (see [`estimate_vram_bytes_grounded`]): the shell passes
+    /// the [`GroundedVramInput`] it built from
+    /// `renderer.gpu_stats_for_scene(scene)`, so the estimate
+    /// uses the renderer's real uploaded bytes instead of the
+    /// per-object assumptions in [`record_scene`]. Prefer this
+    /// whenever the shell has a renderer; `record_scene` remains
+    /// the fallback for hosts without one.
+    pub fn record_scene_grounded(
+        &mut self,
+        scene: &Scene,
+        width: u32,
+        height: u32,
+        input: &GroundedVramInput,
+    ) {
+        if !self.render_recorded {
+            self.draw_calls = estimate_draw_calls(scene);
+        }
+        self.vram_estimate_bytes = estimate_vram_bytes_grounded(scene, width, height, input);
     }
 
     /// Set the VRAM budget from the adapter (shell fills it from
@@ -517,6 +614,7 @@ mod tests {
             background: [0.0, 0.0, 0.0],
             lighting_quality: QualityMode::Auto,
             frame_gen: FrameGenMode::Auto,
+            respawn_point: None,
         }
     }
 
@@ -834,6 +932,83 @@ mod tests {
             objects_vram + framebuffer + 1024 * 1024 * 4
         );
         assert_eq!(estimate_draw_calls(&baseline), 2);
+    }
+
+    #[test]
+    fn grounded_vram_uses_real_cache_bytes_not_assumptions() {
+        let scene = scene_with(vec![]);
+        let fb = 1280u64 * 720 * 4 * 2;
+        // A real 2x2 sprite texture is 16 bytes of uploaded data;
+        // the old assumed estimate charges 256 KiB for any sprite.
+        let input = GroundedVramInput {
+            sprite_texture_bytes: 2 * 2 * 4,
+            sprite_texture_count: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            estimate_vram_bytes_grounded(&scene, 1280, 720, &input),
+            fb + 16,
+            "grounded sprite cost is the real texture size"
+        );
+        // Real mesh figures are summed exactly: 100 vertices,
+        // 300 indices, one 64x64 texture, one directional map.
+        let mesh = GroundedVramInput {
+            mesh_vertex_bytes: 100 * 32,
+            mesh_index_bytes: 300 * 4,
+            mesh_texture_bytes: 64 * 64 * 4,
+            shadow_map_bytes: 1024 * 1024 * 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            estimate_vram_bytes_grounded(&scene, 1, 1, &mesh),
+            100 * 32 + 300 * 4 + 64 * 64 * 4 + 1024 * 1024 * 4 + 8,
+            "grounded mesh + shadow cost is the exact sum"
+        );
+        // Only never-uploaded objects keep an assumption: one
+        // uncached model costs the assumed 1,000 vertices, one
+        // untextured sprite the assumed 256x256 texture.
+        let partial = GroundedVramInput {
+            uncached_model_objects: 1,
+            untextured_sprite_objects: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            estimate_vram_bytes_grounded(&scene, 1, 1, &partial),
+            1_000 * 32 + 256 * 256 * 4 + 8
+        );
+        // An omni cube map costs 6 faces, not 1.
+        let omni = GroundedVramInput {
+            shadow_map_bytes: 6 * 1024 * 1024 * 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            estimate_vram_bytes_grounded(&scene, 1, 1, &omni),
+            6 * 1024 * 1024 * 4 + 8
+        );
+        // Saturates instead of wrapping at u64::MAX.
+        let maxed = GroundedVramInput {
+            mesh_vertex_bytes: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(
+            estimate_vram_bytes_grounded(&scene, u32::MAX, u32::MAX, &maxed),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn record_scene_grounded_feeds_the_report() {
+        let scene = scene_with(vec![]);
+        let mut p = Profiler::new();
+        p.begin_frame();
+        let input = GroundedVramInput {
+            sprite_texture_bytes: 16,
+            sprite_texture_count: 1,
+            ..Default::default()
+        };
+        p.record_scene_grounded(&scene, 1, 1, &input);
+        let report = p.end_frame_with_duration(Duration::from_millis(5));
+        assert_eq!(report.vram_estimate_bytes, 16 + 8);
     }
 
     #[test]

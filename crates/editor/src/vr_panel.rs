@@ -130,9 +130,16 @@ impl VrPanelState {
                 "Mock preview selected — scripted poses, no headset.".to_string()
             }
             VrMode::Headset => match &self.runtime {
-                Some(info) if info.available => format!("Headset selected. {}", info.status_line()),
-                Some(info) => format!("Headset selected. {}", info.status_line()),
-                None => "Headset selected — runtime not probed yet.".to_string(),
+                Some(info) if info.available => format!(
+                    "Headset selected. {} (IPD is hardware-owned in Headset mode — the IPD value below applies to Mock preview only.)",
+                    info.status_line()
+                ),
+                Some(info) => format!(
+                    "Headset selected. {} (IPD is hardware-owned in Headset mode — the IPD value below applies to Mock preview only.)",
+                    info.status_line()
+                ),
+                None => "Headset selected — runtime not probed yet. (IPD is hardware-owned in Headset mode — the IPD value below applies to Mock preview only.)"
+                    .to_string(),
             },
         };
     }
@@ -148,6 +155,13 @@ impl VrPanelState {
     }
 
     /// Set the IPD in metres, clamped to 50–80 mm.
+    ///
+    /// Honest scope: this value drives Mock preview (and the
+    /// `stereo_views` math). In Headset mode the headset owns
+    /// the IPD — the runtime-located eye poses already encode
+    /// the physical eye separation, and this slider changes
+    /// nothing on a real headset. The panel says so in the
+    /// Headset status line (see `set_mode`).
     pub fn set_ipd_m(&mut self, ipd_m: f32) {
         self.ipd_m = if ipd_m.is_finite() {
             ipd_m.clamp(0.050, 0.080)

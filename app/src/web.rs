@@ -21,17 +21,16 @@
 //!   present one frame per call (`render_frame`) — adapter +
 //!   device + surface + configure, all awaited through the
 //!   browser's event loop (no `pollster::block_on`, which cannot
-//!   drive async WebGPU in a browser).
+//!   drive async WebGPU in a browser). The frame is drawn by the
+//!   `renderer` crate's surface path: the browser-supplied
+//!   device is handed to `Renderer::from_device`, the canvas
+//!   surface becomes a `renderer::Presenter`, and each
+//!   `render_frame` calls `Renderer::render_presented`, so the
+//!   canvas shows the same sprites, cubes and imported models
+//!   the desktop surface path draws (Cook-Torrance PBR, shadow
+//!   maps, light gizmos included).
 //!
 //! What is STILL STUBBED (honest limits, not hidden):
-//! * `render_frame` only CLEARS the canvas to the scene's
-//!   background colour and presents it. It does NOT draw objects
-//!   yet: the `renderer` crate only has a headless offscreen path
-//!   (`Renderer::render_to_image`) and no surface render path, so
-//!   there are no pipelines to draw with on a surface. The frame
-//!   proves the WebGPU context, surface, swap chain and present
-//!   loop all work; per-object drawing needs a surface path in
-//!   the renderer crate (future work).
 //! * Lua / Basic scripts and Wasm plugins do NOT run in the web
 //!   export: the scripting crate gates both out on wasm32
 //!   (vendored Lua needs a C library, wasmtime needs an OS —
@@ -44,6 +43,7 @@
 
 use crate::{PlaySession, PLAY_TIMESTEP};
 use engine_core::Project;
+use renderer::{Presenter, Renderer};
 use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
@@ -55,14 +55,20 @@ fn js_err(msg: impl Into<String>) -> JsValue {
 /// The live WebGPU state for the export's canvas. One canvas per
 /// game in v0.1 — a second `init_render` call replaces the first.
 ///
+/// The canvas is drawn by the `renderer` crate: the
+/// browser-supplied device is handed to
+/// [`Renderer::from_device`] (the wasm32-compatible construction
+/// path — no `pollster::block_on`, which cannot drive async
+/// WebGPU in a browser) and the canvas surface becomes a
+/// [`Presenter`], so `render_frame` draws the scene through the
+/// same surface path as desktop.
+///
 /// Held per-`WebGame` (not in a `static`): wgpu's web backend
 /// types are `!Send` (Rc-based), so they cannot live in a
 /// `static Mutex` (which requires `Send`).
 struct WebRenderer {
-    surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
+    renderer: Renderer,
+    presenter: Presenter,
 }
 
 /// A game running in the browser: a [`PlaySession`] (real physics)
@@ -167,7 +173,8 @@ impl WebGame {
     /// page: request a WebGPU adapter (the browser exposes Vulkan
     /// through WebGPU where it has it — the renderer still prefers
     /// Vulkan wherever the browser exposes it), a device, and
-    /// configure the surface for the canvas size. Awaits the
+    /// hand both to the `renderer` crate (`Renderer::from_device`)
+    /// with the canvas surface as its [`Presenter`]. Awaits the
     /// browser's async adapter/device requests — returns a Promise
     /// to JS. Call once before `render_frame`; calling again
     /// re-initialises (e.g. after a canvas resize, re-call with the
@@ -211,87 +218,45 @@ impl WebGame {
             })
             .await
             .map_err(|e| js_err(format!("cannot open WebGPU device: {e}")))?;
-        let config = surface
-            .get_default_config(&adapter, width, height)
-            .ok_or_else(|| js_err("WebGPU surface has no default configuration"))?;
-        surface.configure(&device, &config);
+        // Hand the browser's handles to the renderer crate: it
+        // builds its pipelines and configures the canvas surface
+        // as a Presenter (preferred sRGB format, Fifo present
+        // mode). The renderer never calls `pollster::block_on`
+        // on this path — `from_device` only builds pipelines.
+        let mut renderer = Renderer::from_device(instance, adapter, device, queue)
+            .map_err(|e| js_err(format!("cannot build renderer pipelines: {e}")))?;
+        let presenter = renderer
+            .create_presenter_from_surface(surface, width, height)
+            .map_err(|e| js_err(format!("cannot configure WebGPU surface: {e}")))?;
 
         *self.renderer.borrow_mut() = Some(WebRenderer {
-            surface,
-            device,
-            queue,
-            config,
+            renderer,
+            presenter,
         });
         Ok(())
     }
 
-    /// Present one frame: clear the canvas to the scene's
-    /// background colour. Errors when `init_render` has not been
-    /// called yet, or the surface was lost (call `init_render`
-    /// again after a resize / context loss).
-    ///
-    /// STUBBED (see the module docs): clears only — no objects are
-    /// drawn yet, because the renderer crate has no surface path.
+    /// Present one frame: draw the current scene (sprites,
+    /// cubes, imported models, lights) onto the canvas through
+    /// the `renderer` crate's surface path and present it.
+    /// Errors when `init_render` has not been called yet, or the
+    /// surface was lost (call `init_render` again after a resize
+    /// / context loss). A frame the compositor skips (timeout /
+    /// occluded canvas) is not an error — `render_presented`
+    /// reports it as "not presented" and the next call retries.
     pub fn render_frame(&self) -> Result<(), JsValue> {
-        let mut renderer = self.renderer.borrow_mut();
-        let renderer = renderer
+        let mut holder = self.renderer.borrow_mut();
+        let holder = holder
             .as_mut()
             .ok_or_else(|| js_err("call init_render(canvas_id) before render_frame"))?;
-        // wgpu 30 returns an enum, not a Result: a timeout or an
-        // occluded canvas just skips this frame; an outdated/lost
-        // surface must be re-initialised by the page.
-        let frame = match renderer.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(())
-            }
-            other => {
-                return Err(js_err(format!(
-                    "WebGPU surface is {other:?} — call init_render(canvas_id) again"
-                )))
-            }
-        };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let bg = self.session.scene().background;
-        let mut encoder = renderer
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("stanbeyond-web-frame"),
-            });
-        {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("web-clear-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: bg[0] as f64,
-                            g: bg[1] as f64,
-                            b: bg[2] as f64,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-                multiview_mask: None,
-            });
-        }
-        renderer.queue.submit([encoder.finish()]);
-        // wgpu 30 presents via the queue, not the texture:
-        // `Queue::present` schedules the texture for presentation
-        // (dropping it without this would discard the frame).
-        renderer.queue.present(frame);
-        // Keep the stored config in sync (surface.configure is
-        // re-run by init_render; nothing here mutates it).
-        let _ = &renderer.config;
+        holder
+            .renderer
+            .render_presented(&mut holder.presenter, self.session.scene(), &[])
+            .map_err(|e| {
+                js_err(format!(
+                    "WebGPU present failed: {e} — call init_render(canvas_id) again"
+                ))
+            })?;
         Ok(())
     }
 

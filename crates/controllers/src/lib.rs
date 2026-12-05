@@ -545,15 +545,25 @@ pub fn apply_output(sink: &mut dyn PhysicsSink, id: &str, output: ControllerOutp
 
 /// Live sink: drives a real [`PhysicsWorld`] through the physics
 /// crate's public setters. `set_linear_velocity` is a plain write.
-/// `apply_force` is per-frame **set** semantics, not add: it clears
-/// the body's persistent user force first and then adds this frame's
-/// force, because Rapier user forces persist until reset — adding a
-/// controller's per-frame force on top of last frame's would
-/// accumulate without bound (see `PhysicsWorld::apply_force`). A
-/// body driven by anything else in the same frame (e.g. an explosion
-/// force applied directly to the world) would have that force cleared
-/// by the next controller frame; controllers own their body, so that
-/// trade-off is documented, not hidden.
+/// `apply_force` is per-frame **set** semantics, not add, but it is
+/// set for the *controller's own* force only: it delegates to
+/// `PhysicsWorld::apply_controller_force`, which tracks the last
+/// force applied to each body in the world and subtracts just that
+/// one before applying this frame's force, because Rapier user
+/// forces persist until reset — adding a controller's per-frame
+/// force on top of last frame's would accumulate without bound.
+/// Forces from other sources (an explosion applied directly to the
+/// world, a script, another controller) are left intact: the sink
+/// never calls `reset_forces`.
+///
+/// The bookkeeping lives in the world, not in the sink, on purpose:
+/// the sink is built fresh every frame (build it, `apply_output`,
+/// drop it, then `world.step(dt)`), so a per-sink record would
+/// forget the last force at the end of the frame and the next frame
+/// would stack a new force on top of the old one. See
+/// `apply_controller_force` for the two documented assumptions
+/// (one controller per body; no external `reset_forces` on a driven
+/// body between frames).
 pub struct PhysicsWorldSink<'a> {
     world: &'a mut PhysicsWorld,
 }
@@ -573,8 +583,10 @@ impl PhysicsSink for PhysicsWorldSink<'_> {
     }
 
     fn apply_force(&mut self, id: &str, force: Vec3) {
-        self.world.reset_forces(id);
-        self.world.apply_force(id, force);
+        // Set semantics for the controller's own force only — see
+        // `PhysicsWorld::apply_controller_force`. External forces
+        // survive; the world's per-body record is updated here.
+        let _ = self.world.apply_controller_force(id, force);
     }
 }
 
@@ -956,6 +968,7 @@ mod tests {
             background: [0.0, 0.0, 0.0],
             lighting_quality: Default::default(),
             frame_gen: Default::default(),
+            respawn_point: None,
         };
         let mut obj = GameObject::sprite_2d("obj-hero", "Hero", "sprites/hero.png");
         obj.physics.enabled = true;
@@ -998,6 +1011,7 @@ mod tests {
             background: [0.0, 0.0, 0.0],
             lighting_quality: Default::default(),
             frame_gen: Default::default(),
+            respawn_point: None,
         };
         let mut world = PhysicsWorld::from_scene(&scene);
         // Mid-air at first: not grounded.
@@ -1032,6 +1046,7 @@ mod tests {
             background: [0.0, 0.0, 0.0],
             lighting_quality: Default::default(),
             frame_gen: Default::default(),
+            respawn_point: None,
         };
         let mut world = PhysicsWorld::from_scene(&scene);
         world.set_gravity(Vec3::zero());
@@ -1074,6 +1089,7 @@ mod tests {
             background: [0.0, 0.0, 0.0],
             lighting_quality: Default::default(),
             frame_gen: Default::default(),
+            respawn_point: None,
         };
         let mut hero = GameObject::sprite_2d("hero", "Hero", "sprites/hero.png");
         hero.physics.enabled = true;
@@ -1142,6 +1158,7 @@ mod tests {
             background: [0.0, 0.0, 0.0],
             lighting_quality: Default::default(),
             frame_gen: Default::default(),
+            respawn_point: None,
         };
         let mut world = PhysicsWorld::from_scene(&scene);
         for _ in 0..120 {
@@ -1209,6 +1226,7 @@ mod tests {
             background: [0.0, 0.0, 0.0],
             lighting_quality: Default::default(),
             frame_gen: Default::default(),
+            respawn_point: None,
         };
         let mut world = PhysicsWorld::from_scene(&scene);
         world.set_gravity(Vec3::zero());
@@ -1242,6 +1260,7 @@ mod tests {
             background: [0.0, 0.0, 0.0],
             lighting_quality: Default::default(),
             frame_gen: Default::default(),
+            respawn_point: None,
         };
         let mut world = PhysicsWorld::from_scene(&scene);
         world.set_gravity(Vec3::zero());
@@ -1289,6 +1308,50 @@ mod tests {
     }
 
     #[test]
+    fn external_force_survives_controller_frames() {
+        // An explosion force applied directly to the world must not
+        // be cleared by the controller sink: the sink subtracts only
+        // its own last force. 2 kg box, zero gravity, explosion
+        // 20 N + controller 10 N for 1 s -> a = 15 m/s^2, v = 15 m/s
+        // (under the old reset_forces behaviour it would be 5 m/s).
+        let mut hero = GameObject::model_3d("hero", "Hero", "");
+        hero.kind = ObjectKind::Box3d;
+        hero.asset = None;
+        hero.scale = Vec3::new(1.0, 1.0, 1.0);
+        hero.physics.enabled = true;
+        hero.physics.mass_kg = 2.0;
+        hero.physics.shape = Shape::Box;
+        let scene = Scene {
+            name: "Test".to_string(),
+            objects: vec![hero],
+            events: vec![],
+            active_camera_id: None,
+            background: [0.0, 0.0, 0.0],
+            lighting_quality: Default::default(),
+            frame_gen: Default::default(),
+            respawn_point: None,
+        };
+        let mut world = PhysicsWorld::from_scene(&scene);
+        world.set_gravity(Vec3::zero());
+        // The explosion: a persistent user force, applied directly
+        // to the world, not through the sink.
+        assert!(world.apply_force("hero", Vec3::new(20.0, 0.0, 0.0)));
+        let dt = world.timestep;
+        for _ in 0..60 {
+            {
+                let mut sink = PhysicsWorldSink::new(&mut world);
+                sink.apply_force("hero", Vec3::new(10.0, 0.0, 0.0));
+            }
+            world.step(dt);
+        }
+        let v = world.velocity_of("hero").expect("hero velocity");
+        assert!(
+            (v.x - 15.0).abs() < 0.5,
+            "explosion (20 N) + controller (10 N) on 2 kg for 1 s: v={v:?} (expected ~15 m/s)"
+        );
+    }
+
+    #[test]
     fn car_live_sink_applies_acceleration_once_per_frame() {
         let mut hero = GameObject::model_3d("hero", "Hero", "");
         hero.kind = ObjectKind::Box3d;
@@ -1305,6 +1368,7 @@ mod tests {
             background: [0.0, 0.0, 0.0],
             lighting_quality: Default::default(),
             frame_gen: Default::default(),
+            respawn_point: None,
         };
         let mut world = PhysicsWorld::from_scene(&scene);
         world.set_gravity(Vec3::zero());

@@ -8,15 +8,18 @@
 //! stated exactly here so nobody mistakes it for one:
 //!
 //! * Each static mesh is treated as an axis-aligned box. Its lightmap
-//!   covers the **top face** of that box (the face a ceiling light or the
-//!   sun sees most); a texel is a point on that face, with normal +Y.
+//!   covers **all six faces** of that box (one texture per face, in
+//!   `Face` order Top, Bottom, Front, Back, Right, Left); a texel is a
+//!   point on its face, with that face's outward normal.
 //! * Direct light: for every light, Lambert diffuse
 //!   `albedo * color * intensity * max(0, dot(N, L)) / (1 + d²)`
 //!   (point/spot; directional lights use no distance falloff). Spot
-//!   lights add a cone falloff. No shadow rays — occluders are ignored,
-//!   so a mesh under another mesh is lit as if nothing were above it.
-//!   (That is the documented gap: real occlusion needs the renderer
-//!   worker's shadow-map pass, or a future visibility term here.)
+//!   lights add a cone falloff. **Shadow rays are traced**: for each
+//!   texel and light, a CPU ray-vs-AABB test against the scene's own
+//!   box list (slab method, skipping the texel's own mesh) decides
+//!   whether the light reaches the texel — an occluded texel gets no
+//!   direct light from that light. Directional lights test the ray
+//!   to infinity; point/spot lights only up to the light distance.
 //! * Indirect light ("bounces"): a fixed number of bounce rounds
 //!   (`bounces`, 0–3). Each round adds
 //!   `albedo * mean_direct_irradiance_of_the_scene * 0.5`, i.e. one
@@ -30,10 +33,10 @@
 //!   bit-for-bit deterministic for the same input).
 //! * A small `ambient` term keeps unlit texels from going pure black.
 //!
-//! The result is a [`LightmapAtlas`]: one RGBA8 texture per mesh plus a
-//! UV rect per mesh telling the renderer where that mesh's lightmap
-//! lives in its own texture (the renderer worker's job is to sample it
-//! in the shader — see the seam in README.md).
+//! The result is a [`LightmapAtlas`]: one RGBA8 texture per mesh *face*
+//! (six per mesh) plus a UV rect per face telling the renderer where
+//! that face's lightmap lives in its own texture (the renderer worker's
+//! job is to sample it in the shader — see the seam in README.md).
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -233,11 +236,97 @@ fn validate_scene(scene: &StaticScene) -> Result<(), LightmapError> {
     Ok(())
 }
 
+/// Which face of a mesh box a lightmap texture belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Face {
+    Top,
+    Bottom,
+    Front,
+    Back,
+    Right,
+    Left,
+}
+
+impl Default for Face {
+    fn default() -> Self {
+        Face::Top
+    }
+}
+
+impl Face {
+    /// All six faces, in bake order.
+    pub fn all() -> [Face; 6] {
+        [
+            Face::Top,
+            Face::Bottom,
+            Face::Front,
+            Face::Back,
+            Face::Right,
+            Face::Left,
+        ]
+    }
+
+    /// Outward unit normal of this face.
+    pub fn normal(&self) -> [f32; 3] {
+        match self {
+            Face::Top => [0.0, 1.0, 0.0],
+            Face::Bottom => [0.0, -1.0, 0.0],
+            Face::Front => [0.0, 0.0, 1.0],
+            Face::Back => [0.0, 0.0, -1.0],
+            Face::Right => [1.0, 0.0, 0.0],
+            Face::Left => [-1.0, 0.0, 0.0],
+        }
+    }
+
+    /// Point on this face of `mesh` at UV coordinates (u, v) in 0..=1.
+    /// Front is +Z, Right is +X (right-handed, Y up).
+    pub fn point(&self, mesh: &StaticMesh, u: f32, v: f32) -> [f32; 3] {
+        let c = mesh.center;
+        let s = mesh.size;
+        match self {
+            Face::Top => [
+                c[0] + (u - 0.5) * s[0],
+                c[1] + s[1] / 2.0,
+                c[2] + (v - 0.5) * s[2],
+            ],
+            Face::Bottom => [
+                c[0] + (u - 0.5) * s[0],
+                c[1] - s[1] / 2.0,
+                c[2] + (v - 0.5) * s[2],
+            ],
+            Face::Front => [
+                c[0] + (u - 0.5) * s[0],
+                c[1] + (v - 0.5) * s[1],
+                c[2] + s[2] / 2.0,
+            ],
+            Face::Back => [
+                c[0] + (u - 0.5) * s[0],
+                c[1] + (v - 0.5) * s[1],
+                c[2] - s[2] / 2.0,
+            ],
+            Face::Right => [
+                c[0] + s[0] / 2.0,
+                c[1] + (v - 0.5) * s[1],
+                c[2] + (u - 0.5) * s[2],
+            ],
+            Face::Left => [
+                c[0] - s[0] / 2.0,
+                c[1] + (v - 0.5) * s[1],
+                c[2] + (u - 0.5) * s[2],
+            ],
+        }
+    }
+}
+
 /// One baked texture: raw RGBA8 bytes, row-major, plus the UV rect the
-/// mesh's top face maps into (here always the full texture).
+/// mesh's face maps into (here always the full texture).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LightmapTexture {
     pub mesh_name: String,
+    /// Which face of the mesh this texture covers.
+    #[serde(default)]
+    pub face: Face,
     pub width: u32,
     pub height: u32,
     /// `width * height * 4` bytes, RGBA, sRGB-encoded 0–255.
@@ -264,7 +353,9 @@ impl LightmapTexture {
     }
 }
 
-/// The whole bake result: one texture per mesh, in scene order.
+/// The whole bake result: one texture per mesh face, in scene order
+/// (mesh 0's six faces, then mesh 1's, ...). Face order within a mesh
+/// is [`Face::all()`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LightmapAtlas {
     pub textures: Vec<LightmapTexture>,
@@ -320,18 +411,115 @@ fn len(a: [f32; 3]) -> f32 {
     dot(a, a).sqrt()
 }
 
-/// Direct irradiance at `point` (normal +Y) from one light, averaged
-/// over `samples` jittered directions. Returns linear RGB.
+/// Slab-method ray vs axis-aligned box: true when the ray from
+/// `origin` along unit `dir` enters `mesh`'s box at a distance in
+/// `(EPS, max_dist)`, or starts inside it (the ray then exits through
+/// it). A ray that starts exactly on a face and leaves outward does
+/// NOT count — so a texel never shadows itself through the box it
+/// sits on, and touching boxes do not shadow each other.
+fn ray_hits_box(origin: [f32; 3], dir: [f32; 3], mesh: &StaticMesh, max_dist: f32) -> bool {
+    const EPS: f32 = 1e-3;
+    let mut tmin = 0.0f32;
+    let mut tmax = max_dist;
+    for axis in 0..3 {
+        let lo = mesh.center[axis] - mesh.size[axis] / 2.0;
+        let hi = mesh.center[axis] + mesh.size[axis] / 2.0;
+        if dir[axis].abs() < 1e-8 {
+            if origin[axis] < lo || origin[axis] > hi {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / dir[axis];
+            let mut t0 = (lo - origin[axis]) * inv;
+            let mut t1 = (hi - origin[axis]) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            if t0 > tmin {
+                tmin = t0;
+            }
+            if t1 < tmax {
+                tmax = t1;
+            }
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    // tmax > EPS: the ray spends real distance inside the box (or
+    // starts inside it). tmin < max_dist: the entry is before the
+    // light. A ray starting on a face and leaving outward has
+    // tmax ~= 0 and is rejected by the EPS test.
+    tmax > EPS && tmin < max_dist
+}
+
+/// Is `point` shadowed from the light in direction `to_light` (unit
+/// vector from the point toward the light)? Casts a ray against every
+/// mesh in the scene except the texel's own mesh (`self_index`);
+/// `max_dist` is the distance to the light (`f32::INFINITY` for a
+/// directional light). The ray origin is nudged 1 mm toward the light
+/// so a texel sitting on a shared face does not self-shadow.
+fn occluded(
+    scene: &StaticScene,
+    self_index: usize,
+    point: [f32; 3],
+    to_light: [f32; 3],
+    max_dist: f32,
+) -> bool {
+    let origin = [
+        point[0] + to_light[0] * 1e-3,
+        point[1] + to_light[1] * 1e-3,
+        point[2] + to_light[2] * 1e-3,
+    ];
+    scene
+        .meshes
+        .iter()
+        .enumerate()
+        .any(|(i, mesh)| i != self_index && ray_hits_box(origin, to_light, mesh, max_dist))
+}
+
+/// Direct irradiance at `point` (face normal `normal`) from one light,
+/// averaged over `samples` jittered directions. Returns linear RGB.
+/// When `occluders` is `Some((scene, self_index))`, a shadow ray is
+/// cast per light (using the un-jittered direction to the light) and
+/// an occluded texel gets no direct light from that light.
 fn direct_light(
     light: &Light,
     point: [f32; 3],
+    normal: [f32; 3],
     albedo: [f32; 3],
     samples: u32,
     seed: u64,
+    occluders: Option<(&StaticScene, usize)>,
 ) -> [f32; 3] {
-    let normal = [0.0f32, 1.0, 0.0];
     let mut acc = [0.0f32; 3];
     let mut rng = lcg(seed);
+    // Central (un-jittered) direction to the light + distance, for
+    // the shadow ray. The jitter below only softens the Lambert edge.
+    let (to_light_central, max_dist) = match light {
+        Light::Point { position, .. } => {
+            let d = sub(*position, point);
+            let dist = len(d).max(0.001);
+            ([d[0] / dist, d[1] / dist, d[2] / dist], dist)
+        }
+        Light::Directional { direction, .. } => {
+            let l = len(*direction).max(0.001);
+            (
+                [-direction[0] / l, -direction[1] / l, -direction[2] / l],
+                f32::INFINITY,
+            )
+        }
+        Light::Spot { position, .. } => {
+            let d = sub(*position, point);
+            let dist = len(d).max(0.001);
+            ([d[0] / dist, d[1] / dist, d[2] / dist], dist)
+        }
+    };
+    if let Some((scene, self_index)) = occluders {
+        if occluded(scene, self_index, point, to_light_central, max_dist) {
+            return [0.0; 3];
+        }
+    }
     for _ in 0..samples {
         // Golden-angle jitter around the light direction: a small cone
         // of directions, so a point light's hard edge softens slightly
@@ -415,7 +603,7 @@ pub fn bake(scene: &StaticScene, params: &BakeParams) -> Result<LightmapAtlas, L
     // average the direct term at every mesh centre first.
     let mut mean_direct = [0.0f32; 3];
     let mut count = 0usize;
-    for mesh in &scene.meshes {
+    for (mi, mesh) in scene.meshes.iter().enumerate() {
         let top = [
             mesh.center[0],
             mesh.center[1] + mesh.size[1] / 2.0,
@@ -425,9 +613,11 @@ pub fn bake(scene: &StaticScene, params: &BakeParams) -> Result<LightmapAtlas, L
             let d = direct_light(
                 light,
                 top,
+                Face::Top.normal(),
                 mesh.albedo,
                 params.samples,
                 (i as u64) * 7919 + 13,
+                Some((scene, mi)),
             );
             for c in 0..3 {
                 mean_direct[c] += d[c];
@@ -452,46 +642,55 @@ pub fn bake(scene: &StaticScene, params: &BakeParams) -> Result<LightmapAtlas, L
         weight *= 0.5;
     }
 
-    let mut textures = Vec::with_capacity(scene.meshes.len());
+    // One texture per mesh *face* (six per mesh), in Face::all() order.
+    let mut textures = Vec::with_capacity(scene.meshes.len() * 6);
     for (mi, mesh) in scene.meshes.iter().enumerate() {
-        let mut texels = Vec::with_capacity((res * res * 4) as usize);
-        let top_y = mesh.center[1] + mesh.size[1] / 2.0;
-        for y in 0..res {
-            for x in 0..res {
-                let u = (x as f32 + 0.5) / res as f32;
-                let v = (y as f32 + 0.5) / res as f32;
-                let point = [
-                    mesh.center[0] + (u - 0.5) * mesh.size[0],
-                    top_y,
-                    mesh.center[2] + (v - 0.5) * mesh.size[2],
-                ];
-                let mut rgb = [params.ambient; 3];
-                for c in 0..3 {
-                    rgb[c] += mesh.albedo[c] * bounce[c];
-                }
-                for (li, light) in scene.lights.iter().enumerate() {
-                    let seed = (mi as u64) * 1_000_003
-                        + (y as u64) * 10_007
-                        + (x as u64) * 101
-                        + (li as u64) * 7919;
-                    let d = direct_light(light, point, mesh.albedo, params.samples, seed);
+        for (fi, face) in Face::all().iter().enumerate() {
+            let normal = face.normal();
+            let mut texels = Vec::with_capacity((res * res * 4) as usize);
+            for y in 0..res {
+                for x in 0..res {
+                    let u = (x as f32 + 0.5) / res as f32;
+                    let v = (y as f32 + 0.5) / res as f32;
+                    let point = face.point(mesh, u, v);
+                    let mut rgb = [params.ambient; 3];
                     for c in 0..3 {
-                        rgb[c] += d[c];
+                        rgb[c] += mesh.albedo[c] * bounce[c];
                     }
+                    for (li, light) in scene.lights.iter().enumerate() {
+                        let seed = (mi as u64) * 1_000_003
+                            + (fi as u64) * 100_003
+                            + (y as u64) * 10_007
+                            + (x as u64) * 101
+                            + (li as u64) * 7919;
+                        let d = direct_light(
+                            light,
+                            point,
+                            normal,
+                            mesh.albedo,
+                            params.samples,
+                            seed,
+                            Some((scene, mi)),
+                        );
+                        for c in 0..3 {
+                            rgb[c] += d[c];
+                        }
+                    }
+                    for c in 0..3 {
+                        texels.push(linear_to_srgb_byte(rgb[c]));
+                    }
+                    texels.push(255); // alpha: fully opaque
                 }
-                for c in 0..3 {
-                    texels.push(linear_to_srgb_byte(rgb[c]));
-                }
-                texels.push(255); // alpha: fully opaque
             }
+            textures.push(LightmapTexture {
+                mesh_name: mesh.name.clone(),
+                face: *face,
+                width: res,
+                height: res,
+                texels,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+            });
         }
-        textures.push(LightmapTexture {
-            mesh_name: mesh.name.clone(),
-            width: res,
-            height: res,
-            texels,
-            uv_rect: [0.0, 0.0, 1.0, 1.0],
-        });
     }
     Ok(LightmapAtlas {
         textures,
@@ -529,7 +728,16 @@ mod tests {
     fn brighter_texels_near_the_light() {
         let (scene, params) = one_light_one_plane();
         let atlas = bake(&scene, &params).unwrap();
-        assert_eq!(atlas.textures.len(), 1);
+        assert_eq!(atlas.textures.len(), 6, "one mesh bakes six faces");
+        assert_eq!(
+            atlas
+                .textures
+                .iter()
+                .map(|t| t.face)
+                .collect::<Vec<_>>(),
+            Face::all(),
+            "faces bake in Face::all() order"
+        );
         let tex = &atlas.textures[0];
         let res = params.resolution;
         let centre = brightness(tex, res / 2, res / 2);
@@ -723,5 +931,174 @@ mod tests {
                 "out-of-range cone cosine {cone_cos} must be rejected as invalid params"
             );
         }
+    }
+
+    fn face_texture<'a>(
+        atlas: &'a LightmapAtlas,
+        mesh: &str,
+        face: Face,
+    ) -> &'a LightmapTexture {
+        atlas
+            .textures
+            .iter()
+            .find(|t| t.mesh_name == mesh && t.face == face)
+            .expect("face texture must exist")
+    }
+
+    #[test]
+    fn occluded_texel_is_darker_and_side_occluder_does_not_shadow() {
+        // Floor + point light overhead; bounces off so only direct +
+        // ambient remain and the shadow is unambiguous.
+        let mut scene = StaticScene {
+            meshes: vec![StaticMesh {
+                name: "floor".into(),
+                center: [0.0, 0.0, 0.0],
+                size: [10.0, 0.1, 10.0],
+                albedo: [0.8, 0.8, 0.8],
+            }],
+            lights: vec![Light::Point {
+                position: [0.0, 5.0, 0.0],
+                color: [1.0, 1.0, 1.0],
+                intensity: 4.0,
+            }],
+        };
+        let params = BakeParams {
+            bounces: 0,
+            ..BakeParams::default()
+        };
+        let bare = bake(&scene, &params).unwrap();
+        let bare_centre = brightness(face_texture(&bare, "floor", Face::Top), 8, 8);
+        assert!(bare_centre > 0.2, "bare centre must be lit: {bare_centre}");
+
+        // Lid box between the light and the floor: the whole floor is
+        // in its point-light shadow (projection covers +/-6 m).
+        scene.meshes.push(StaticMesh {
+            name: "lid".into(),
+            center: [0.0, 2.5, 0.0],
+            size: [6.0, 0.5, 6.0],
+            albedo: [0.8, 0.8, 0.8],
+        });
+        let shadowed = bake(&scene, &params).unwrap();
+        let dark_centre = brightness(face_texture(&shadowed, "floor", Face::Top), 8, 8);
+        assert!(
+            dark_centre < bare_centre * 0.3,
+            "occluded centre {dark_centre} should be much darker than bare {bare_centre}"
+        );
+        // The lid's own top face is lit, not shadowed by the floor.
+        let lid_top = brightness(face_texture(&shadowed, "lid", Face::Top), 8, 8);
+        assert!(
+            lid_top > dark_centre * 3.0,
+            "lid top {lid_top} must be lit while the floor under it is dark ({dark_centre})"
+        );
+
+        // Control: slide the lid to the side, out of the light path —
+        // the floor centre recovers its bare brightness exactly.
+        scene.meshes[1].center = [8.0, 2.5, 0.0];
+        let side = bake(&scene, &params).unwrap();
+        let side_centre = brightness(face_texture(&side, "floor", Face::Top), 8, 8);
+        assert!(
+            (side_centre - bare_centre).abs() < 1e-4,
+            "side occluder must not shadow: {side_centre} vs bare {bare_centre}"
+        );
+    }
+
+    #[test]
+    fn directional_light_is_blocked_by_an_occluder() {
+        let mut scene = StaticScene {
+            meshes: vec![StaticMesh {
+                name: "floor".into(),
+                center: [0.0, 0.0, 0.0],
+                size: [10.0, 0.1, 10.0],
+                albedo: [0.8, 0.8, 0.8],
+            }],
+            lights: vec![Light::Directional {
+                direction: [0.0, -1.0, 0.0],
+                color: [1.0, 1.0, 1.0],
+                intensity: 1.0,
+            }],
+        };
+        let params = BakeParams {
+            bounces: 0,
+            ..BakeParams::default()
+        };
+        let bare = bake(&scene, &params).unwrap();
+        let bare_centre = brightness(face_texture(&bare, "floor", Face::Top), 8, 8);
+        // Roof directly above the floor blocks the sun (infinite ray).
+        scene.meshes.push(StaticMesh {
+            name: "roof".into(),
+            center: [0.0, 3.0, 0.0],
+            size: [10.0, 0.5, 10.0],
+            albedo: [0.8, 0.8, 0.8],
+        });
+        let shadowed = bake(&scene, &params).unwrap();
+        let dark_centre = brightness(face_texture(&shadowed, "floor", Face::Top), 8, 8);
+        assert!(
+            dark_centre < bare_centre * 0.3,
+            "sun-blocked centre {dark_centre} should be much darker than bare {bare_centre}"
+        );
+    }
+
+    #[test]
+    fn all_six_faces_bake_and_face_normals_drive_lighting() {
+        let scene = StaticScene {
+            meshes: vec![StaticMesh {
+                name: "cube".into(),
+                center: [0.0, 0.0, 0.0],
+                size: [2.0, 2.0, 2.0],
+                albedo: [0.8, 0.8, 0.8],
+            }],
+            // Light travels upward (+Y): it strikes the bottom face
+            // head-on, grazes the sides, never reaches the top.
+            lights: vec![Light::Directional {
+                direction: [0.0, 1.0, 0.0],
+                color: [1.0, 1.0, 1.0],
+                intensity: 1.0,
+            }],
+        };
+        let params = BakeParams {
+            bounces: 0,
+            ..BakeParams::default()
+        };
+        let atlas = bake(&scene, &params).unwrap();
+        assert_eq!(atlas.textures.len(), 6, "one mesh bakes six faces");
+        assert_eq!(
+            atlas
+                .textures
+                .iter()
+                .map(|t| t.face)
+                .collect::<Vec<_>>(),
+            Face::all()
+        );
+        let bottom = brightness(face_texture(&atlas, "cube", Face::Bottom), 8, 8);
+        let top = brightness(face_texture(&atlas, "cube", Face::Top), 8, 8);
+        let front = brightness(face_texture(&atlas, "cube", Face::Front), 8, 8);
+        let right = brightness(face_texture(&atlas, "cube", Face::Right), 8, 8);
+        assert!(
+            bottom > top * 3.0,
+            "bottom {bottom} must be lit, top {top} ambient-only"
+        );
+        assert!(
+            (front - top).abs() < 0.05,
+            "side faces get no light from below: front {front} vs top {top}"
+        );
+        assert!(
+            (right - top).abs() < 0.05,
+            "side faces get no light from below: right {right} vs top {top}"
+        );
+
+        // Reverse: a light from above lights the top, not the bottom.
+        let mut scene2 = scene.clone();
+        scene2.lights = vec![Light::Directional {
+            direction: [0.0, -1.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+        }];
+        let atlas2 = bake(&scene2, &params).unwrap();
+        let top2 = brightness(face_texture(&atlas2, "cube", Face::Top), 8, 8);
+        let bottom2 = brightness(face_texture(&atlas2, "cube", Face::Bottom), 8, 8);
+        assert!(
+            top2 > bottom2 * 3.0,
+            "top {top2} must be lit, bottom {bottom2} ambient-only"
+        );
     }
 }
