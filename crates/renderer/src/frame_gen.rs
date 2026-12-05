@@ -359,7 +359,7 @@ pub fn frame_gen_options(caps: FrameGenCapability, dlss: DlssStatus) -> Vec<Fram
             "DLSS needs an NVIDIA RTX GPU; this adapter is not NVIDIA. The mode stays selectable, but activation will fail with a clear error and frame generation falls back to Off."
         }
         DlssStatus::LibraryNotFound => {
-            "DLSS runtime not found (no NGX DLSS-G library vendored or installed). The mode stays selectable, but activation will fail with a clear error and frame generation falls back to Off."
+            "DLSS runtime not found (no NGX DLSS-G library downloaded, vendored, or installed) — use the \"DLSS runtime\" row in the frame-generation settings to download it from NVIDIA's official DLSS release. The mode stays selectable, but activation will fail with a clear error and frame generation falls back to Off."
         }
         DlssStatus::LibraryLoadFailed => {
             "DLSS runtime found but could not be loaded, or an NGX entry point is missing. The mode stays selectable, but activation will fail with a clear error and frame generation falls back to Off."

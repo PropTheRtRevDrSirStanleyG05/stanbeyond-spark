@@ -102,6 +102,7 @@
 //! `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`.
 
 pub mod dlss;
+pub mod dlss_download;
 pub mod frame_gen;
 pub mod lighting;
 mod math;

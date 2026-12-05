@@ -20,7 +20,13 @@ anyhow = "1"
 # MIT OR Apache-2.0 (verified in the cached crates.io metadata);
 # already in the workspace lock as a transitive dep.
 dirs = "5"
-# Dynamic loading of the vendored NGX DLSS-G runtime (dlss.rs):
+# SHA-256 verification of the downloaded DLSS runtime
+# (dlss_download.rs): sha2 0.10.9 — MIT OR Apache-2.0
+# (verified in the cached crates.io metadata); already in the
+# workspace lock as a transitive dep. Pure Rust, ungated —
+# verification runs everywhere, including wasm builds.
+sha2 = "0.10"
+# Dynamic loading of the NGX DLSS-G runtime (dlss.rs):
 # dlopen/LoadLibrary at runtime only, no link-time dependency, so
 # the build never depends on vendor/dlss/ being present.
 # libloading 0.8.9 — ISC (verified in the cached crates.io
@@ -59,5 +65,13 @@ x11 = { version = "2.21", features = ["xlib"] }
 
 # libloading, target-gated (see the dlss.rs comment in [dependencies]):
 # wasm has no dynamic loading, so the loader is compiled out there.
+# reqwest joins the same gate: the DLSS runtime download
+# (dlss_download.rs) fetches from NVIDIA's official DLSS release
+# with the blocking client — the exact feature set the GLB
+# downloader already uses (crates/glb-tab/Cargo.toml), and the
+# same spec the workspace lock already carries (reqwest 0.12.28).
+# wasm has no blocking HTTP client, so the download module is a
+# stub there.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libloading = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }

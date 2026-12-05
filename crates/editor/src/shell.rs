@@ -883,6 +883,19 @@ pub struct EditorView {
     /// the mod browser (trust flow — same as the Mods panel's
     /// `pending_native_confirm`).
     mod_browser_pending_native_confirm: Option<String>,
+    /// DLSS runtime download awaiting its second, explicit
+    /// confirm click in the frame-generation settings
+    /// (trust flow — same shape as
+    /// `mod_browser_pending_native_confirm`): the first click
+    /// shows the prompt (official NVIDIA source, file size,
+    /// purpose), the second starts the download. Never
+    /// downloads silently.
+    dlss_download_pending: bool,
+    /// A DLSS runtime download is running on the background
+    /// executor (started only after the confirming second
+    /// click). While true the inspector row shows
+    /// "Downloading…" and clicks are ignored.
+    dlss_download_running: bool,
     /// Shell-owned version store for the open project — the
     /// snapshot-on-save handle (the versioning panel holds its
     /// own handle for list / rollback). `None` until the first
@@ -1071,6 +1084,8 @@ impl EditorView {
             mod_browser_search: String::new(),
             mod_browser_search_focus: cx.focus_handle(),
             mod_browser_pending_native_confirm: None,
+            dlss_download_pending: false,
+            dlss_download_running: false,
             version_store: None,
             #[cfg(not(target_family = "wasm"))]
             vr_renderer: None,
@@ -2039,9 +2054,106 @@ impl EditorView {
     fn cycle_frame_gen(&mut self) {
         let next = next_value(FRAME_GEN_MODE_OPTIONS, frame_gen_value(&self.editor.scene));
         match self.editor.set_frame_gen(next) {
-            Ok(()) => self.status = format!("Frame gen -> {next}"),
+            Ok(()) => {
+                self.status = if next == "dlss"
+                    && renderer::dlss_download::dlss_runtime_download_url().is_some()
+                    && !renderer::dlss_download::dlss_runtime_file_present()
+                {
+                    "Frame gen -> dlss — DLSS runtime not downloaded yet; use the \"DLSS runtime\" row below to download it from NVIDIA's official DLSS release.".to_string()
+                } else {
+                    format!("Frame gen -> {next}")
+                };
+            }
             Err(e) => self.status = format!("{e}"),
         }
+    }
+
+    /// Inspector label for the "DLSS runtime" row: cheap
+    /// presence only (no checksum — the inspector renders
+    /// often, so it must not hash 7 MB per render). A corrupt
+    /// file still reads "Downloaded ✓" here; the click path
+    /// runs the verified status check and offers a fresh
+    /// download when verification fails.
+    fn dlss_runtime_row_label(&self) -> String {
+        if self.dlss_download_running {
+            return "Downloading…".to_string();
+        }
+        if renderer::dlss_download::dlss_runtime_download_url().is_none() {
+            return "Not available on this platform".to_string();
+        }
+        if renderer::dlss_download::dlss_runtime_file_present() {
+            return "Downloaded ✓".to_string();
+        }
+        match renderer::dlss_download::dlss_runtime_expected_bytes() {
+            Some(bytes) => format!(
+                "Not downloaded — click to download ({:.1} MB)",
+                bytes as f64 / 1_000_000.0
+            ),
+            None => "Not downloaded — click to download".to_string(),
+        }
+    }
+
+    /// "DLSS runtime" row action, with the pending-confirm
+    /// trust flow (same shape as the mod browser's native
+    /// confirm): first click shows the prompt — official
+    /// NVIDIA source, file size, purpose — second click
+    /// starts the download on the background executor.
+    /// Offline, a declined download, or a bad checksum leaves
+    /// a clear message and DLSS off — never a crash, never a
+    /// silent pretend.
+    fn request_dlss_runtime_download(&mut self, cx: &mut Context<Self>) {
+        if self.dlss_download_running {
+            self.status = "DLSS runtime download already running…".to_string();
+            return;
+        }
+        // Already usable, or no runtime exists for this
+        // platform: no prompt, no download.
+        match renderer::dlss_download::dlss_runtime_status() {
+            renderer::dlss_download::DlssRuntimeStatus::Ready(_) => {
+                self.status = "DLSS runtime is already available.".to_string();
+                return;
+            }
+            renderer::dlss_download::DlssRuntimeStatus::UnsupportedPlatform => {
+                self.status = "DLSS runtime download is not available on this platform (needs Windows or Linux x86_64).".to_string();
+                return;
+            }
+            renderer::dlss_download::DlssRuntimeStatus::Missing
+            | renderer::dlss_download::DlssRuntimeStatus::Corrupt { .. } => {}
+        }
+        // First click: show the prompt, arm the confirm.
+        if !self.dlss_download_pending {
+            let Some(prompt) = renderer::dlss_download::dlss_download_prompt() else {
+                self.status = "DLSS runtime is already available.".to_string();
+                return;
+            };
+            self.dlss_download_pending = true;
+            self.status = format!("{} — click again to download.", prompt.describe());
+            return;
+        }
+        // Second click: start the download. Blocking HTTP runs
+        // on the background executor (one pool thread), never
+        // the UI thread; completion / failure reports back on
+        // the status line.
+        self.dlss_download_pending = false;
+        self.dlss_download_running = true;
+        self.status = "Downloading DLSS runtime from NVIDIA's official DLSS release…".to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { renderer::dlss_download::download_runtime_default() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.dlss_download_running = false;
+                view.status = match &result {
+                    Ok(path) => format!(
+                        "DLSS runtime downloaded and verified: {}. Frame generation can now use DLSS on an RTX GPU.",
+                        path.display()
+                    ),
+                    Err(e) => format!("{e} DLSS stays off."),
+                };
+                cx.notify();
+            });
+        });
     }
 
     fn toggle_visible(&mut self) {
@@ -3191,6 +3303,13 @@ impl EditorView {
             "Frame generation".into(),
             label_of(FRAME_GEN_MODE_OPTIONS, frame_gen_value(&self.editor.scene)),
             |this, _, _| this.cycle_frame_gen(),
+        ));
+        col = col.child(dropdown_row(
+            cx,
+            "insp-dlss-runtime".into(),
+            "DLSS runtime".into(),
+            self.dlss_runtime_row_label(),
+            |this, _, cx| this.request_dlss_runtime_download(cx),
         ));
         col
     }

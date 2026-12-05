@@ -1,15 +1,27 @@
 //! NVIDIA DLSS Frame Generation — NGX runtime loader + session (v0.1.1).
 //!
-//! The DLSS SDK **is** vendored in this tree
-//! (`vendor/dlss/`, SDK **310.9.16**, fetched free from the public
-//! GitHub repo https://github.com/NVIDIA/DLSS — no payment, no
-//! account, no developer-portal login), and this module loads its
-//! runtimes **dynamically at runtime** — `dlopen` / `LoadLibrary`
-//! via `libloading`, no link-time dependency, no `build.rs`, no
-//! build-time reference to `vendor/dlss/`. Deleting the vendor
-//! directory does not break the build: the loader then reports
-//! [`DlssStatus::LibraryNotFound`] and frame generation stays off,
-//! exactly as on a machine without an RTX GPU.
+//! The DLSS SDK is **not** vendored in this tree: NVIDIA's RTX
+//! SDKs Licence §4(b) forbids distributing the runtimes as a
+//! stand-alone product, and a public repo exposes them as
+//! one-click downloads. Instead the runtime is fetched on
+//! demand from the official NVIDIA DLSS release (SDK
+//! **310.9.16**, public GitHub repo
+//! https://github.com/NVIDIA/DLSS — no payment, no account, no
+//! developer-portal login), verified against a pinned SHA-256,
+//! and stored in the app's per-user data directory — see
+//! [`crate::dlss_download`]. This module loads the runtime
+//! **dynamically at runtime** — `dlopen` / `LoadLibrary` via
+//! `libloading`, no link-time dependency, no `build.rs`, no
+//! build-time reference to `vendor/dlss/`. When no runtime is
+//! present anywhere the loader reports
+//! [`DlssStatus::LibraryNotFound`] and frame generation stays
+//! off, exactly as on a machine without an RTX GPU.
+//!
+//! Developers may still re-vendor a local copy under
+//! `vendor/dlss/lib/<platform>/rel/` (see
+//! `vendor/dlss/README.md`); the loader checks the downloaded
+//! location first, then the vendored copy, then the system
+//! library path.
 //!
 //! ## Two libraries, not one — read this before touching the FFI
 //!
@@ -57,8 +69,10 @@
 //!
 //! ## What is real in this build
 //!
-//! * Dynamic loading of the vendored NGX DLSS-G snippet and
-//!   resolution of its Vulkan entry points ([`DlssLoader`]).
+//! * Dynamic loading of the NGX DLSS-G snippet (downloaded at
+//!   runtime from NVIDIA's official release — see
+//!   [`crate::dlss_download`] — or a locally re-vendored copy)
+//!   and resolution of its Vulkan entry points ([`DlssLoader`]).
 //! * Dynamic loading of the driver NGX core and resolution of the
 //!   app-facing entry points ([`DlssCoreLoader`]).
 //! * A real activation state machine ([`DlssSession::activate`]):
@@ -93,12 +107,17 @@
 //!
 //! ## Licence
 //!
-//! The vendored runtimes are NVIDIA proprietary software under
-//! the NVIDIA RTX SDKs License (`vendor/dlss/LICENSE.txt`), NOT
-//! under this repo's MIT licence. §1(c) permits distributing
-//! them incorporated in object code format into an application;
-//! §4(b) forbids distributing them as a stand-alone product;
-//! supplement §1 limits DLSS use to systems with NVIDIA GPUs
+//! The DLSS runtimes are NVIDIA proprietary software under the
+//! NVIDIA RTX SDKs License (`vendor/dlss/LICENSE.txt`), NOT
+//! under this repo's MIT licence. They are **not** shipped in
+//! this repo: §1(c) permits distributing them incorporated in
+//! object code format into an application, but §4(b) forbids
+//! distributing them as a stand-alone product, and a public
+//! repo exposes them as one-click downloads. Instead the app
+//! downloads them at runtime from NVIDIA's official DLSS
+//! release (SDK 310.9.16), verified against a pinned SHA-256
+//! — see [`crate::dlss_download`] and `vendor/dlss/README.md`.
+//! Supplement §1 limits DLSS use to systems with NVIDIA GPUs
 //! (enforced by [`probe_dlss`]); supplement §4 requires notifying
 //! NVIDIA before any commercial release of an application that
 //! incorporates the SDK, and supplement §7.1(b) requires NVIDIA
@@ -922,7 +941,7 @@ impl DlssStatus {
                 "DLSS needs an NVIDIA RTX GPU; this adapter is not NVIDIA."
             }
             DlssStatus::LibraryNotFound => {
-                "DLSS runtime not found (no NGX DLSS-G library vendored or installed)."
+                "DLSS runtime not found — no NGX DLSS-G library downloaded, vendored, or installed. Use the \"DLSS runtime\" row in the frame-generation settings to download it from NVIDIA's official DLSS release (SDK 310.9.16, SHA-256 verified); frame generation is off until then."
             }
             DlssStatus::LibraryLoadFailed => {
                 "DLSS runtime found but could not be loaded, or an NGX entry point is missing."
@@ -1053,9 +1072,13 @@ impl DlssLoader {
     }
 
     /// Load the snippet from the default candidate list: the
-    /// vendored copy next to the executable / in the source tree,
-    /// then the bare soname/DLL name on the system search path.
-    /// Returns `NotFound` when no candidate exists anywhere.
+    /// downloaded runtime first, then the vendored copy next
+    /// to the executable / in the source tree, then the bare
+    /// soname/DLL name on the system search path. A candidate
+    /// that fails to load (other than NotFound) is recorded
+    /// and the next candidate is tried — a corrupt first
+    /// candidate never blocks a good later one. Returns
+    /// `NotFound` when no candidate exists anywhere.
     ///
     /// # Safety
     /// See [`DlssLoader::load_from_path`].
@@ -1130,15 +1153,35 @@ impl DlssLoader {
 
 /// Candidate snippet locations, in order.
 ///
-/// Linux: the vendored `libnvidia-ngx-dlssg.so.310.9.16` found by
-/// walking up from the current executable (covers
-/// `target/debug|release/spark` and packaged layouts) and from the
-/// current directory (covers `cargo test` from the workspace
-/// root), then the bare soname / unversioned name on the system
-/// library path. Windows: the same shape with `nvngx_dlssg.dll`.
-/// Other platforms: no candidates — there is no NGX runtime.
+/// First the runtime downloaded at runtime into the app's
+/// per-user data directory (see
+/// [`crate::dlss_download::downloaded_runtime_path`]) — the
+/// supported path. Then the locally re-vendored
+/// `libnvidia-ngx-dlssg.so.310.9.16` / `nvngx_dlssg.dll` found
+/// by walking up from the current executable (covers
+/// `target/debug|release/spark` and packaged layouts) and from
+/// the current directory (covers `cargo test` from the
+/// workspace root) — for developers who re-vendor locally;
+/// the repo itself does not ship them, so a fresh clone finds
+/// nothing here. Then the bare soname / unversioned name on
+/// the system library path. Other platforms: no candidates —
+/// there is no NGX runtime.
 pub fn default_candidates() -> Vec<PathBuf> {
+    default_candidates_with_downloaded(crate::dlss_download::downloaded_runtime_path())
+}
+
+/// The ordered loader candidates, with the downloaded
+/// runtime location given explicitly (the testable core —
+/// [`default_candidates`] resolves the real location and
+/// calls this). Pass `None` when no runtime is downloaded.
+pub fn default_candidates_with_downloaded(downloaded: Option<PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
+    // Downloaded runtime first: it is the supported path,
+    // and a user who re-downloaded a fresh copy must get it,
+    // not a stale vendored one.
+    if let Some(path) = downloaded {
+        out.push(path);
+    }
     #[cfg(target_os = "linux")]
     let (rel_dir, file): (&str, &str) = (
         "vendor/dlss/lib/Linux_x86_64/rel",
@@ -1180,12 +1223,15 @@ pub fn default_candidates() -> Vec<PathBuf> {
     out
 }
 
-/// The directory holding the vendored DLSS-G snippet (the
-/// `rel/` dir), if one can be found — this is the search path
-/// handed to the NGX core through [`NgxFeatureCommonInfo`]
-/// so it can load the feature DLL. `None` when the vendor
-/// directory was moved away (the core then falls back to its
-/// own search: application folder + driver paths).
+/// The directory holding the NGX DLSS-G feature runtime (the
+/// `rel/` dir when vendored, the per-user download dir when
+/// fetched at runtime), if one can be found — this is the
+/// search path handed to the NGX core through
+/// [`NgxFeatureCommonInfo`] so it can load the feature DLL.
+/// The downloaded location comes first (see
+/// [`default_candidates`]). `None` when no runtime exists
+/// anywhere (the core then falls back to its own search:
+/// application folder + driver paths).
 pub fn vendored_feature_dir() -> Option<PathBuf> {
     default_candidates()
         .into_iter()
