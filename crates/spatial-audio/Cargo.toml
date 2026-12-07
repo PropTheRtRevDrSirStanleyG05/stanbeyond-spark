@@ -1,6 +1,6 @@
 [package]
 name = "spatial-audio"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Spatial audio + reverb zones for the STANBEYOND Spark (launch item 31): positional volume/pan, falloff curves, zone reverb"

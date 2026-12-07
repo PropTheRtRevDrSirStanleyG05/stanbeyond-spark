@@ -5,7 +5,7 @@
 #   packaging/debian.sh [--debug] [--preset-override <preset.json>]
 #
 # Produces:
-#   packaging/dist/debian/stanbeyond-spark_0.1.1_amd64.deb
+#   packaging/dist/debian/stanbeyond-spark_0.1.2_amd64.deb
 #   packaging/dist/debian/preset.json   (resolved build preset)
 #
 # Tooling: cargo-deb when available; otherwise a manual dpkg-deb
@@ -33,7 +33,7 @@ done
 
 OUT="$ROOT/packaging/dist/debian"
 PKGNAME="stanbeyond-spark"
-VERSION="0.1.1"
+VERSION="0.1.2"
 ARCH="amd64"
 mkdir -p "$OUT"
 

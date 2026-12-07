@@ -1,6 +1,6 @@
 [package]
 name = "hlod"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "HLOD + impostors for the STANBEYOND Spark (open-world item 49): per-region HLOD levels, headless impostor generation, hysteresis swap"

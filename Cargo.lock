@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adaptive-music"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "ai-balance"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ai-playtest",
  "engine-core",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "ai-playtest"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "byok",
  "engine-core",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "anim-state"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "asset-library"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "engine-core",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "asset-streaming"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "build-presets"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "byok"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "reqwest",
  "serde",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "camera"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1178,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "collab"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "engine-core",
  "netcode",
@@ -1266,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "controllers"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "engine-core",
  "input",
@@ -1806,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "destructible"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1815,7 +1815,7 @@ dependencies = [
 
 [[package]]
 name = "dialogue"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1944,7 +1944,7 @@ dependencies = [
 
 [[package]]
 name = "docs"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "engine-core",
  "scripting",
@@ -2013,7 +2013,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "editor"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ai-balance",
  "ai-playtest",
@@ -2060,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "editor-layouts"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2130,7 +2130,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "enemy-ai"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "engine-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "input",
@@ -2172,7 +2172,7 @@ dependencies = [
 
 [[package]]
 name = "environment"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2416,7 +2416,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "foliage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "glb-tab"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -3417,7 +3417,7 @@ dependencies = [
 
 [[package]]
 name = "hlod"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3483,7 +3483,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hud"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3719,7 +3719,7 @@ checksum = "6e44b0a4eaa4c82f441d50a963f2d5f05a787240aeee097597033e72accfd22f"
 
 [[package]]
 name = "importers"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "engine-core",
@@ -3781,7 +3781,7 @@ dependencies = [
 
 [[package]]
 name = "input"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -4075,7 +4075,7 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
 name = "level-edit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4159,7 +4159,7 @@ dependencies = [
 
 [[package]]
 name = "lightmap"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4192,7 +4192,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "live-reimport"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "importers",
  "serde",
@@ -4202,7 +4202,7 @@ dependencies = [
 
 [[package]]
 name = "localization"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dialogue",
  "serde",
@@ -4221,7 +4221,7 @@ dependencies = [
 
 [[package]]
 name = "lod"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4366,7 +4366,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4529,7 +4529,7 @@ dependencies = [
 
 [[package]]
 name = "mod-browser"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "engine-core",
  "reqwest",
@@ -4685,7 +4685,7 @@ dependencies = [
 
 [[package]]
 name = "navmesh"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4723,7 +4723,7 @@ dependencies = [
 
 [[package]]
 name = "netcode"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "engine-core",
  "physics",
@@ -5289,7 +5289,7 @@ dependencies = [
 
 [[package]]
 name = "origin"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -5384,7 +5384,7 @@ dependencies = [
 
 [[package]]
 name = "particles"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gltf",
  "importers",
@@ -5469,7 +5469,7 @@ dependencies = [
 
 [[package]]
 name = "phone-test"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -5477,7 +5477,7 @@ dependencies = [
 
 [[package]]
 name = "physics"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "engine-core",
@@ -5546,7 +5546,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform-services"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -5607,7 +5607,7 @@ checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
 name = "population"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "navmesh",
  "serde",
@@ -5632,7 +5632,7 @@ dependencies = [
 
 [[package]]
 name = "portals"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -5671,7 +5671,7 @@ dependencies = [
 
 [[package]]
 name = "postfx"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -5698,7 +5698,7 @@ dependencies = [
 
 [[package]]
 name = "prefabs"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "engine-core",
  "serde",
@@ -5764,7 +5764,7 @@ dependencies = [
 
 [[package]]
 name = "profiler"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "engine-core",
@@ -5843,7 +5843,7 @@ dependencies = [
 
 [[package]]
 name = "quest-runner"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "engine-core",
@@ -6309,7 +6309,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "regions"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -6325,7 +6325,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "renderer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "ash",
@@ -6415,7 +6415,7 @@ dependencies = [
 
 [[package]]
 name = "rich-text"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -6687,7 +6687,7 @@ dependencies = [
 
 [[package]]
 name = "save-system"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "serde",
@@ -6768,7 +6768,7 @@ dependencies = [
 
 [[package]]
 name = "scripting"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "engine-core",
@@ -6963,7 +6963,7 @@ dependencies = [
 
 [[package]]
 name = "sfx"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "kira",
  "serde",
@@ -7001,7 +7001,7 @@ dependencies = [
 
 [[package]]
 name = "share"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "thiserror 2.0.21",
  "zip",
@@ -7153,7 +7153,7 @@ dependencies = [
 
 [[package]]
 name = "softbody"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "engine-core",
  "serde",
@@ -7176,7 +7176,7 @@ dependencies = [
 
 [[package]]
 name = "spatial-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -7193,7 +7193,7 @@ dependencies = [
 
 [[package]]
 name = "spine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "particles",
  "serde",
@@ -7221,7 +7221,7 @@ dependencies = [
 
 [[package]]
 name = "sprite-editor"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -7270,7 +7270,7 @@ dependencies = [
 
 [[package]]
 name = "stanbeyond-engine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "adaptive-music",
  "android-activity",
@@ -7653,7 +7653,7 @@ dependencies = [
 
 [[package]]
 name = "terrain-stream"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "world-streaming",
@@ -7715,7 +7715,7 @@ dependencies = [
 
 [[package]]
 name = "timeline"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -7929,7 +7929,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "touch-controls"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "input",
  "serde",
@@ -8015,7 +8015,7 @@ dependencies = [
 
 [[package]]
 name = "traversal"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "engine-core",
  "physics",
@@ -8323,7 +8323,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "versioning"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -8332,7 +8332,7 @@ dependencies = [
 
 [[package]]
 name = "video"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "kira",
  "ndk",
@@ -8348,7 +8348,7 @@ dependencies = [
 
 [[package]]
 name = "viewport-tools"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -8357,7 +8357,7 @@ dependencies = [
 
 [[package]]
 name = "vr-xr"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ash",
  "engine-core",
@@ -9878,7 +9878,7 @@ dependencies = [
 
 [[package]]
 name = "world-state"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "save-system",
  "serde",
@@ -9888,7 +9888,7 @@ dependencies = [
 
 [[package]]
 name = "world-streaming"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "thiserror 2.0.21",

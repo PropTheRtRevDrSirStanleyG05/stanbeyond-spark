@@ -5,7 +5,7 @@
 #   packaging/appimage.sh [--debug] [--preset-override <preset.json>]
 #
 # Produces:
-#   packaging/dist/appimage/STANBEYOND-Spark-0.1.1-x86_64.AppImage
+#   packaging/dist/appimage/STANBEYOND-Spark-0.1.2-x86_64.AppImage
 #   packaging/dist/appimage/preset.json   (resolved build preset)
 #
 # Tooling: appimagetool (downloaded once into
@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
 done
 
 OUT="$ROOT/packaging/dist/appimage"
-VERSION="0.1.1"
+VERSION="0.1.2"
 APPNAME="STANBEYOND-Spark"
 mkdir -p "$OUT"
 

@@ -1,6 +1,6 @@
 [package]
 name = "postfx"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Post-processing stack model for the STANBEYOND Spark (launch item 28): effect chains, volumes, headless evaluation"

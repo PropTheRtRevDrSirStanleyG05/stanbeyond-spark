@@ -1,4 +1,4 @@
-# STANBEYOND Spark — v0.1.1
+# STANBEYOND Spark — v0.1.2
 
 Rust game engine and editor for 2D and 3D projects. It combines a
 dropdown-and-checkbox-first, no-node-graph workflow, Lua and STANBEYOND
@@ -6,7 +6,7 @@ Basic scripting (both first-class), BYOK AI integrations, and a built-in
 MCP server. The repository includes an MIT license; Cargo workspace
 metadata declares MIT OR Apache-2.0.
 
-## v0.1.1 feature overview
+## v0.1.2 feature overview
 
 This release brings together the editor foundation and a broad set of
 engine, content, and gameplay systems. Many additions are reusable
@@ -129,7 +129,7 @@ Manifest format:
 ```
 
 Rules: `engine_version` major.minor must match the engine
-(`0.1.x` is fine for engine `0.1.1`); incompatible mods fail cleanly
+(`0.1.x` is fine for engine `0.1.2`); incompatible mods fail cleanly
 with a readable error and are never loaded.
 
 ### DLL mods (native plugins — trusted code)
@@ -195,9 +195,9 @@ Release targets: `.EXE` (Windows), `.deb` + AppImage (Linux), `.APK`
 (Android), HTML (WASM game export). **There is no macOS target:**
 no Mac builds, no `.dylib`, no Mac testing.
 
-### v0.1.1 packages and platform status
+### v0.1.2 packages and platform status
 
-The [v0.1.1 release page](https://github.com/PropTheRtRevDrSirStanleyG05/stanbeyond-spark/releases/tag/v0.1.1)
+The [v0.1.2 release page](https://github.com/PropTheRtRevDrSirStanleyG05/stanbeyond-spark/releases/tag/v0.1.2)
 lists the Windows x64 EXE, Debian amd64 package, Linux x86_64 AppImage,
 and Android APK. The Debian package requires glibc 2.39 or newer; the
 AppImage's `--help` path was smoke-tested under a virtual display. The

@@ -72,7 +72,7 @@ pub mod mods;
 
 /// MCP server identity (also the `initialize` handshake values).
 pub const SERVER_NAME: &str = "stanbeyond-engine";
-pub const SERVER_VERSION: &str = "0.1.1";
+pub const SERVER_VERSION: &str = "0.1.2";
 /// Protocol version we claim in `initialize`.
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 /// Default localhost HTTP listen address.

@@ -1211,7 +1211,7 @@ pub fn load_project(path: &Path) -> anyhow::Result<Project> {
 
 /// The exact line `--version` prints (also the first line of
 /// `--help`). Kept as one constant so the two can never drift.
-pub const VERSION_LINE: &str = "stanbeyond-engine 0.1.1 — STANBEYOND Spark";
+pub const VERSION_LINE: &str = "stanbeyond-engine 0.1.2 — STANBEYOND Spark";
 
 fn usage() -> String {
     format!(
@@ -1943,7 +1943,7 @@ mod tests {
         // (d) `--version` prints the engine name, not just the
         // bare version: the binary run below is the live proof,
         // this pins the string `run` prints.
-        assert_eq!(VERSION_LINE, "stanbeyond-engine 0.1.1 — STANBEYOND Spark");
+        assert_eq!(VERSION_LINE, "stanbeyond-engine 0.1.2 — STANBEYOND Spark");
         assert!(VERSION_LINE.contains("STANBEYOND Spark"));
         assert!(usage().starts_with(VERSION_LINE));
     }
