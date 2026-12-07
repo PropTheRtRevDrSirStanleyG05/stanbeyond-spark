@@ -66,9 +66,25 @@ pub struct LodLevel {
 
 /// Per-model LOD set. Levels are kept sorted by `min_distance`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "LodModelRaw")]
 pub struct LodModel {
     pub model_id: String,
     pub levels: Vec<LodLevel>,
+}
+
+#[derive(Deserialize)]
+struct LodModelRaw {
+    model_id: String,
+    levels: Vec<LodLevel>,
+}
+
+impl TryFrom<LodModelRaw> for LodModel {
+    type Error = String;
+
+    fn try_from(raw: LodModelRaw) -> Result<Self, Self::Error> {
+        Self::new(raw.model_id, raw.levels)
+            .ok_or_else(|| "LOD model has invalid or duplicate distance thresholds".to_string())
+    }
 }
 
 impl LodModel {
@@ -88,6 +104,12 @@ impl LodModel {
                 .partial_cmp(&b.min_distance)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        if levels
+            .windows(2)
+            .any(|pair| pair[0].min_distance == pair[1].min_distance)
+        {
+            return None;
+        }
         if levels[0].min_distance > 0.0 {
             levels.insert(
                 0,
@@ -118,6 +140,17 @@ impl LodModel {
 /// Pure LOD selection: the last level whose `min_distance` is <=
 /// `distance`. Works even when levels are not sorted by `min_distance`.
 pub fn select_lod(levels: &[LodLevel], distance: f32) -> Option<&LodLevel> {
+    // Public fields and direct callers can bypass `LodModel::new` and
+    // deserialization validation; fail closed rather than silently making
+    // one of two same-distance levels unreachable.
+    if levels.iter().enumerate().any(|(index, level)| {
+        level.min_distance.is_finite()
+            && levels[..index]
+                .iter()
+                .any(|previous| previous.min_distance == level.min_distance)
+    }) {
+        return None;
+    }
     let mut chosen = None;
     for level in levels {
         if distance >= level.min_distance {
@@ -508,6 +541,34 @@ mod tests {
             triangle_count: 1,
         }];
         assert!(LodModel::new("negative", negative).is_none());
+    }
+
+    #[test]
+    fn duplicate_lod_thresholds_are_rejected_everywhere() {
+        let duplicate_thresholds = vec![
+            LodLevel {
+                min_distance: 15.0,
+                mesh_ref: "mid-a".into(),
+                triangle_count: 5,
+            },
+            LodLevel {
+                min_distance: 0.0,
+                mesh_ref: "near".into(),
+                triangle_count: 10,
+            },
+            LodLevel {
+                min_distance: 15.0,
+                mesh_ref: "mid-b".into(),
+                triangle_count: 3,
+            },
+        ];
+
+        assert!(LodModel::new("duplicate", duplicate_thresholds.clone()).is_none());
+        assert!(select_lod(&duplicate_thresholds, 15.0).is_none());
+        assert!(serde_json::from_str::<LodModel>(
+            r#"{"model_id":"duplicate","levels":[{"min_distance":0.0,"mesh_ref":"near","triangle_count":10},{"min_distance":15.0,"mesh_ref":"mid-a","triangle_count":5},{"min_distance":15.0,"mesh_ref":"mid-b","triangle_count":3}]}"#
+        )
+        .is_err());
     }
 
     #[test]

@@ -240,7 +240,7 @@ impl BindingProfile {
         if !self
             .bindings
             .iter()
-            .any(|b| b.action == action && b.input == input)
+            .any(|b| b.action == action && b.input == input && b.device_id.is_none())
         {
             self.bindings.push(Binding {
                 action: action.to_string(),
@@ -470,6 +470,38 @@ mod tests {
         assert!(!map.action_triggered("jump", &event(Some("pad-2"))));
         assert!(map.action_triggered("jump", &event(Some("pad-1"))));
         assert!(!map.action_triggered("jump", &event(None)));
+    }
+
+    #[test]
+    fn add_binding_preserves_unrestricted_binding_alongside_scoped_binding() {
+        let mut map = InputMap::default();
+        {
+            let profile = map.active_mut();
+            profile.bindings = vec![Binding {
+                action: "jump".into(),
+                input: InputCode::GamepadButton("A".into()),
+                device_id: Some("pad-1".into()),
+            }];
+
+            profile.add_binding("jump", InputCode::GamepadButton("A".into()));
+            assert_eq!(profile.bindings_for("jump").len(), 2);
+            assert!(profile
+                .bindings_for("jump")
+                .iter()
+                .any(|binding| binding.device_id.is_none()));
+        }
+
+        let event = InputEvent {
+            code: InputCode::GamepadButton("A".into()),
+            device_id: Some("pad-2".into()),
+            pressed: true,
+            value: 1.0,
+        };
+        assert!(map.action_triggered("jump", &event));
+
+        let profile = map.active_mut();
+        profile.add_binding("jump", InputCode::GamepadButton("A".into()));
+        assert_eq!(profile.bindings_for("jump").len(), 2);
     }
 
     #[test]

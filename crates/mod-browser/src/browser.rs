@@ -602,9 +602,12 @@ impl ModBrowserState {
     }
 
     /// Enable a native mod after the user explicitly confirmed the
-    /// trust warning. Returns false if the mod does not exist or is
-    /// not native.
+    /// trust warning. Returns false if no matching confirmation is
+    /// pending, or if the mod does not exist or is not native.
     pub fn confirm_enable_native(&mut self, name: &str) -> bool {
+        if self.pending_native_confirm.as_deref() != Some(name) {
+            return false;
+        }
         let is_native = self
             .registry
             .entries
@@ -616,9 +619,7 @@ impl ModBrowserState {
             return false;
         }
         self.registry.set_enabled(name, true);
-        if self.pending_native_confirm.as_deref() == Some(name) {
-            self.pending_native_confirm = None;
-        }
+        self.pending_native_confirm = None;
         true
     }
 
@@ -1113,6 +1114,12 @@ mod tests {
         browser.install("cool", false).unwrap();
         // Installed native mods start DISABLED (never auto-run).
         assert!(browser.registry.enabled_native().is_empty());
+        assert!(
+            !browser.confirm_enable_native("Cool DLL"),
+            "a native mod cannot be confirmed before its warning was requested"
+        );
+        assert!(browser.registry.enabled_native().is_empty());
+        assert!(browser.pending_native_confirm.is_none());
         let listing = browser
             .listings()
             .into_iter()

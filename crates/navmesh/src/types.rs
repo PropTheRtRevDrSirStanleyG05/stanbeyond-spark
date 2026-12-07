@@ -20,6 +20,12 @@ impl Vec2 {
         ((self.x - other.x).powi(2) + (self.z - other.z).powi(2)).sqrt()
     }
 
+    fn distance_squared_f64(self, other: Vec2) -> f64 {
+        let dx = f64::from(self.x) - f64::from(other.x);
+        let dz = f64::from(self.z) - f64::from(other.z);
+        dx * dx + dz * dz
+    }
+
     pub fn sub(self, other: Vec2) -> Vec2 {
         Vec2::new(self.x - other.x, self.z - other.z)
     }
@@ -302,6 +308,42 @@ impl NavMesh {
                 }
             }
         }
+        let mut edge_owners: HashMap<(u32, u32), (usize, Option<usize>)> = HashMap::new();
+        for (triangle_index, triangle) in self.triangles.iter().enumerate() {
+            for [a, b] in [
+                [triangle.verts[0], triangle.verts[1]],
+                [triangle.verts[1], triangle.verts[2]],
+                [triangle.verts[2], triangle.verts[0]],
+            ] {
+                let edge = if a <= b { (a, b) } else { (b, a) };
+                if let Some(owners) = edge_owners.get_mut(&edge) {
+                    if owners.0 == triangle_index || owners.1 == Some(triangle_index) {
+                        return Err(NavmeshError::InvalidMesh(
+                            "triangle repeats an edge".into(),
+                        ));
+                    }
+                    if owners.1.is_some() {
+                        return Err(NavmeshError::InvalidMesh(
+                            "more than two triangles share an edge".into(),
+                        ));
+                    }
+                    owners.1 = Some(triangle_index);
+                } else {
+                    edge_owners.insert(edge, (triangle_index, None));
+                }
+            }
+        }
+        for &(first, second) in edge_owners.values() {
+            if let Some(second) = second {
+                if !self.neighbours[first].contains(&second)
+                    || !self.neighbours[second].contains(&first)
+                {
+                    return Err(NavmeshError::InvalidMesh(
+                        "shared triangle edges must have reciprocal neighbour links".into(),
+                    ));
+                }
+            }
+        }
         if self.inflated_obstacles.iter().any(|r| !r.is_finite()) {
             return Err(NavmeshError::InvalidMesh(
                 "inflated obstacles must have finite bounds".into(),
@@ -346,9 +388,8 @@ impl NavMesh {
             .enumerate()
             .min_by(|(_, a), (_, b)| {
                 a.centroid
-                    .distance(p)
-                    .partial_cmp(&b.centroid.distance(p))
-                    .unwrap_or(Ordering::Equal)
+                    .distance_squared_f64(p)
+                    .total_cmp(&b.centroid.distance_squared_f64(p))
             })
             .map(|(i, _)| i)
     }
@@ -389,7 +430,7 @@ impl NavMesh {
         let goal_tri = self
             .triangle_containing(goal)
             .ok_or(NavmeshError::GoalUnreachable { goal })?;
-        if path_start.distance(goal) < 1e-6 {
+        if path_start == goal {
             return Ok(vec![path_start]);
         }
 
@@ -593,6 +634,18 @@ mod tests {
     }
 
     #[test]
+    fn nearby_distinct_endpoints_keep_requested_goal() {
+        let mesh = open_mesh();
+        let start = Vec2::new(1.0, 1.0);
+        let goal = Vec2::new(1.0000005, 1.0);
+
+        let path = mesh.find_path(start, goal).unwrap();
+
+        assert_eq!(path.first(), Some(&start));
+        assert_eq!(path.last(), Some(&goal), "path: {path:?}");
+    }
+
+    #[test]
     fn path_routes_around_a_blocking_obstacle() {
         // A wall across the middle, with a gap on the left side only.
         let mesh = crate::NavmeshBuilder::new(Rect::new(0.0, 0.0, 10.0, 10.0))
@@ -756,6 +809,26 @@ mod tests {
     }
 
     #[test]
+    fn omitted_shared_edge_adjacency_is_rejected() {
+        let mut mesh = open_mesh();
+        let (a, b) = mesh
+            .neighbours
+            .iter()
+            .enumerate()
+            .find_map(|(a, neighbours)| neighbours.first().map(|&b| (a, b)))
+            .expect("open mesh has adjacent triangles");
+        mesh.neighbours[a].retain(|&index| index != b);
+        mesh.neighbours[b].retain(|&index| index != a);
+
+        assert!(matches!(
+            mesh.validate(),
+            Err(NavmeshError::InvalidMesh(_))
+        ));
+        let serialized = serde_json::to_value(&mesh).unwrap();
+        assert!(serde_json::from_value::<NavMesh>(serialized).is_err());
+    }
+
+    #[test]
     fn non_finite_path_endpoints_are_rejected() {
         let mesh = open_mesh();
         assert!(matches!(
@@ -767,6 +840,32 @@ mod tests {
             None
         );
         assert_eq!(mesh.nearest_triangle(Vec2::new(f32::NAN, 1.0)), None);
+    }
+
+    #[test]
+    fn nearest_triangle_ranks_extreme_finite_distances_without_overflow() {
+        let triangle = |centroid| Triangle {
+            verts: [0, 0, 0],
+            centroid,
+            area: AreaKind::Walkable,
+        };
+        let mesh = NavMesh {
+            vertices: Vec::new(),
+            triangles: vec![
+                triangle(Vec2::new(-f32::MAX, 0.0)),
+                triangle(Vec2::new(0.0, 0.0)),
+            ],
+            neighbours: vec![Vec::new(), Vec::new()],
+            inflated_obstacles: Vec::new(),
+            bounds: Rect::new(0.0, 0.0, 1.0, 1.0),
+            agent_radius: 0.5,
+        };
+
+        assert_eq!(
+            mesh.nearest_triangle(Vec2::new(f32::MAX, 0.0)),
+            Some(1),
+            "the origin triangle is closer than the triangle at negative f32::MAX"
+        );
     }
 
     #[test]

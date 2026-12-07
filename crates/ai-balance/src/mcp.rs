@@ -185,9 +185,10 @@ impl<'a, R: BalanceRunDriver, A: SuggestionApplier> BalanceTools<'a, R, A> {
             })?;
         for suggestion in &mut report.suggestions {
             if suggestion.kind == TweakKind::Health {
-                suggestion.expected_health = self
-                    .applier
-                    .capture_expected_health(&suggestion.target_id)?;
+                // Use the health captured before playtesting as the
+                // compare-and-set baseline. Re-reading here would let
+                // a concurrent run-time health change be overwritten.
+                suggestion.expected_health = Some(current.health);
             }
         }
         serde_json::to_value(&report).map_err(|e| e.to_string())
@@ -380,6 +381,64 @@ mod tests {
             "health baseline must be the scene health"
         );
         assert!(suggestions[0]["expected_mass_kg"].is_null());
+    }
+
+    struct MutatingRunDriver {
+        state: mcp_server::SharedState,
+        inner: ScriptedRunDriver,
+    }
+
+    impl BalanceRunDriver for MutatingRunDriver {
+        fn run_once(&self, seed: u64) -> Result<crate::suggest::RunMetrics, String> {
+            if seed == 1 {
+                mcp_call(
+                    &self.state,
+                    "set_property",
+                    json!({"id": "obj-goblin", "property": "enemy.health", "value": 50.0}),
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            self.inner.run_once(seed)
+        }
+    }
+
+    #[test]
+    fn health_change_during_run_makes_suggestion_stale_and_preserves_it() {
+        let cfg = both_on_cfg();
+        let state = goblin_state();
+        let runs = MutatingRunDriver {
+            state: state.clone(),
+            inner: ScriptedRunDriver::hard(),
+        };
+        let applier = McpApplier::new(state.clone());
+        let tools = BalanceTools::new(&cfg, BalanceConfig::default(), &runs, &applier);
+
+        let out = tools
+            .call(RUN_TOOL_NAME, &json!({"target_id": "obj-goblin"}))
+            .expect("balance pass must complete");
+        let health = &out["suggestions"][0];
+        assert_eq!(health["kind"].as_str(), Some("health"));
+        assert_eq!(health["expected_health"].as_f64(), Some(40.0));
+
+        let err = tools
+            .call(
+                APPLY_TOOL_NAME,
+                &json!({
+                    "target_id": "obj-goblin",
+                    "kind": "health",
+                    "before": health["before"],
+                    "after": health["after"],
+                    "expected_health": health["expected_health"],
+                    "accepted": true
+                }),
+            )
+            .unwrap_err();
+        assert!(err.contains("stale"), "got: {err}");
+        let scene = mcp_call(&state, "read_scene", json!({})).unwrap();
+        assert_eq!(
+            scene["scene"]["objects"][0]["enemy"]["health"].as_f64(),
+            Some(50.0)
+        );
     }
 
     #[test]

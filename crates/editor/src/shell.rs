@@ -2153,7 +2153,8 @@ impl EditorView {
                 };
                 cx.notify();
             });
-        });
+        })
+        .detach();
     }
 
     fn toggle_visible(&mut self) {

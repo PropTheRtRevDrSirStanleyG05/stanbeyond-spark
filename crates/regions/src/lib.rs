@@ -87,15 +87,42 @@ impl Bounds {
 /// loads its own chunks only — children load separately, so the editor
 /// can show a parent without its children.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "RegionRaw")]
 pub struct Region {
     pub name: String,
-    pub chunks: BTreeSet<ChunkId>,
+    chunks: BTreeSet<ChunkId>,
     /// Bounds rect enclosing `chunks` (None for an empty region).
-    pub bounds: Option<Bounds>,
+    bounds: Option<Bounds>,
     /// Child region names (nesting).
     pub children: Vec<String>,
     /// Parent region name, if this region is nested inside another.
     pub parent: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RegionRaw {
+    name: String,
+    chunks: BTreeSet<ChunkId>,
+    #[serde(default)]
+    bounds: Option<Bounds>,
+    #[serde(default)]
+    children: Vec<String>,
+    #[serde(default)]
+    parent: Option<String>,
+}
+
+impl From<RegionRaw> for Region {
+    fn from(raw: RegionRaw) -> Self {
+        let _serialized_bounds = raw.bounds;
+        let bounds = Bounds::from_chunks(&raw.chunks);
+        Self {
+            name: raw.name,
+            chunks: raw.chunks,
+            bounds,
+            children: raw.children,
+            parent: raw.parent,
+        }
+    }
 }
 
 impl Region {
@@ -117,6 +144,35 @@ impl Region {
 
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
+    }
+
+    pub fn chunks(&self) -> &BTreeSet<ChunkId> {
+        &self.chunks
+    }
+
+    pub fn bounds(&self) -> Option<Bounds> {
+        self.bounds
+    }
+
+    pub fn replace_chunks(&mut self, chunks: BTreeSet<ChunkId>) {
+        self.bounds = Bounds::from_chunks(&chunks);
+        self.chunks = chunks;
+    }
+
+    pub fn insert_chunk(&mut self, chunk: ChunkId) -> bool {
+        let inserted = self.chunks.insert(chunk);
+        if inserted {
+            self.bounds = Bounds::from_chunks(&self.chunks);
+        }
+        inserted
+    }
+
+    pub fn remove_chunk(&mut self, chunk: &ChunkId) -> bool {
+        let removed = self.chunks.remove(chunk);
+        if removed {
+            self.bounds = Bounds::from_chunks(&self.chunks);
+        }
+        removed
     }
 
     pub fn contains(&self, chunk: &ChunkId) -> bool {
@@ -456,7 +512,7 @@ mod tests {
         );
         assert_eq!(region.chunk_count(), 6); // 3 cols (x -2..0) x 2 rows (z 1..2)
         assert_eq!(
-            region.bounds,
+            region.bounds(),
             Some(Bounds {
                 min_x: -2,
                 min_z: 1,
@@ -466,7 +522,44 @@ mod tests {
         );
         assert!(region.contains(&ChunkId::new(-2, 2)));
         assert!(!region.contains(&ChunkId::new(1, 1)));
-        assert_eq!(region.bounds.unwrap().chunk_count(), Some(6));
+        assert_eq!(region.bounds().unwrap().chunk_count(), Some(6));
+    }
+
+    #[test]
+    fn region_bounds_follow_chunk_mutations_and_deserialization() {
+        let original = ChunkId::new(0, 0);
+        let replacement = ChunkId::new(10, 7);
+        let extra = ChunkId::new(-2, 3);
+        let mut region = Region::new("Mutable", [original].into_iter().collect());
+
+        region.replace_chunks([replacement].into_iter().collect());
+        assert_eq!(
+            region.bounds(),
+            Some(Bounds {
+                min_x: 10,
+                min_z: 7,
+                max_x: 10,
+                max_z: 7,
+            })
+        );
+        assert!(region.insert_chunk(extra));
+        assert_eq!(region.bounds(), Bounds::from_chunks(region.chunks()));
+        assert!(region.remove_chunk(&replacement));
+        assert_eq!(region.bounds(), Bounds::from_chunks(region.chunks()));
+        region.replace_chunks(BTreeSet::new());
+        assert_eq!(region.bounds(), None);
+
+        let mut serialized =
+            serde_json::to_value(Region::new("Loaded", [replacement].into_iter().collect()))
+                .unwrap();
+        serialized["bounds"] = serde_json::json!({
+            "min_x": 0,
+            "min_z": 0,
+            "max_x": 0,
+            "max_z": 0
+        });
+        let loaded: Region = serde_json::from_value(serialized).unwrap();
+        assert_eq!(loaded.bounds(), Bounds::from_chunks(loaded.chunks()));
     }
 
     #[test]
@@ -587,7 +680,10 @@ mod tests {
         let mut loader = loader_for(&all_chunks());
         load_region(&mut sched, &mut loader, &manager, "Mutable", (320.0, 320.0)).unwrap();
         assert!(sched.is_loaded(&original));
-        manager.get_mut("Mutable").unwrap().chunks = [replacement].into_iter().collect();
+        manager
+            .get_mut("Mutable")
+            .unwrap()
+            .replace_chunks([replacement].into_iter().collect());
         unload_region(&mut sched, &mut loader, &manager, "Mutable", (320.0, 320.0)).unwrap();
         assert!(!sched.is_loaded(&original), "old request must be released");
         assert!(!sched.is_loaded(&replacement));
@@ -640,7 +736,10 @@ mod tests {
         let mut sched = StreamingScheduler::new(64.0, 0, 0, Duration::from_millis(100));
         let mut loader = loader_for(&all_chunks());
         load_region(&mut sched, &mut loader, &manager, "Mutable", (320.0, 320.0)).unwrap();
-        manager.get_mut("Mutable").unwrap().chunks = [second].into_iter().collect();
+        manager
+            .get_mut("Mutable")
+            .unwrap()
+            .replace_chunks([second].into_iter().collect());
         load_region(&mut sched, &mut loader, &manager, "Mutable", (320.0, 320.0)).unwrap();
         unload_region(&mut sched, &mut loader, &manager, "Mutable", (320.0, 320.0)).unwrap();
         unload_region(&mut sched, &mut loader, &manager, "Mutable", (320.0, 320.0)).unwrap();

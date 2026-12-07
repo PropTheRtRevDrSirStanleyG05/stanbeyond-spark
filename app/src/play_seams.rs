@@ -754,7 +754,7 @@ pub fn tick_play_seams(
             };
             let inside = region.contains(&player_chunk);
             let near = region
-                .chunks
+                .chunks()
                 .iter()
                 .any(|chunk| chunk.chebyshev_distance(&player_chunk) <= 2);
             if inside && !state.loaded_regions.contains(&name) {

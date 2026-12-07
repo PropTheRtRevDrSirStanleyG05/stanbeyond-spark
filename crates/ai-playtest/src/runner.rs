@@ -111,6 +111,10 @@ impl<'a, D: PlayDriver> PlaytestRunner<'a, D> {
         let mut deaths = 0u32;
         let mut damage = 0.0f32;
         let mut initial_dist: Option<f32> = None;
+        // PlayStats belong to the live play session and are cumulative
+        // across runs. Treat the first snapshot as this run's baseline.
+        let mut counter_baseline: Option<(u32, f32)> = None;
+        let mut final_step_counters_pending = false;
         // Seeded movement policy: seed 0 is the exact legacy policy
         // (step = move_step, patrol +x); any other seed jitters the
         // step by ±20% and may flip the no-objective patrol
@@ -129,8 +133,10 @@ impl<'a, D: PlayDriver> PlaytestRunner<'a, D> {
         for _ in 0..self.config.max_ticks {
             let snap = self.driver.snapshot().map_err(PlaytestError::Driver)?;
             ticks_run += 1;
-            deaths = snap.deaths;
-            damage = snap.damage_taken;
+            let baseline = *counter_baseline.get_or_insert((snap.deaths, snap.damage_taken));
+            deaths = snap.deaths.saturating_sub(baseline.0);
+            damage = (snap.damage_taken - baseline.1).max(0.0);
+            final_step_counters_pending = false;
 
             // Objective progress = 1 - (current distance / initial distance).
             let progress = match (snap.player_pos, snap.objective_pos) {
@@ -186,9 +192,19 @@ impl<'a, D: PlayDriver> PlaytestRunner<'a, D> {
             match self.driver.step(1) {
                 Ok(info) => {
                     live_physics = info.live_physics;
+                    final_step_counters_pending = true;
                 }
                 Err(_) => break,
             }
+        }
+
+        // The last successful step has no following loop iteration to
+        // observe its cumulative counters when the tick cap is reached.
+        if final_step_counters_pending {
+            let snap = self.driver.snapshot().map_err(PlaytestError::Driver)?;
+            let baseline = *counter_baseline.get_or_insert((snap.deaths, snap.damage_taken));
+            deaths = snap.deaths.saturating_sub(baseline.0);
+            damage = (snap.damage_taken - baseline.1).max(0.0);
         }
 
         let summary = RunSummary {
@@ -360,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn report_uses_cumulative_driver_counters() {
+    fn report_uses_per_run_driver_counter_deltas() {
         let cfg = AiAssist {
             ai_enabled: true,
             playtest_enabled: true,
@@ -369,12 +385,14 @@ mod tests {
             ..AiAssist::default()
         };
         let mut script = frozen_script(3, [1.0, 0.0, 0.0]);
-        script[0].deaths = 0;
-        script[0].damage_taken = 0.0;
-        script[1].deaths = 1;
-        script[1].damage_taken = 2.5;
-        script[2].deaths = 2;
-        script[2].damage_taken = 7.5;
+        // Counters already contain earlier play-session activity at
+        // the first snapshot; only increases during this run count.
+        script[0].deaths = 8;
+        script[0].damage_taken = 100.0;
+        script[1].deaths = 9;
+        script[1].damage_taken = 102.5;
+        script[2].deaths = 10;
+        script[2].damage_taken = 107.5;
         let driver = ScriptedDriver::new(script);
 
         let report = runner_for(&cfg, &driver).run(None).unwrap();
@@ -386,6 +404,70 @@ mod tests {
             "{}",
             report.summary
         );
+    }
+
+    #[test]
+    fn report_includes_counters_changed_by_final_successful_step() {
+        use crate::driver::{DriverSnapshot, StepInfo};
+        use crate::observe::DifficultyVerdict;
+        use std::sync::Mutex;
+
+        struct FinalStepDriver {
+            snapshot: Mutex<DriverSnapshot>,
+        }
+
+        impl PlayDriver for FinalStepDriver {
+            fn snapshot(&self) -> Result<DriverSnapshot, String> {
+                Ok(self.snapshot.lock().unwrap().clone())
+            }
+
+            fn step(&self, steps: u64) -> Result<StepInfo, String> {
+                let mut snapshot = self.snapshot.lock().unwrap();
+                snapshot.tick += steps;
+                snapshot.deaths += 1;
+                snapshot.damage_taken += 2.5;
+                Ok(StepInfo {
+                    tick: snapshot.tick,
+                    live_physics: true,
+                })
+            }
+
+            fn move_player(&self, _target: [f32; 3]) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn player_id(&self) -> Option<String> {
+                None
+            }
+
+            fn errors(&self) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+        }
+
+        let cfg = AiAssist {
+            ai_enabled: true,
+            playtest_enabled: true,
+            max_ticks: 1,
+            ..AiAssist::default()
+        };
+        let driver = FinalStepDriver {
+            snapshot: Mutex::new(DriverSnapshot {
+                tick: 0,
+                player_pos: Some([0.0, 0.0, 0.0]),
+                deaths: 8,
+                damage_taken: 100.0,
+                objective_pos: None,
+                object_count: 1,
+                live_physics: true,
+            }),
+        };
+
+        let report = PlaytestRunner::new(&cfg, &driver).run(None).unwrap();
+
+        assert_eq!(report.deaths, 1);
+        assert_eq!(report.damage_taken, 2.5);
+        assert_eq!(report.difficulty, DifficultyVerdict::TooHard);
     }
 
     #[test]

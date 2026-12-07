@@ -41,7 +41,7 @@
 use crate::doc::{CollabDoc, OpOutcome};
 use crate::op::{validate_op, Op, OpKind};
 use crate::presence::{PeerPresence, PresenceList};
-use crate::wire::{split_snapshot, CollabMessage, MAX_SNAPSHOT_BYTES};
+use crate::wire::{split_snapshot, CollabMessage, MAX_SNAPSHOT_BYTES, SNAPSHOT_CHUNK_CHARS};
 use engine_core::Project;
 use netcode::session::SessionAuth;
 use netcode::transport::UdpTransport;
@@ -159,6 +159,7 @@ struct IncomingSnapshot {
     transfer_id: u64,
     total: u32,
     total_bytes: usize,
+    buffered_bytes: usize,
     chunks: HashMap<u32, String>,
 }
 
@@ -189,6 +190,9 @@ pub struct CollabSession {
     snapshot_transfer_id: u64,
     /// Snapshot chunks received so far (joiner only).
     snapshot_incoming: Option<IncomingSnapshot>,
+    /// Last successfully assembled transfer, retained to ack duplicate
+    /// chunks even after its offer has been created or accepted.
+    completed_snapshot: Option<(u64, u32)>,
     /// Ops this session sent and is waiting for an `OpAck` for,
     /// keyed by `(origin, seq)`. Retried by [`pump`](Self::pump)
     /// until acked or the retry cap.
@@ -240,6 +244,7 @@ impl CollabSession {
             last_error: None,
             snapshot_transfer_id,
             snapshot_incoming: None,
+            completed_snapshot: None,
             pending_ops: HashMap::new(),
             pending_snapshot: None,
             test_drop_next_ops: 0,
@@ -572,6 +577,7 @@ impl CollabSession {
         self.peer = None;
         self.pending_join = None;
         self.pending_host_name = None;
+        self.completed_snapshot = None;
         self.buffered_ops.clear();
         self.pending_ops.clear();
         self.pending_snapshot = None;
@@ -874,15 +880,36 @@ impl CollabSession {
                     self.stats.messages_rejected += 1;
                     return;
                 }
+                // `split_snapshot` targets byte offsets and can back up
+                // by up to three bytes to preserve a UTF-8 boundary. A
+                // non-final chunk can therefore be as short as 697 bytes.
+                let min_full_chunk_bytes = SNAPSHOT_CHUNK_CHARS - 3;
+                let max_chunks_for_size =
+                    (total_bytes + min_full_chunk_bytes - 1) / min_full_chunk_bytes;
+                if total_bytes == 0 || total_chunks as usize > max_chunks_for_size {
+                    self.stats.messages_rejected += 1;
+                    self.last_error = Some(
+                        "snapshot chunk count is inconsistent with its declared byte count"
+                            .to_string(),
+                    );
+                    return;
+                }
                 let fresh = match &self.snapshot_incoming {
                     Some(incoming) => incoming.transfer_id != transfer_id,
                     None => true,
                 };
                 if fresh {
+                    if self
+                        .completed_snapshot
+                        .is_some_and(|(completed_id, _)| completed_id != transfer_id)
+                    {
+                        self.completed_snapshot = None;
+                    }
                     self.snapshot_incoming = Some(IncomingSnapshot {
                         transfer_id,
                         total: total_chunks,
                         total_bytes,
+                        buffered_bytes: 0,
                         chunks: HashMap::new(),
                     });
                 }
@@ -897,7 +924,14 @@ impl CollabSession {
                     return;
                 }
                 if self.pending_join.is_some() {
+                    if self.completed_snapshot == Some((transfer_id, total)) && index < total {
+                        self.send_message(&CollabMessage::ChunkAck { transfer_id, index });
+                    }
                     return; // Already have an offer.
+                }
+                if self.completed_snapshot == Some((transfer_id, total)) && index < total {
+                    self.send_message(&CollabMessage::ChunkAck { transfer_id, index });
+                    return;
                 }
                 let Some(incoming) = &mut self.snapshot_incoming else {
                     return; // Chunk without a start: ignore.
@@ -909,21 +943,39 @@ impl CollabSession {
                     self.stats.messages_rejected += 1;
                     return;
                 }
-                let buffered_bytes: usize = incoming
-                    .chunks
-                    .iter()
-                    .filter(|(chunk_index, _)| **chunk_index != index)
-                    .map(|(_, chunk)| chunk.len())
-                    .sum();
-                if chunk.len() > incoming.total_bytes.saturating_sub(buffered_bytes) {
+                if chunk.is_empty() {
+                    self.stats.messages_rejected += 1;
+                    self.last_error = Some("snapshot contains an empty chunk".to_string());
+                    self.snapshot_incoming = None;
+                    return;
+                }
+                let previous_chunk_bytes =
+                    incoming.chunks.get(&index).map(String::len).unwrap_or(0);
+                let buffered_bytes = incoming.buffered_bytes.saturating_sub(previous_chunk_bytes);
+                let Some(next_buffered_bytes) = buffered_bytes.checked_add(chunk.len()) else {
+                    self.stats.messages_rejected += 1;
+                    self.last_error =
+                        Some("snapshot chunks exceed declared byte count".to_string());
+                    self.snapshot_incoming = None;
+                    return;
+                };
+                if next_buffered_bytes > incoming.total_bytes {
                     self.stats.messages_rejected += 1;
                     self.last_error =
                         Some("snapshot chunks exceed declared byte count".to_string());
                     self.snapshot_incoming = None;
                     return;
                 }
+                incoming.buffered_bytes = next_buffered_bytes;
                 incoming.chunks.insert(index, chunk);
                 let complete = incoming.chunks.len() as u32 == incoming.total;
+                if complete && incoming.buffered_bytes != incoming.total_bytes {
+                    self.stats.messages_rejected += 1;
+                    self.last_error =
+                        Some("snapshot chunks do not match declared byte count".to_string());
+                    self.snapshot_incoming = None;
+                    return;
+                }
                 // The borrow of `incoming` ends here (its last use
                 // is the line above), so sending the ack — which
                 // needs `&mut self` — may follow.
@@ -941,6 +993,7 @@ impl CollabSession {
                         Ok(project) => {
                             let object_count =
                                 project.scenes.first().map(|s| s.objects.len()).unwrap_or(0);
+                            self.completed_snapshot = Some((incoming.transfer_id, incoming.total));
                             self.pending_join = Some(PendingJoin {
                                 host_name: self.pending_host_name.take().unwrap_or_default(),
                                 project_name: project.name.clone(),
@@ -1027,10 +1080,16 @@ impl CollabSession {
                     return;
                 }
                 if let Some(pending) = &mut self.pending_snapshot {
-                    if pending.transfer_id == transfer_id && pending.acked.insert(index) {
-                        self.stats.snapshot_chunks_acked += 1;
-                        if pending.acked.len() == pending.chunks.len() {
-                            self.pending_snapshot = None;
+                    if pending.transfer_id == transfer_id {
+                        if index as usize >= pending.chunks.len() {
+                            self.stats.messages_rejected += 1;
+                            return;
+                        }
+                        if pending.acked.insert(index) {
+                            self.stats.snapshot_chunks_acked += 1;
+                            if pending.acked.len() == pending.chunks.len() {
+                                self.pending_snapshot = None;
+                            }
                         }
                     }
                 }
@@ -1073,7 +1132,28 @@ impl CollabSession {
                     self.presence.remove(&format!("{from}"));
                     self.peer_ready = false;
                     self.connected = false;
-                    self.peer = None;
+                    self.pending_join = None;
+                    self.pending_host_name = None;
+                    self.buffered_ops.clear();
+                    self.pending_ops.clear();
+                    self.pending_snapshot = None;
+                    self.snapshot_incoming = None;
+                    self.completed_snapshot = None;
+                    if self.role == Role::Host {
+                        // A connected UDP socket filters out every sender
+                        // except the departed peer. Rebind it before making
+                        // this host available for another joiner.
+                        match self.transport.disconnect() {
+                            Ok(()) => self.peer = None,
+                            Err(error) => {
+                                self.last_error = Some(format!(
+                                    "could not release collaboration peer after Bye: {error}"
+                                ));
+                            }
+                        }
+                    } else {
+                        self.peer = None;
+                    }
                 }
             }
         }
@@ -1136,6 +1216,121 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn snapshot_receiver_rejects_impossible_chunk_counts_and_empty_chunks() {
+        let host = CollabSession::host(
+            CollabDoc::example(suggest_peer_id("alice")),
+            "Alice",
+            "127.0.0.1:0",
+        )
+        .unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let mut join = CollabSession::join(
+            CollabDoc::new(Project::new("My Own Game"), suggest_peer_id("bob")),
+            "Bob",
+            host_addr,
+        )
+        .unwrap();
+
+        join.handle_message(
+            CollabMessage::SnapshotStart {
+                transfer_id: 1,
+                total_chunks: u32::MAX,
+                total_bytes: 0,
+            },
+            host_addr,
+        );
+        assert!(join.snapshot_incoming.is_none());
+        assert_eq!(join.stats().messages_rejected, 1);
+
+        join.handle_message(
+            CollabMessage::SnapshotStart {
+                transfer_id: 2,
+                total_chunks: 1,
+                total_bytes: 1,
+            },
+            host_addr,
+        );
+        assert!(join.snapshot_incoming.is_some());
+        join.handle_message(
+            CollabMessage::SnapshotChunk {
+                transfer_id: 2,
+                index: 0,
+                total: 1,
+                chunk: String::new(),
+            },
+            host_addr,
+        );
+        assert!(join.snapshot_incoming.is_none());
+        assert_eq!(join.stats().messages_rejected, 2);
+    }
+
+    #[test]
+    fn snapshot_receiver_accepts_unicode_chunks_emitted_by_splitter() {
+        let empty_project_json = Project::new("").to_json().unwrap();
+        let name_value_start =
+            empty_project_json.find("\"name\": \"\"").unwrap() + "\"name\": \"".len();
+        let boundary = (name_value_start + 2 + SNAPSHOT_CHUNK_CHARS - 1) / SNAPSHOT_CHUNK_CHARS
+            * SNAPSHOT_CHUNK_CHARS;
+        let name_prefix_bytes = boundary - 2 - name_value_start;
+        let minimum_json_bytes = empty_project_json.len() + 2 * (name_prefix_bytes + "😀".len());
+        let target_chunks =
+            (minimum_json_bytes + SNAPSHOT_CHUNK_CHARS - 1) / SNAPSHOT_CHUNK_CHARS + 1;
+        let target_json_bytes = target_chunks * SNAPSHOT_CHUNK_CHARS - empty_project_json.len() % 2;
+        let name_bytes = (target_json_bytes - empty_project_json.len()) / 2;
+        assert!(name_bytes >= name_prefix_bytes + "😀".len());
+        let name = format!(
+            "{}😀{}",
+            "a".repeat(name_prefix_bytes),
+            "a".repeat(name_bytes - name_prefix_bytes - "😀".len())
+        );
+        let project = Project::new(&name);
+        let project_json = project.to_json().unwrap();
+        assert_eq!(project_json.len(), target_json_bytes);
+
+        let chunks = split_snapshot(&project_json);
+        let old_byte_ceiling =
+            (project_json.len() + SNAPSHOT_CHUNK_CHARS - 1) / SNAPSHOT_CHUNK_CHARS;
+        assert!(chunks.len() > old_byte_ceiling);
+
+        let host = CollabSession::host(
+            CollabDoc::example(suggest_peer_id("alice")),
+            "Alice",
+            "127.0.0.1:0",
+        )
+        .unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let mut join = CollabSession::join(
+            CollabDoc::new(Project::new("My Own Game"), suggest_peer_id("bob")),
+            "Bob",
+            host_addr,
+        )
+        .unwrap();
+
+        let total_chunks = chunks.len() as u32;
+        join.handle_message(
+            CollabMessage::SnapshotStart {
+                transfer_id: 3,
+                total_chunks,
+                total_bytes: project_json.len(),
+            },
+            host_addr,
+        );
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            join.handle_message(
+                CollabMessage::SnapshotChunk {
+                    transfer_id: 3,
+                    index: index as u32,
+                    total: total_chunks,
+                    chunk,
+                },
+                host_addr,
+            );
+        }
+        let offer = join.pending_join().expect("valid snapshot was rejected");
+        assert_eq!(offer.project.name, name);
     }
 
     #[test]
@@ -1593,6 +1788,93 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_chunk_ack_cannot_complete_snapshot_transfer() {
+        let mut host = CollabSession::host(
+            CollabDoc::example(suggest_peer_id("alice")),
+            "Alice",
+            "127.0.0.1:0",
+        )
+        .unwrap();
+        let peer: std::net::SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        host.peer = Some(peer);
+        host.pending_snapshot = Some(PendingSnapshot {
+            transfer_id: 7,
+            total_bytes: 2,
+            chunks: vec!["a".into(), "b".into()],
+            acked: HashSet::new(),
+            attempts: 1,
+            last_sent: Instant::now(),
+        });
+
+        host.handle_message(
+            CollabMessage::ChunkAck {
+                transfer_id: 7,
+                index: 0,
+            },
+            peer,
+        );
+        host.handle_message(
+            CollabMessage::ChunkAck {
+                transfer_id: 7,
+                index: 99,
+            },
+            peer,
+        );
+
+        assert_eq!(host.stats().snapshot_chunks_acked, 1);
+        assert_eq!(host.unacked_snapshot_chunk_count(), 1);
+        assert_eq!(host.stats().messages_rejected, 1);
+    }
+
+    #[test]
+    fn duplicate_chunk_after_offer_completion_is_acknowledged() {
+        let long_name = "A".repeat(SNAPSHOT_CHUNK_CHARS - 100);
+        let mut host = CollabSession::host(
+            CollabDoc::new(Project::new(&long_name), suggest_peer_id("alice")),
+            "Alice",
+            "127.0.0.1:0",
+        )
+        .unwrap();
+        let project_json = host.doc.snapshot_json().unwrap();
+        let chunks = split_snapshot(&project_json);
+        assert!(chunks.len() > 1, "fixture must span multiple chunks");
+        let transfer_id = host.snapshot_transfer_id;
+        let total = chunks.len() as u32;
+        let host_addr = host.local_addr().unwrap();
+        let mut join = CollabSession::join(
+            CollabDoc::new(Project::new("My Own Game"), suggest_peer_id("bob")),
+            "Bob",
+            host_addr,
+        )
+        .unwrap();
+        handshake(&mut host, &mut join);
+        assert!(join.pending_join().is_some());
+
+        // Simulate a host retry after the original chunk ack was lost.
+        host.pending_snapshot = Some(PendingSnapshot {
+            transfer_id,
+            total_bytes: project_json.len(),
+            chunks: chunks.clone(),
+            acked: HashSet::new(),
+            attempts: 1,
+            last_sent: Instant::now(),
+        });
+        join.handle_message(
+            CollabMessage::SnapshotChunk {
+                transfer_id,
+                index: 0,
+                total,
+                chunk: chunks[0].clone(),
+            },
+            host_addr,
+        );
+        host.pump();
+
+        assert_eq!(host.pending_snapshot.as_ref().unwrap().acked, HashSet::from([0]));
+        assert_eq!(host.unacked_snapshot_chunk_count(), chunks.len() - 1);
+    }
+
+    #[test]
     fn decline_join_keeps_the_local_project() {
         let mut host = CollabSession::host(
             CollabDoc::example(suggest_peer_id("alice")),
@@ -1656,6 +1938,49 @@ mod tests {
     }
 
     #[test]
+    fn host_accepts_a_new_joiner_after_the_previous_peer_sends_bye() {
+        let mut host = CollabSession::host(
+            CollabDoc::example(suggest_peer_id("alice")),
+            "Alice",
+            "127.0.0.1:0",
+        )
+        .unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let mut first = CollabSession::join(
+            CollabDoc::new(Project::new("First project"), suggest_peer_id("bob")),
+            "Bob",
+            host_addr,
+        )
+        .unwrap();
+        handshake(&mut host, &mut first);
+
+        host.send_op(OpKind::MoveObject {
+            id: "obj-coin".to_string(),
+            position: Vec3::new(8.0, 8.0, 0.0),
+        })
+        .unwrap();
+        assert_eq!(host.unacked_op_count(), 1);
+        first.stop();
+        host.pump_for(Duration::from_millis(100));
+        assert!(!host.is_connected());
+        assert!(host.peer_addr().is_none());
+        assert_eq!(host.unacked_op_count(), 0);
+        assert_eq!(host.local_addr().unwrap(), host_addr);
+
+        let mut second = CollabSession::join(
+            CollabDoc::new(Project::new("Second project"), suggest_peer_id("carol")),
+            "Carol",
+            host_addr,
+        )
+        .unwrap();
+        handshake(&mut host, &mut second);
+
+        assert_eq!(host.peer_addr(), Some(second.local_addr().unwrap()));
+        assert!(host.is_connected());
+        assert!(second.pending_join().is_some());
+    }
+
+    #[test]
     fn invalid_op_on_the_wire_is_rejected_not_applied() {
         let mut host = CollabSession::host(
             CollabDoc::example(suggest_peer_id("alice")),
@@ -1713,7 +2038,7 @@ mod tests {
             CollabMessage::SnapshotStart {
                 transfer_id: 7,
                 total_chunks: 2,
-                total_bytes: 1,
+                total_bytes: 1399,
             },
             peer,
         );
@@ -1722,7 +2047,7 @@ mod tests {
                 transfer_id: 7,
                 index: 0,
                 total: 2,
-                chunk: "a".to_string(),
+                chunk: "a".repeat(700),
             },
             peer,
         );
@@ -1732,7 +2057,7 @@ mod tests {
                 transfer_id: 7,
                 index: 1,
                 total: 2,
-                chunk: "b".to_string(),
+                chunk: "b".repeat(700),
             },
             peer,
         );

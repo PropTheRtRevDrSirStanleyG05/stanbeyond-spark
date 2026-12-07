@@ -70,6 +70,7 @@ use engine_core::{
     lighting_dispatch_key, lighting_dispatch_key_for_tier, tier_for_quality, DispatchRegistry,
     GameObject, Light, LightType, LightingTier, MaterialKind, QualityMode, Scene,
 };
+use std::collections::HashMap;
 
 use crate::math::Mat4;
 
@@ -476,8 +477,8 @@ impl ShadowUniforms {
 
     /// Directional shadow map state + an active omni (point/spot
     /// cube) shadow caster at `omni_position` with the given
-    /// `omni_range` (the distance the cube depth is normalized
-    /// against in the shader).
+    /// `omni_range` (the far plane used by the cube-face perspective
+    /// projection and the matching depth comparison).
     pub fn with_omni(
         view_proj: Mat4,
         shadow_active: bool,
@@ -560,18 +561,88 @@ impl SceneBounds {
 /// (±12 units around the origin, y 0..1) so the shadow camera
 /// still has a defined frustum.
 pub fn scene_bounds(scene: &Scene) -> SceneBounds {
+    scene_bounds_with_model_bounds(scene, &HashMap::new())
+}
+
+/// Bounds of visible scene objects, using imported model-local bounds
+/// when available. The model bounds are keyed by the object's asset path;
+/// other objects and unresolved models retain the legacy unit-box bounds.
+pub fn scene_bounds_with_model_bounds(
+    scene: &Scene,
+    model_bounds: &HashMap<String, SceneBounds>,
+) -> SceneBounds {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     for obj in scene.objects.iter().filter(|o| o.visible) {
+        let imported_bounds = if obj.kind == engine_core::ObjectKind::Model3d {
+            obj.asset
+                .as_deref()
+                .and_then(|asset| model_bounds.get(asset))
+        } else {
+            None
+        }
+        .filter(|bounds| {
+            (0..3).all(|axis| {
+                bounds.min[axis].is_finite()
+                    && bounds.max[axis].is_finite()
+                    && bounds.min[axis] <= bounds.max[axis]
+            })
+        });
+        let (local_min, local_max) = imported_bounds
+            .map(|bounds| (bounds.min, bounds.max))
+            .unwrap_or(([-0.5; 3], [0.5; 3]));
+        let local_centre = [
+            (local_min[0] + local_max[0]) * 0.5,
+            (local_min[1] + local_max[1]) * 0.5,
+            (local_min[2] + local_max[2]) * 0.5,
+        ];
+        let local_half = [
+            (local_max[0] - local_min[0]) * 0.5,
+            (local_max[1] - local_min[1]) * 0.5,
+            (local_max[2] - local_min[2]) * 0.5,
+        ];
+        let scale = [obj.scale.x, obj.scale.y, obj.scale.z];
+        let scaled_centre = [
+            local_centre[0] * scale[0],
+            local_centre[1] * scale[1],
+            local_centre[2] * scale[2],
+        ];
+        let scaled_half = [
+            local_half[0] * scale[0].abs(),
+            local_half[1] * scale[1].abs(),
+            local_half[2] * scale[2].abs(),
+        ];
+        let rotation = Mat4::rotation_euler(obj.rotation.x, obj.rotation.y, obj.rotation.z);
+        // The model transform is T * R * S. Rotate both the potentially
+        // off-centre local box centre and its half-extents.
+        let world_centre = [
+            obj.position.x
+                + rotation.0[0] * scaled_centre[0]
+                + rotation.0[4] * scaled_centre[1]
+                + rotation.0[8] * scaled_centre[2],
+            obj.position.y
+                + rotation.0[1] * scaled_centre[0]
+                + rotation.0[5] * scaled_centre[1]
+                + rotation.0[9] * scaled_centre[2],
+            obj.position.z
+                + rotation.0[2] * scaled_centre[0]
+                + rotation.0[6] * scaled_centre[1]
+                + rotation.0[10] * scaled_centre[2],
+        ];
         let half = [
-            obj.scale.x.abs() * 0.5,
-            obj.scale.y.abs() * 0.5,
-            obj.scale.z.abs() * 0.5,
+            rotation.0[0].abs() * scaled_half[0]
+                + rotation.0[4].abs() * scaled_half[1]
+                + rotation.0[8].abs() * scaled_half[2],
+            rotation.0[1].abs() * scaled_half[0]
+                + rotation.0[5].abs() * scaled_half[1]
+                + rotation.0[9].abs() * scaled_half[2],
+            rotation.0[2].abs() * scaled_half[0]
+                + rotation.0[6].abs() * scaled_half[1]
+                + rotation.0[10].abs() * scaled_half[2],
         ];
         for axis in 0..3 {
-            let pos = [obj.position.x, obj.position.y, obj.position.z][axis];
-            min[axis] = min[axis].min(pos - half[axis]);
-            max[axis] = max[axis].max(pos + half[axis]);
+            min[axis] = min[axis].min(world_centre[axis] - half[axis]);
+            max[axis] = max[axis].max(world_centre[axis] + half[axis]);
         }
     }
     if min[0].is_infinite() {
@@ -643,7 +714,7 @@ pub enum OmniCasterKind {
 
 /// The tier-1 omni shadow caster for a scene: the first visible
 /// point or spot light with `shadows` on, in scene order, plus
-/// the far distance its cube depth is normalized against (the
+/// the far plane for its cube-face perspective projection (the
 /// light's `range` when set, else [`SHADOW_FAR`]). Returns `None`
 /// when there is no such light. Only one omni caster is supported
 /// per frame — the same single-caster rule as directional
@@ -721,6 +792,15 @@ pub fn omni_face_view_proj(caster: &OmniShadowCaster, face: usize) -> Mat4 {
     let view = Mat4::look_at(eye, target, up);
     let proj = Mat4::perspective(std::f32::consts::FRAC_PI_2, 1.0, SHADOW_NEAR, caster.far);
     proj.mul(&view)
+}
+
+/// Perspective depth in the 0..1 depth-buffer convention used for
+/// omni cube faces. `face_distance` is positive view-space distance
+/// along the selected cube face's forward axis.
+#[cfg(test)]
+fn omni_perspective_depth(face_distance: f32, far: f32) -> f32 {
+    let near = SHADOW_NEAR;
+    far / (far - near) - (far * near) / ((far - near) * face_distance.max(0.001))
 }
 
 /// Cook-Torrance GGX normal distribution function. `n_dot_h` is
@@ -1190,6 +1270,32 @@ mod tests {
     }
 
     #[test]
+    fn omni_depth_matches_perspective_projection_and_cube_face_axis() {
+        let near = SHADOW_NEAR;
+        let far = 12.0;
+        for face_distance in [near, 0.5, 3.0, far] {
+            let expected = far / (far - near) - (far * near) / ((far - near) * face_distance);
+            assert!((omni_perspective_depth(face_distance, far) - expected).abs() < 1e-6);
+        }
+        assert!((omni_perspective_depth(near, far)).abs() < 1e-6);
+        assert!((omni_perspective_depth(far, far) - 1.0).abs() < 1e-6);
+
+        // Off-axis rays on one cube face use the dominant component,
+        // matching that face's view-space Z rather than Euclidean length.
+        let direction = [4.0_f32, 3.0, 2.0];
+        let face_distance = direction[0]
+            .abs()
+            .max(direction[1].abs())
+            .max(direction[2].abs());
+        assert_eq!(face_distance, 4.0);
+        assert!(
+            (omni_perspective_depth(face_distance, far) - omni_perspective_depth(4.0, far)).abs()
+                < 1e-6
+        );
+        assert!((face_distance - direction.iter().map(|v| v * v).sum::<f32>().sqrt()).abs() > 1.0);
+    }
+
+    #[test]
     fn light_space_matrix_keeps_the_scene_centre_in_range() {
         // A straight-down shadow light: the scene centre must map
         // inside the ortho box with depth in [0, 1].
@@ -1252,6 +1358,122 @@ mod tests {
         let b = scene_bounds(&far);
         assert!(b.max[0] >= 100.0, "bounds {b:?}");
         assert!(b.min[0] <= -0.5);
+    }
+
+    #[test]
+    fn scene_bounds_cover_all_rotated_object_corners() {
+        let mut scene = engine_core::example_scene();
+        scene.objects.clear();
+        let mut object = GameObject::model_3d("rotated", "Rotated", "");
+        object.position = engine_core::Vec3::new(3.0, -2.0, 4.0);
+        object.rotation = engine_core::Vec3::new(0.2, std::f32::consts::FRAC_PI_4, -0.1);
+        object.scale = engine_core::Vec3::new(10.0, 1.0, 2.0);
+        scene.objects.push(object.clone());
+
+        let bounds = scene_bounds(&scene);
+        let rotation =
+            Mat4::rotation_euler(object.rotation.x, object.rotation.y, object.rotation.z);
+        let centre = [object.position.x, object.position.y, object.position.z];
+        for sx in [-1.0, 1.0] {
+            for sy in [-1.0, 1.0] {
+                for sz in [-1.0, 1.0] {
+                    let local = [
+                        sx * object.scale.x.abs() * 0.5,
+                        sy * object.scale.y.abs() * 0.5,
+                        sz * object.scale.z.abs() * 0.5,
+                    ];
+                    let world = [
+                        centre[0]
+                            + rotation.0[0] * local[0]
+                            + rotation.0[4] * local[1]
+                            + rotation.0[8] * local[2],
+                        centre[1]
+                            + rotation.0[1] * local[0]
+                            + rotation.0[5] * local[1]
+                            + rotation.0[9] * local[2],
+                        centre[2]
+                            + rotation.0[2] * local[0]
+                            + rotation.0[6] * local[1]
+                            + rotation.0[10] * local[2],
+                    ];
+                    for axis in 0..3 {
+                        assert!(
+                            bounds.min[axis] <= world[axis] + 1e-5
+                                && bounds.max[axis] >= world[axis] - 1e-5,
+                            "corner {world:?} outside bounds {bounds:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn imported_model_extents_are_included_in_directional_shadow_fit() {
+        let mut scene = engine_core::example_scene();
+        scene.objects.clear();
+        let mut model = GameObject::model_3d("large-model", "Large model", "large.glb");
+        model.position = engine_core::Vec3::new(6.0, -2.0, 3.0);
+        model.rotation = engine_core::Vec3::new(0.2, 0.7, -0.1);
+        model.scale = engine_core::Vec3::new(1.5, 0.75, -2.0);
+        scene.objects.push(model.clone());
+
+        // Deliberately off-centre geometry that extends well beyond the
+        // nominal ±0.5 object box used for sprites and fallback meshes.
+        let mut model_bounds = HashMap::new();
+        model_bounds.insert(
+            "large.glb".to_string(),
+            SceneBounds {
+                min: [-3.0, -1.0, -0.25],
+                max: [2.0, 4.0, 1.5],
+            },
+        );
+        let bounds = scene_bounds_with_model_bounds(&scene, &model_bounds);
+        let rotation = Mat4::rotation_euler(model.rotation.x, model.rotation.y, model.rotation.z);
+        let shadow = light_space_matrix_for_bounds(&LightUniform::default_directional(), &bounds);
+        let apply = |point: [f32; 3]| -> [f32; 3] {
+            let x = shadow.0[0] * point[0]
+                + shadow.0[4] * point[1]
+                + shadow.0[8] * point[2]
+                + shadow.0[12];
+            let y = shadow.0[1] * point[0]
+                + shadow.0[5] * point[1]
+                + shadow.0[9] * point[2]
+                + shadow.0[13];
+            let z = shadow.0[2] * point[0]
+                + shadow.0[6] * point[1]
+                + shadow.0[10] * point[2]
+                + shadow.0[14];
+            [x, y, z]
+        };
+        for x in [-3.0, 2.0] {
+            for y in [-1.0, 4.0] {
+                for z in [-0.25, 1.5] {
+                    let local = [x * model.scale.x, y * model.scale.y, z * model.scale.z];
+                    let world = [
+                        model.position.x
+                            + rotation.0[0] * local[0]
+                            + rotation.0[4] * local[1]
+                            + rotation.0[8] * local[2],
+                        model.position.y
+                            + rotation.0[1] * local[0]
+                            + rotation.0[5] * local[1]
+                            + rotation.0[9] * local[2],
+                        model.position.z
+                            + rotation.0[2] * local[0]
+                            + rotation.0[6] * local[1]
+                            + rotation.0[10] * local[2],
+                    ];
+                    let ndc = apply(world);
+                    assert!(ndc[0].abs() <= 1.0, "x outside shadow map: {ndc:?}");
+                    assert!(ndc[1].abs() <= 1.0, "y outside shadow map: {ndc:?}");
+                    assert!(
+                        (0.0..=1.0).contains(&ndc[2]),
+                        "depth outside shadow map: {ndc:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

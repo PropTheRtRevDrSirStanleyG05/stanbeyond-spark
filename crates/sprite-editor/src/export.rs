@@ -180,6 +180,16 @@ pub fn decode_png(bytes: &[u8]) -> Result<PixelCanvas, PngError> {
                         "only 8-bit RGBA (colour type 6) is supported",
                     ));
                 }
+                if data[10] != 0 {
+                    return Err(PngError::Unsupported(
+                        "only PNG compression method 0 is supported",
+                    ));
+                }
+                if data[11] != 0 {
+                    return Err(PngError::Unsupported(
+                        "only PNG filter method 0 is supported",
+                    ));
+                }
                 if data[12] != 0 {
                     return Err(PngError::Unsupported("interlaced PNGs are not supported"));
                 }
@@ -460,6 +470,24 @@ mod tests {
             bytes[29..33].copy_from_slice(&crc.to_be_bytes());
             assert!(matches!(decode_png(&bytes), Err(PngError::Unsupported(_))));
         }
+    }
+
+    #[test]
+    fn decode_rejects_unsupported_ihdr_compression_method() {
+        let mut bytes = export_png(&canvas_4x3());
+        bytes[26] = 1;
+        let crc = crc32(&bytes[12..29]);
+        bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(matches!(decode_png(&bytes), Err(PngError::Unsupported(_))));
+    }
+
+    #[test]
+    fn decode_rejects_unsupported_ihdr_filter_method() {
+        let mut bytes = export_png(&canvas_4x3());
+        bytes[27] = 1;
+        let crc = crc32(&bytes[12..29]);
+        bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(matches!(decode_png(&bytes), Err(PngError::Unsupported(_))));
     }
 
     #[test]

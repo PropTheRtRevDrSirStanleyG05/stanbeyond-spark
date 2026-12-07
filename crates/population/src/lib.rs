@@ -613,13 +613,20 @@ impl Population {
     }
 
     /// Set the navmesh NPCs walk on (replaces any previous one).
+    /// Active followers replan from their current positions on the next tick.
     pub fn set_navmesh(&mut self, mesh: NavMesh) {
         self.navmesh = Some(mesh);
+        for npc in &mut self.npcs {
+            npc.follower = None;
+        }
     }
 
     /// Drop the navmesh: NPCs walk straight lines again.
     pub fn clear_navmesh(&mut self) {
         self.navmesh = None;
+        for npc in &mut self.npcs {
+            npc.follower = None;
+        }
     }
 
     pub fn by_id(&mut self, id: &str) -> Option<&mut Npc> {
@@ -716,7 +723,12 @@ fn walk_npc(
         let waypoints = match navmesh {
             Some(mesh) => match mesh.find_path(start, goal) {
                 Ok(waypoints) => waypoints,
-                Err(_) => return, // unreachable on the navmesh: stay put.
+                Err(_) => {
+                    // The old follower targets a different schedule row;
+                    // do not leave it exposed as an active walk.
+                    npc.follower = None;
+                    return; // unreachable on the navmesh: stay put.
+                }
             },
             None => vec![goal],
         };
@@ -1107,11 +1119,12 @@ mod tests {
             pop.step(tick, &player, 480);
         }
         let pos = pop.npcs[0].position;
-        assert!(
-            (pos.x - 10.0).abs() < 1e-5,
-            "arrived at the mill: {pos:?}"
+        assert!((pos.x - 10.0).abs() < 1e-5, "arrived at the mill: {pos:?}");
+        assert_eq!(
+            pop.npcs[0].activity,
+            Activity::Work,
+            "arriving restores Work"
         );
-        assert_eq!(pop.npcs[0].activity, Activity::Work, "arriving restores Work");
         assert!(pop.npcs[0].follower.is_none(), "walk is done");
         // And it stays there on further ticks.
         pop.step(10, &player, 480);
@@ -1211,6 +1224,161 @@ mod tests {
             pop2.step(tick, &player, 480);
         }
         assert_eq!(pop2.npcs[0].position, Vec3::new(0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn unreachable_schedule_change_discards_the_old_follower() {
+        use navmesh::{NavmeshBuilder, Rect};
+
+        let mesh = NavmeshBuilder::new(Rect::new(0.0, 0.0, 20.0, 20.0))
+            .obstacle(Rect::new(9.0, 0.0, 11.0, 20.0))
+            .build()
+            .unwrap();
+        let schedule = Schedule::new(vec![
+            ScheduleRow::new(0, Activity::Sleep, "home"),
+            ScheduleRow::new(480, Activity::Work, "mill"),
+            ScheduleRow::new(600, Activity::Socialize, "tavern"),
+        ])
+        .unwrap();
+        let mut pop = Population::new(vec![Npc::new(
+            "n1",
+            "Mara",
+            "village",
+            Vec3::new(0.5, 0.0, 10.0),
+            schedule,
+            AmbientBehaviour::Wander,
+        )]);
+        pop.tick_dt_secs = 1.0;
+        pop.set_navmesh(mesh);
+        pop.register_location("mill", Vec3::new(7.0, 0.0, 10.0));
+        pop.register_location("tavern", Vec3::new(19.5, 0.0, 10.0));
+        let player = Vec3::new(0.0, 0.0, 0.0);
+
+        pop.step(0, &player, 480);
+        assert!(
+            pop.npcs[0].follower.is_some(),
+            "the mill route is reachable"
+        );
+        let position = pop.npcs[0].position;
+
+        pop.step(1, &player, 600);
+        assert_eq!(pop.npcs[0].position, position);
+        assert!(
+            pop.npcs[0].follower.is_none(),
+            "a failed replan must discard the follower for the obsolete mill route"
+        );
+        assert_eq!(pop.npcs[0].activity, Activity::Socialize);
+
+        pop.step(2, &player, 600);
+        assert_eq!(pop.npcs[0].position, position);
+        assert!(pop.npcs[0].follower.is_none());
+        assert_eq!(pop.npcs[0].activity, Activity::Socialize);
+    }
+
+    #[test]
+    fn replacing_navmesh_replans_active_npc_followers() {
+        use navmesh::{NavmeshBuilder, Rect};
+
+        let bounds = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let open_mesh = NavmeshBuilder::new(bounds).build().unwrap();
+        let blocked_mesh = NavmeshBuilder::new(bounds)
+            .obstacle(Rect::new(9.0, 8.0, 11.0, 12.0))
+            .build()
+            .unwrap();
+        let mut pop = Population::new(vec![Npc::new(
+            "n1",
+            "Mara",
+            "village",
+            Vec3::new(0.5, 0.0, 10.0),
+            day_schedule(),
+            AmbientBehaviour::Wander,
+        )]);
+        pop.tick_dt_secs = 0.5;
+        pop.npcs[0].walk_speed_mps = 2.0;
+        pop.set_navmesh(open_mesh);
+        pop.register_location("mill", Vec3::new(19.5, 0.0, 10.0));
+        let player = Vec3::new(0.0, 0.0, 0.0);
+
+        pop.step(0, &player, 480);
+        assert!(
+            pop.npcs[0].follower.is_some(),
+            "the initial route is active"
+        );
+        pop.set_navmesh(blocked_mesh);
+        assert!(
+            pop.npcs[0].follower.is_none(),
+            "replacing the mesh invalidates the old route immediately"
+        );
+
+        let mut entered_obstacle = false;
+        let mut max_detour: f32 = 0.0;
+        for tick in 1..80u64 {
+            pop.step(tick, &player, 480);
+            let p = pop.npcs[0].position;
+            max_detour = max_detour.max((p.z - 10.0).abs());
+            if p.x > 9.0 && p.x < 11.0 && p.z > 8.0 && p.z < 12.0 {
+                entered_obstacle = true;
+            }
+            if pop.npcs[0].follower.is_none() {
+                break;
+            }
+        }
+        assert!(
+            !entered_obstacle,
+            "the replanned route avoids the new obstacle"
+        );
+        assert!(
+            max_detour > 0.5,
+            "the new route must detour around the obstacle"
+        );
+        assert!((pop.npcs[0].position.x - 19.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn clearing_navmesh_replans_active_npc_on_a_direct_route() {
+        use navmesh::{NavmeshBuilder, Rect};
+
+        let mesh = NavmeshBuilder::new(Rect::new(0.0, 0.0, 20.0, 20.0))
+            .obstacle(Rect::new(9.0, 8.0, 11.0, 12.0))
+            .build()
+            .unwrap();
+        let mut pop = Population::new(vec![Npc::new(
+            "n1",
+            "Mara",
+            "village",
+            Vec3::new(0.5, 0.0, 10.0),
+            day_schedule(),
+            AmbientBehaviour::Wander,
+        )]);
+        pop.tick_dt_secs = 0.5;
+        pop.npcs[0].walk_speed_mps = 2.0;
+        pop.set_navmesh(mesh);
+        pop.register_location("mill", Vec3::new(19.5, 0.0, 10.0));
+        let player = Vec3::new(0.0, 0.0, 0.0);
+        pop.step(0, &player, 480);
+        assert!(pop.npcs[0].follower.is_some());
+        let current = pop.npcs[0].position;
+
+        pop.clear_navmesh();
+        assert!(pop.npcs[0].follower.is_none());
+        let mut reference = Population::new(vec![Npc::new(
+            "n1",
+            "Mara",
+            "village",
+            current,
+            day_schedule(),
+            AmbientBehaviour::Wander,
+        )]);
+        reference.tick_dt_secs = 0.5;
+        reference.npcs[0].walk_speed_mps = 2.0;
+        reference.register_location("mill", Vec3::new(19.5, 0.0, 10.0));
+
+        pop.step(1, &player, 480);
+        reference.step(1, &player, 480);
+        assert_eq!(
+            pop.npcs[0].position, reference.npcs[0].position,
+            "cleared navigation follows the same direct route as no navmesh"
+        );
     }
 
     #[test]

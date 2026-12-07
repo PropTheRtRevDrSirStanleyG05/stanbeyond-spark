@@ -415,22 +415,20 @@ impl QuestRunner {
                     }
                 }
             }
+            let live = play_test_result
+                .as_ref()
+                .and_then(|play_test| play_test.get("live_physics"))
+                .and_then(Value::as_bool);
             let (check_ok, check_detail, live) = if step_failed {
                 (
                     false,
                     "step stopped: an action failed (see above)".to_string(),
-                    None,
+                    live,
                 )
             } else {
                 match self.evaluate_check(&step.check, play_test_result.as_ref()) {
-                    Ok((ok, detail)) => {
-                        let live = play_test_result
-                            .as_ref()
-                            .and_then(|p| p.get("live_physics"))
-                            .and_then(|v| v.as_bool());
-                        (ok, detail, live)
-                    }
-                    Err(e) => (false, format!("check could not be evaluated: {e}"), None),
+                    Ok((ok, detail)) => (ok, detail, live),
+                    Err(e) => (false, format!("check could not be evaluated: {e}"), live),
                 }
             };
             steps.push(StepReport {
@@ -652,6 +650,22 @@ mod tests {
             (y - (-1.5)).abs() < 0.15,
             "hero rest y={y} (expected ~-1.5)"
         );
+    }
+
+    #[test]
+    fn failed_action_keeps_prior_play_test_physics_status() {
+        let quest = Quest::from_json(
+            r#"{"id":"telemetry","title":"Telemetry","steps":[{"id":"step","goal":"run then fail","actions":[{"tool":"create_object","arguments":{"id":"obj-a","name":"Alpha","kind":"sprite_2d"}},{"tool":"run_play_test","arguments":{"steps":1}},{"tool":"create_object","arguments":{"id":"obj-a","name":"Duplicate","kind":"sprite_2d"}}],"check":{"kind":"play_test_ran","min_tick":1}}]}"#,
+        )
+        .unwrap();
+        let mut runner = fresh_runner();
+
+        let report = runner.run(&quest);
+        assert!(!report.completed);
+        assert!(!report.steps[0].check_ok);
+        assert!(!report.steps[0].actions.last().unwrap().ok);
+        assert_eq!(report.steps[0].live_physics, Some(false));
+        assert!(!report.any_live_physics);
     }
 
     #[test]

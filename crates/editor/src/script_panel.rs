@@ -883,13 +883,27 @@ impl ScriptPanelState {
     /// the key breakpoints are stored under, in the panel and in
     /// the project JSON.
     pub fn script_key_for_path(&self, path: &Path) -> String {
-        match path.strip_prefix(self.loader.dir()) {
-            Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().to_string(),
-            _ => path
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_default(),
+        if let Ok(rel) = path.strip_prefix(self.loader.dir()) {
+            if !rel.as_os_str().is_empty() {
+                return rel.to_string_lossy().to_string();
+            }
         }
+        // `open()` accepts absolute paths even when the loader was
+        // configured with a relative scripts directory. Compare their
+        // resolved forms so nested entries keep the same project key.
+        if let (Ok(root), Ok(absolute_path)) = (
+            std::fs::canonicalize(self.loader.dir()),
+            std::fs::canonicalize(path),
+        ) {
+            if let Ok(rel) = absolute_path.strip_prefix(root) {
+                if !rel.as_os_str().is_empty() {
+                    return rel.to_string_lossy().to_string();
+                }
+            }
+        }
+        path.file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default()
     }
 
     /// Key of the open buffer, if a script is open.
@@ -1452,7 +1466,10 @@ fn run_entries_shared(
     let mut had_success = false;
     for entry in entries {
         let before = serde_json::to_string(&engine.scene()).unwrap_or_default();
-        let log_mark = engine.logs().len();
+        // Each ScriptRun owns its own bounded log capture. The shared
+        // engine history may otherwise be full and evict this entry's
+        // messages before a length-based cursor can identify them.
+        engine.clear_logs();
         let result = loader.run(&engine, entry);
         let entry_draw_commands = engine.take_draw_commands();
         let succeeded = result.is_ok();
@@ -1462,7 +1479,7 @@ fn run_entries_shared(
                 scripting::MAX_SCRIPT_DRAW_COMMANDS.saturating_sub(successful_draw_commands.len());
             successful_draw_commands.extend(entry_draw_commands.into_iter().take(remaining));
         }
-        let new_logs: Vec<String> = engine.logs().into_iter().skip(log_mark).collect();
+        let new_logs = engine.logs();
         let after = serde_json::to_string(&engine.scene()).unwrap_or_default();
         runs.push(ScriptRun {
             name: entry.display_name().to_string(),
@@ -1492,6 +1509,17 @@ mod tests {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
             "stanbeyond-script-panel-test-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn tmp_relative_scripts_dir() -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = PathBuf::from(format!(
+            ".stanbeyond-script-panel-relative-test-{}-{}",
             std::process::id(),
             n
         ));
@@ -1967,6 +1995,35 @@ mod tests {
     }
 
     #[test]
+    fn batch_log_capture_survives_the_bounded_history_cap() {
+        let dir = tmp_scripts_dir();
+        write(
+            &dir,
+            "a_flood.lua",
+            "for i = 1, 1024 do print('flood-' .. i) end\n",
+        );
+        write(&dir, "b_marker.lua", "print('second-entry-marker')\n");
+        let mut panel = ScriptPanelState::new(&dir);
+        let mut ed = editor();
+
+        let runs = panel.run_all_enabled(&mut ed);
+
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0].ok, "error: {:?}", runs[0].error);
+        assert_eq!(runs[0].logs.len(), 1024);
+        assert!(runs[0].logs.last().unwrap().contains("flood-1024"));
+        assert!(runs[1].ok, "error: {:?}", runs[1].error);
+        assert!(
+            runs[1]
+                .logs
+                .iter()
+                .any(|line| line.contains("second-entry-marker")),
+            "second script's logs: {:?}",
+            runs[1].logs
+        );
+    }
+
+    #[test]
     fn hot_reload_runs_only_changed_scripts() {
         let dir = tmp_scripts_dir();
         write(
@@ -2033,6 +2090,30 @@ mod tests {
         assert!(panel2.toggle_breakpoint_for_open(4).unwrap());
         assert!(panel2.has_breakpoint("hero.lua", 4));
         assert!(panel.toggle_breakpoint_for_open(1).is_none());
+    }
+
+    #[test]
+    fn absolute_nested_open_uses_loader_relative_breakpoint_key() {
+        let dir = tmp_relative_scripts_dir();
+        let script_path = write(&dir, "levels/intro.lua", "local x = 1\nprint(x)\n");
+        let absolute_path = std::fs::canonicalize(&script_path).unwrap();
+        let mut panel = ScriptPanelState::new(&dir);
+        panel.open(&absolute_path).unwrap();
+
+        assert_eq!(panel.open_script_key().as_deref(), Some("levels/intro.lua"));
+        panel.toggle_breakpoint_for_open(2).unwrap();
+        let mut ed = editor();
+        let outcome = panel
+            .debug_start_entry(&mut ed, "levels/intro.lua")
+            .unwrap();
+        let DebugOutcome::Paused(pause) = outcome else {
+            panic!(
+                "expected the entry debugger to honor the open-buffer breakpoint, got {outcome:?}"
+            );
+        };
+        assert_eq!(pause.line, 2);
+        panel.debug_stop();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

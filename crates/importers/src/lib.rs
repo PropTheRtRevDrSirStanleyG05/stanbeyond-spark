@@ -559,13 +559,13 @@ fn test_terrain(positions: &[[f32; 3]]) -> bool {
 pub fn import_glb(path: &Path) -> ImportResult<ImportedModel> {
     let (doc, buffers, images) = gltf::import(path)
         .map_err(|e| ImportError::Gltf(path.display().to_string(), e.to_string()))?;
-    Ok(from_gltf_document(
+    from_gltf_document(
         &doc,
         &buffers,
         &images,
         &path.display().to_string(),
         ModelFormat::Glb,
-    ))
+    )
 }
 
 pub fn import_gltf(path: &Path) -> ImportResult<ImportedModel> {
@@ -573,13 +573,13 @@ pub fn import_gltf(path: &Path) -> ImportResult<ImportedModel> {
     // relative to this file.
     let (doc, buffers, images) = gltf::import(path)
         .map_err(|e| ImportError::Gltf(path.display().to_string(), e.to_string()))?;
-    Ok(from_gltf_document(
+    from_gltf_document(
         &doc,
         &buffers,
         &images,
         &path.display().to_string(),
         ModelFormat::Gltf,
-    ))
+    )
 }
 
 /// Import JSON glTF bytes. Embedded data-URI buffers are supported;
@@ -588,25 +588,12 @@ pub fn import_gltf(path: &Path) -> ImportResult<ImportedModel> {
 pub fn import_gltf_bytes(bytes: &[u8], source_name: &str) -> ImportResult<ImportedModel> {
     let (doc, buffers, images) = gltf::import_slice(bytes)
         .map_err(|e| ImportError::Gltf(source_name.to_string(), e.to_string()))?;
-    Ok(from_gltf_document(
-        &doc,
-        &buffers,
-        &images,
-        source_name,
-        ModelFormat::Gltf,
-    ))
+    from_gltf_document(&doc, &buffers, &images, source_name, ModelFormat::Gltf)
 }
-
 pub fn import_glb_bytes(bytes: &[u8], source_name: &str) -> ImportResult<ImportedModel> {
     let (doc, buffers, images) = gltf::import_slice(bytes)
         .map_err(|e| ImportError::Gltf(source_name.to_string(), e.to_string()))?;
-    Ok(from_gltf_document(
-        &doc,
-        &buffers,
-        &images,
-        source_name,
-        ModelFormat::Glb,
-    ))
+    from_gltf_document(&doc, &buffers, &images, source_name, ModelFormat::Glb)
 }
 
 fn gltf_triangle_indices(mode: gltf::mesh::Mode, source: &[u32]) -> Vec<u32> {
@@ -886,13 +873,13 @@ fn from_gltf_document(
     images: &[gltf::image::Data],
     source_name: &str,
     format: ModelFormat,
-) -> ImportedModel {
+) -> ImportResult<ImportedModel> {
     let mut vertex_count = 0usize;
     let mut triangle_count = 0usize;
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut primitives = Vec::new();
-    let mut append_mesh = |mesh: gltf::Mesh<'_>, transform: GltfMatrix| {
+    let mut append_mesh = |mesh: gltf::Mesh<'_>, transform: GltfMatrix| -> ImportResult<()> {
         let mirrored = gltf_matrix_determinant_3x3(&transform) < 0.0;
         for prim in mesh.primitives() {
             let material = prim.material();
@@ -942,6 +929,16 @@ fn from_gltf_document(
                         .collect()
                 })
                 .unwrap_or_default();
+            if primitive_positions
+                .iter()
+                .flatten()
+                .any(|coordinate| !coordinate.is_finite())
+            {
+                return Err(ImportError::Gltf(
+                    source_name.to_string(),
+                    "node transform produced non-finite vertex positions".into(),
+                ));
+            }
             let normals = reader
                 .read_normals()
                 .map(|source_normals| {
@@ -1019,6 +1016,7 @@ fn from_gltf_document(
                 });
             }
         }
+        Ok(())
     };
 
     if let Some(roots) = gltf_scene_roots(doc) {
@@ -1030,8 +1028,18 @@ fn from_gltf_document(
         while let Some((node, parent_transform)) = stack.pop() {
             let world_transform =
                 multiply_gltf_matrices(parent_transform, node.transform().matrix());
+            if world_transform
+                .iter()
+                .flatten()
+                .any(|component| !component.is_finite())
+            {
+                return Err(ImportError::Gltf(
+                    source_name.to_string(),
+                    "composed node transform contains non-finite values".into(),
+                ));
+            }
             if let Some(mesh) = node.mesh() {
-                append_mesh(mesh, world_transform);
+                append_mesh(mesh, world_transform)?;
             }
             let children: Vec<_> = node.children().collect();
             stack.extend(
@@ -1045,7 +1053,7 @@ fn from_gltf_document(
         // Some mesh-only glTF documents have no node graph or scene. Keep
         // those usable by importing each mesh once with an identity transform.
         for mesh in doc.meshes() {
-            append_mesh(mesh, identity_gltf_matrix());
+            append_mesh(mesh, identity_gltf_matrix())?;
         }
     }
     let node_names: Vec<String> = doc
@@ -1064,7 +1072,7 @@ fn from_gltf_document(
                 .unwrap_or("model")
                 .to_string()
         });
-    ImportedModel {
+    Ok(ImportedModel {
         source_path: source_name.to_string(),
         format,
         name,
@@ -1091,7 +1099,7 @@ fn from_gltf_document(
                 sampler: imported_sampler(texture),
             })
             .collect(),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,7 +1353,7 @@ pub fn import_fbx(path: &Path) -> ImportResult<ImportedModel> {
         ufbx::LoadOpts::default(),
     )
     .map_err(|e| ImportError::Fbx(path.display().to_string(), format!("{e:?}")))?;
-    Ok(from_ufbx_scene(&scene, &path.display().to_string()))
+    from_ufbx_scene(&scene, &path.display().to_string())
 }
 
 /// wasm32 stub: the ufbx C library needs libc headers, which do
@@ -1375,23 +1383,25 @@ pub fn import_fbx_bytes(_bytes: &[u8], source_name: &str) -> ImportResult<Import
 pub fn import_fbx_bytes(bytes: &[u8], source_name: &str) -> ImportResult<ImportedModel> {
     let scene = ufbx::load_memory(bytes, ufbx::LoadOpts::default())
         .map_err(|e| ImportError::Fbx(source_name.to_string(), format!("{e:?}")))?;
-    Ok(from_ufbx_scene(&scene, source_name))
+    from_ufbx_scene(&scene, source_name)
 }
 
 /// Native only: absent on wasm32.
 #[cfg(not(target_family = "wasm"))]
-fn from_ufbx_scene(scene: &ufbx::Scene, source_name: &str) -> ImportedModel {
+fn from_ufbx_scene(scene: &ufbx::Scene, source_name: &str) -> ImportResult<ImportedModel> {
     let mut vertex_count = 0usize;
     let mut triangle_count = 0usize;
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut primitives = Vec::new();
-    let mut import_mesh = |mesh: &ufbx::Mesh, transform: Option<&ufbx::Matrix>| {
+    let mut import_mesh = |mesh: &ufbx::Mesh,
+                           transform: Option<&ufbx::Matrix>|
+     -> ImportResult<()> {
         let mirrored = transform.is_some_and(|matrix| ufbx::matrix_determinant(matrix) < 0.0);
         vertex_count += mesh.num_vertices;
         triangle_count += mesh.num_triangles;
         if !mesh.vertex_position.exists {
-            return; // No positions: mesh still counts, but no analysis.
+            return Ok(()); // No positions: mesh still counts, but no analysis.
         }
         let base = positions.len() as u32;
         let mut primitive_positions = Vec::with_capacity(mesh.num_vertices);
@@ -1399,11 +1409,17 @@ fn from_ufbx_scene(scene: &ufbx::Scene, source_name: &str) -> ImportedModel {
             let v = &mesh.vertex_position[i];
             let transformed =
                 transform.map_or_else(|| *v, |matrix| ufbx::transform_position(matrix, *v));
-            let position = [
-                transformed.x as f32,
-                transformed.y as f32,
-                transformed.z as f32,
-            ];
+            let coordinates = [transformed.x, transformed.y, transformed.z];
+            if coordinates
+                .iter()
+                .any(|coordinate| !coordinate.is_finite() || coordinate.abs() > f32::MAX as f64)
+            {
+                return Err(ImportError::Fbx(
+                    source_name.to_string(),
+                    format!("transformed vertex {i} has a coordinate outside the finite f32 range"),
+                ));
+            }
+            let position = coordinates.map(|coordinate| coordinate as f32);
             positions.push(position);
             primitive_positions.push(position);
         }
@@ -1450,19 +1466,20 @@ fn from_ufbx_scene(scene: &ufbx::Scene, source_name: &str) -> ImportedModel {
             alpha_mode: ImportedAlphaMode::Opaque,
             alpha_cutoff: default_alpha_cutoff(),
         });
+        Ok(())
     };
     let mut referenced_meshes = HashSet::new();
     for node in scene.nodes.iter() {
         if let Some(mesh) = node.mesh.as_ref() {
             referenced_meshes.insert(mesh.element.element_id);
-            import_mesh(mesh.as_ref(), Some(&node.geometry_to_world));
+            import_mesh(mesh.as_ref(), Some(&node.geometry_to_world))?;
         }
     }
     // Preserve support for uninstanced geometry: import it once in identity
     // space, but do not duplicate meshes that already have node instances.
     for mesh in scene.meshes.iter() {
         if !referenced_meshes.contains(&mesh.element.element_id) {
-            import_mesh(mesh, None);
+            import_mesh(mesh, None)?;
         }
     }
     drop(import_mesh);
@@ -1479,7 +1496,7 @@ fn from_ufbx_scene(scene: &ufbx::Scene, source_name: &str) -> ImportedModel {
             .unwrap_or("model")
             .to_string()
     });
-    ImportedModel {
+    Ok(ImportedModel {
         source_path: source_name.to_string(),
         format: ModelFormat::Fbx,
         name,
@@ -1502,7 +1519,7 @@ fn from_ufbx_scene(scene: &ufbx::Scene, source_name: &str) -> ImportedModel {
         primitives,
         images: Vec::new(),
         textures: Vec::new(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1996,6 +2013,30 @@ mod tests {
     }
 
     #[test]
+    fn gltf_rejects_finite_nested_transforms_that_overflow_when_composed() {
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [
+                {"scale": [1e20, 1e20, 1e20], "children": [1]},
+                {"scale": [1e20, 1e20, 1e20], "mesh": 0}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}],
+            "bufferViews": [{"buffer": 0, "byteLength": 36}],
+            "buffers": [{"byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}]
+        });
+        let bytes = serde_json::to_vec(&json).unwrap();
+
+        let result = import_gltf_bytes(&bytes, "overflow.gltf");
+        assert!(
+            matches!(&result, Err(ImportError::Gltf(_, message)) if message.contains("non-finite")),
+            "expected a non-finite transform error, got {result:?}"
+        );
+    }
+
+    #[test]
     fn external_gltf_buffer_paths_resolve_relative_uris_and_skip_data_uris() {
         let json = serde_json::json!({
             "asset": {"version": "2.0"},
@@ -2313,6 +2354,26 @@ f 1/1/1 3/2/1 4/1/1
         // ufbx must fail on non-FBX input, not invent a model.
         let err = import_fbx_bytes(b"definitely not an fbx file", "bad.fbx");
         assert!(err.is_err(), "garbage must not parse as FBX");
+    }
+
+    #[test]
+    fn fbx_rejects_finite_coordinates_outside_f32_range() {
+        let fixture = include_str!("../tests/fixtures/translated_mesh_instances.fbx");
+        let oversized = fixture.replace(
+            "Vertices: *9 { a: 0,0,0,1,0,0,0,1,0 }",
+            "Vertices: *9 { a: 0,0,0,3.5e38,0,0,0,1,0 }",
+        );
+        assert_ne!(
+            oversized, fixture,
+            "the regression must alter the vertex data"
+        );
+
+        let result = import_fbx_bytes(oversized.as_bytes(), "oversized-coordinate.fbx");
+
+        assert!(
+            matches!(result, Err(ImportError::Fbx(_, _))),
+            "finite source coordinates outside f32 range must be rejected, got {result:?}"
+        );
     }
 
     #[test]

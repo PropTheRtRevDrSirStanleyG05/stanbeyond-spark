@@ -1778,9 +1778,9 @@ mod tests {
                 .expect("DLSS option exists")
                 .supported
         );
-        // And the mirror case: when the probe found the full FSR
-        // pipeline loadable, the FSR option is genuinely
-        // selectable — plain label, no "unsupported" suffix.
+        // When all FSR shader passes are loadable, the option is
+        // selectable, but its note must still disclose that the
+        // dispatch pipeline is not implemented yet.
         let proven = frame_gen_options(
             FrameGenCapability {
                 vendor: GpuVendor::Amd,
@@ -1796,8 +1796,13 @@ mod tests {
         assert!(fsr.supported, "proven FSR must be selectable");
         assert_eq!(fsr.label, "AMD FSR Frame Gen");
         assert!(
-            fsr.note.contains("proven"),
-            "proven note must say the pipeline is proven: {}",
+            fsr.note.contains("All 17 FSR 3 chain passes load"),
+            "note must describe shader-pass loadability: {}",
+            fsr.note
+        );
+        assert!(
+            fsr.note.contains("is not built yet"),
+            "note must not imply end-to-end FSR is implemented: {}",
             fsr.note
         );
     }

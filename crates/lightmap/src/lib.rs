@@ -59,13 +59,14 @@ pub enum Light {
         intensity: f32,
     },
     Directional {
-        /// Direction the light travels (pointing down from the sun).
+        /// Direction the light travels (pointing down from the sun); must be non-zero.
         direction: [f32; 3],
         color: [f32; 3],
         intensity: f32,
     },
     Spot {
         position: [f32; 3],
+        /// Direction the spot light travels; must be non-zero.
         direction: [f32; 3],
         color: [f32; 3],
         intensity: f32,
@@ -201,6 +202,11 @@ fn validate_scene(scene: &StaticScene) -> Result<(), LightmapError> {
                 intensity,
             } => {
                 finite(direction, "light direction")?;
+                if direction.iter().all(|component| *component == 0.0) {
+                    return Err(LightmapError::InvalidParams(
+                        "directional light direction must be non-zero".into(),
+                    ));
+                }
                 finite(color, "light color")?;
                 finite(&[*intensity], "light intensity")?;
                 if *intensity < 0.0 {
@@ -218,6 +224,11 @@ fn validate_scene(scene: &StaticScene) -> Result<(), LightmapError> {
             } => {
                 finite(position, "light position")?;
                 finite(direction, "light direction")?;
+                if direction.iter().all(|component| *component == 0.0) {
+                    return Err(LightmapError::InvalidParams(
+                        "spot light direction must be non-zero".into(),
+                    ));
+                }
                 finite(color, "light color")?;
                 finite(&[*intensity, *cone_cos], "spot light parameters")?;
                 if *intensity < 0.0 {
@@ -478,6 +489,73 @@ fn occluded(
         .any(|(i, mesh)| i != self_index && ray_hits_box(origin, to_light, mesh, max_dist))
 }
 
+const GOLDEN_ANGLE: f32 = 2.399_963_1;
+const MAX_SAMPLE_OFFSET: f32 = 0.035_355_34;
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Build a stable tangent frame around the normalized light direction.
+fn tangent_frame(direction: [f32; 3]) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let direction_len = len(direction);
+    let axis = if direction_len.is_finite() && direction_len > 1e-6 {
+        [
+            direction[0] / direction_len,
+            direction[1] / direction_len,
+            direction[2] / direction_len,
+        ]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let reference = if axis[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let tangent_raw = cross(axis, reference);
+    let tangent_len = len(tangent_raw).max(1e-6);
+    let tangent = [
+        tangent_raw[0] / tangent_len,
+        tangent_raw[1] / tangent_len,
+        tangent_raw[2] / tangent_len,
+    ];
+    let bitangent = cross(axis, tangent);
+    (axis, tangent, bitangent)
+}
+
+fn golden_angle_sample(
+    axis: [f32; 3],
+    tangent: [f32; 3],
+    bitangent: [f32; 3],
+    sample_index: u32,
+    sample_count: u32,
+    phase: f32,
+) -> [f32; 3] {
+    let radius = MAX_SAMPLE_OFFSET * ((sample_index as f32 + 0.5) / sample_count as f32).sqrt();
+    let angle = phase + sample_index as f32 * GOLDEN_ANGLE;
+    let tangent_offset = [
+        tangent[0] * angle.cos() + bitangent[0] * angle.sin(),
+        tangent[1] * angle.cos() + bitangent[1] * angle.sin(),
+        tangent[2] * angle.cos() + bitangent[2] * angle.sin(),
+    ];
+    let sample = [
+        axis[0] + tangent_offset[0] * radius,
+        axis[1] + tangent_offset[1] * radius,
+        axis[2] + tangent_offset[2] * radius,
+    ];
+    let sample_len = len(sample).max(1e-6);
+    [
+        sample[0] / sample_len,
+        sample[1] / sample_len,
+        sample[2] / sample_len,
+    ]
+}
+
 /// Direct irradiance at `point` (face normal `normal`) from one light,
 /// averaged over `samples` jittered directions. Returns linear RGB.
 /// When `occluders` is `Some((scene, self_index))`, a shadow ray is
@@ -520,14 +598,13 @@ fn direct_light(
             return [0.0; 3];
         }
     }
-    for _ in 0..samples {
+    let (sample_axis, tangent, bitangent) = tangent_frame(to_light_central);
+    let phase = rng.next().unwrap_or(0.5) * std::f32::consts::TAU;
+    for sample_index in 0..samples {
         // Golden-angle jitter around the light direction: a small cone
-        // of directions, so a point light's hard edge softens slightly
-        // and the result is stable under the sample count.
-        let j1 = rng.next().unwrap_or(0.5) - 0.5;
-        let j2 = rng.next().unwrap_or(0.5) - 0.5;
-        let jitter = [j1 * 0.05, 0.0, j2 * 0.05];
-        let (to_light, atten, cone) = match light {
+        // in its local tangent frame, so the sample pattern follows the
+        // light orientation instead of favoring fixed world axes.
+        let (_to_light, atten, cone) = match light {
             Light::Point { position, .. } => {
                 let d = sub(*position, point);
                 let dist = len(d).max(0.001);
@@ -559,20 +636,25 @@ fn direct_light(
                 // Cone test on the direction FROM the light TO the point.
                 let cos_a = -dot(to_l, dir_n);
                 let cone = if cos_a >= *cone_cos {
-                    (cos_a - cone_cos) / (1.0 - cone_cos + 1e-6)
+                    if *cone_cos == 1.0 {
+                        1.0
+                    } else {
+                        (cos_a - cone_cos) / (1.0 - cone_cos + 1e-6)
+                    }
                 } else {
                     0.0
                 };
                 (to_l, 1.0 / (1.0 + dist * dist), cone)
             }
         };
-        let l_dir = [
-            (to_light[0] + jitter[0]).clamp(-1.0, 1.0),
-            (to_light[1] + jitter[1]).clamp(-1.0, 1.0),
-            (to_light[2] + jitter[2]).clamp(-1.0, 1.0),
-        ];
-        let l_len = len(l_dir).max(0.001);
-        let l_dir = [l_dir[0] / l_len, l_dir[1] / l_len, l_dir[2] / l_len];
+        let l_dir = golden_angle_sample(
+            sample_axis,
+            tangent,
+            bitangent,
+            sample_index,
+            samples,
+            phase,
+        );
         let ndl = dot(normal, l_dir).max(0.0);
         let (color, intensity) = match light {
             Light::Point {
@@ -760,6 +842,22 @@ mod tests {
     }
 
     #[test]
+    fn directional_sampling_varies_around_the_light_axis() {
+        let light = Light::Directional {
+            direction: [-1.0, 0.0, 0.0],
+            color: [1.0; 3],
+            intensity: 1.0,
+        };
+
+        let irradiance = direct_light(&light, [0.0; 3], [0.0, 1.0, 0.0], [1.0; 3], 32, 17, None);
+
+        assert!(
+            irradiance[0] > 0.0,
+            "an X-axis light's sample cone must include Y-tangent directions"
+        );
+    }
+
+    #[test]
     fn serde_round_trip() {
         let (scene, params) = one_light_one_plane();
         let atlas = bake(&scene, &params).unwrap();
@@ -864,6 +962,33 @@ mod tests {
     }
 
     #[test]
+    fn bake_rejects_zero_directional_and_spot_vectors() {
+        let zero_direction_lights = [
+            Light::Directional {
+                direction: [0.0, 0.0, 0.0],
+                color: [1.0, 1.0, 1.0],
+                intensity: 1.0,
+            },
+            Light::Spot {
+                position: [0.0, 5.0, 0.0],
+                direction: [0.0, 0.0, 0.0],
+                color: [1.0, 1.0, 1.0],
+                intensity: 1.0,
+                cone_cos: 0.9,
+            },
+        ];
+
+        for light in zero_direction_lights {
+            let (mut scene, params) = one_light_one_plane();
+            scene.lights = vec![light];
+            assert!(matches!(
+                bake(&scene, &params),
+                Err(LightmapError::InvalidParams(_))
+            ));
+        }
+    }
+
+    #[test]
     fn bake_rejects_non_finite_mesh_coordinate() {
         let (mut scene, params) = one_light_one_plane();
         scene.meshes[0].center[0] = f32::INFINITY;
@@ -912,6 +1037,22 @@ mod tests {
                 "cone cosine {cone_cos} should be accepted"
             );
         }
+    }
+
+    #[test]
+    fn zero_width_spot_cone_keeps_peak_irradiance_on_axis() {
+        let spot = Light::Spot {
+            position: [0.0, 5.0, 0.0],
+            direction: [0.0, -1.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            cone_cos: 1.0,
+        };
+        let irradiance = direct_light(&spot, [0.0; 3], [0.0, 1.0, 0.0], [1.0; 3], 8, 13, None);
+        assert!(
+            irradiance.iter().all(|value| *value > 0.0),
+            "an exactly aligned zero-width spot must retain peak light"
+        );
     }
 
     #[test]

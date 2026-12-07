@@ -365,6 +365,12 @@ impl<'de> Deserialize<'de> for TweakSession {
         D: serde::Deserializer<'de>,
     {
         let raw = TweakSessionRaw::deserialize(deserializer)?;
+        if raw.locked_properties.contains(&raw.property) {
+            return Err(<D::Error as serde::de::Error>::custom(format!(
+                "property '{}' is locked for target '{}'",
+                raw.property, raw.target
+            )));
+        }
         Ok(Self {
             target: raw.target,
             property: raw.property,
@@ -690,5 +696,20 @@ mod audit_regressions {
         assert!(session.is_stopped());
         assert!(!session.is_playing());
         assert_eq!(session.current_value(), &serde_json::json!(5));
+    }
+
+    #[test]
+    fn deserialized_tweak_session_rejects_a_locked_property() {
+        let json = r#"{
+            "target":"goblin","property":"asset_path",
+            "original_value":"goblin.glb","live_value":"goblin.glb",
+            "keep_on_stop":false,"locked_properties":["asset_path"],
+            "playing":false,"stopped":false
+        }"#;
+
+        assert!(
+            serde_json::from_str::<TweakSession>(json).is_err(),
+            "deserialization must enforce the same lock invariant as TweakSession::new"
+        );
     }
 }

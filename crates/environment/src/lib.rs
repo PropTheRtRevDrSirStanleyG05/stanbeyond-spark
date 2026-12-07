@@ -414,11 +414,19 @@ impl EnvironmentState {
     /// advances nothing but still returns the current frame.
     pub fn step(&mut self, dt: f32) -> EnvironmentFrame {
         let dt = if dt.is_finite() && dt >= 0.0 { dt } else { 0.0 };
-        self.ocean_time += dt;
+        let next_ocean_time = f64::from(self.ocean_time) + f64::from(dt);
+        if next_ocean_time.is_finite() && next_ocean_time <= f64::from(f32::MAX) {
+            self.ocean_time = next_ocean_time as f32;
+        }
         if self.day_length_secs.is_finite() && self.day_length_secs > 0.0 {
-            let advance = dt * 24.0 / self.day_length_secs;
-            self.sky.time_of_day_hours =
-                (self.sky.time_of_day_hours + advance).rem_euclid(24.0);
+            let advance_hours =
+                (f64::from(dt) * 24.0 / f64::from(self.day_length_secs)).rem_euclid(24.0);
+            let current_hours = if self.sky.time_of_day_hours.is_finite() {
+                f64::from(self.sky.time_of_day_hours)
+            } else {
+                0.0
+            };
+            self.sky.time_of_day_hours = (current_hours + advance_hours).rem_euclid(24.0) as f32;
         }
         let sky = sky_colors(self.sky);
         EnvironmentFrame {
@@ -519,6 +527,33 @@ mod tests {
             ..Default::default()
         }
         .is_daytime());
+    }
+
+    #[test]
+    fn extreme_finite_steps_do_not_poison_environment_clocks() {
+        let mut state = EnvironmentState::from_preset(EnvironmentPreset::sunny_day());
+        state.day_length_secs = f32::from_bits(1);
+
+        let first = state.step(f32::MAX);
+        assert!(first.ocean_time.is_finite());
+        assert_eq!(state.ocean_time, f32::MAX);
+        assert!(state.sky.time_of_day_hours.is_finite());
+        assert!((0.0..24.0).contains(&state.sky.time_of_day_hours));
+
+        let second = state.step(f32::MAX);
+        assert!(second.ocean_time.is_finite());
+        assert_eq!(
+            state.ocean_time,
+            f32::MAX,
+            "overflowing ocean time is skipped"
+        );
+        assert!(state.sky.time_of_day_hours.is_finite());
+        assert!((0.0..24.0).contains(&state.sky.time_of_day_hours));
+
+        state.day_length_secs = 240.0;
+        state.step(10.0);
+        assert!(state.sky.time_of_day_hours.is_finite());
+        assert!((0.0..24.0).contains(&state.sky.time_of_day_hours));
     }
 
     #[test]
@@ -797,7 +832,11 @@ mod play_state_tests {
         assert!((state.sky.time_of_day_hours - 18.0).abs() < 1e-4);
         assert!((frame.ocean_time - 60.0).abs() < 1e-6);
         assert!((frame.daylight - sky_colors(state.sky).daylight).abs() < 1e-6);
-        assert!(frame.daylight < 1.0, "18:00 is past noon: {}", frame.daylight);
+        assert!(
+            frame.daylight < 1.0,
+            "18:00 is past noon: {}",
+            frame.daylight
+        );
         // Stormy night: fog + particles, no daylight.
         let mut storm = EnvironmentState::from_preset(EnvironmentPreset::stormy_night());
         storm.day_length_secs = 0.0; // frozen at 23:00

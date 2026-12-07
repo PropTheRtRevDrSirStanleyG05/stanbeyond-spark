@@ -353,7 +353,7 @@ impl VideoDecoder for MockDecoder {
 /// A live video playback: asset + state machine + position.
 /// Decoder- and GPU-independent; host code feeds decoded frames to the
 /// renderer and calls [`VideoPlayer::step`] each frame.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct VideoPlayer {
     pub asset: VideoAsset,
     pub state: PlaybackState,
@@ -362,6 +362,38 @@ pub struct VideoPlayer {
     /// Duration in seconds (from the asset, or the decoder once open).
     #[serde(deserialize_with = "deserialize_nonnegative_finite_seconds")]
     pub duration_secs: f32,
+}
+
+impl<'de> Deserialize<'de> for VideoPlayer {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct VideoPlayerData {
+            asset: VideoAsset,
+            state: PlaybackState,
+            position_secs: f32,
+            #[serde(deserialize_with = "deserialize_nonnegative_finite_seconds")]
+            duration_secs: f32,
+        }
+
+        let data = VideoPlayerData::deserialize(deserializer)?;
+        if !data.position_secs.is_finite()
+            || data.position_secs < 0.0
+            || (data.duration_secs > 0.0 && data.position_secs > data.duration_secs)
+        {
+            return Err(serde::de::Error::custom(
+                "video playhead must be finite, non-negative, and within the known duration",
+            ));
+        }
+        Ok(Self {
+            asset: data.asset,
+            state: data.state,
+            position_secs: data.position_secs,
+            duration_secs: data.duration_secs,
+        })
+    }
 }
 
 impl VideoPlayer {
@@ -899,6 +931,27 @@ mod tests {
         let mut bad_asset = serde_json::to_value(asset()).unwrap();
         bad_asset["duration_secs"] = serde_json::Value::from(-1.0);
         assert!(serde_json::from_value::<VideoAsset>(bad_asset).is_err());
+    }
+
+    #[test]
+    fn deserialization_rejects_playheads_outside_known_duration() {
+        let player = VideoPlayer::new(asset());
+        for position in [-0.1, 10.1] {
+            let mut value = serde_json::to_value(&player).unwrap();
+            value["position_secs"] = serde_json::Value::from(position);
+            assert!(
+                serde_json::from_value::<VideoPlayer>(value).is_err(),
+                "playhead {position} must be rejected for a 10-second video"
+            );
+        }
+
+        let mut unknown_duration = VideoPlayer::new(
+            VideoAsset::new("unknown", "cutscenes/unknown.mp4").unwrap(),
+        );
+        unknown_duration.position_secs = 25.0;
+        let json = serde_json::to_string(&unknown_duration).unwrap();
+        let restored: VideoPlayer = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.position_secs, 25.0);
     }
 
     #[test]

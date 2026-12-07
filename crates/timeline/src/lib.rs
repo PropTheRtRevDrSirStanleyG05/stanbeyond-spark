@@ -479,7 +479,8 @@ impl Player {
             .filter(|c| {
                 let reactivated_at_endpoint =
                     !self.active.contains(&c.id) && c.is_active_at(self.time);
-                let crossed_start = c.start > prev_time && c.start <= self.time;
+                let crossed_start =
+                    c.start >= prev_time && c.start <= self.time && !self.active.contains(&c.id);
                 (reactivated_at_endpoint
                     && timeline
                         .winning_clip(&c.track_id, self.time)
@@ -530,7 +531,8 @@ impl Player {
             .iter()
             .filter(|c| {
                 (self.active.contains(&c.id) && !now_active.contains(&c.id))
-                    || (c.start > prev_time
+                    || (c.start >= prev_time
+                        && !self.active.contains(&c.id)
                         && c.start <= self.time
                         && c.end() <= self.time
                         && timeline
@@ -936,6 +938,55 @@ mod tests {
             })
             .collect();
         assert_eq!(starts, vec!["cam1", "dlg1", "mus1"]);
+    }
+
+    #[test]
+    fn first_large_advance_emits_start_and_end_for_time_zero_clip() {
+        let mut timeline = Timeline::new("first-step skip");
+        timeline
+            .tracks
+            .push(Track::new("dialogue", "Dialogue", TrackKind::Dialogue));
+        timeline.clips.push(Clip::new(
+            "opening-line",
+            "dialogue",
+            0.0,
+            0.5,
+            ClipParams::Dialogue {
+                speaker: "Mara".into(),
+                line: "Start here".into(),
+            },
+        ));
+
+        let mut player = Player::new();
+        player.play();
+        let events = player.advance(&timeline, 1.0);
+
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, PlaybackEvent::ClipStarted { clip_id } if clip_id == "opening-line"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, PlaybackEvent::DialogueLine { line, .. } if line == "Start here"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, PlaybackEvent::ClipEnded { clip_id } if clip_id == "opening-line"))
+                .count(),
+            1
+        );
+
+        let later_events = player.advance(&timeline, 0.25);
+        assert!(!later_events
+            .iter()
+            .any(|event| matches!(event, PlaybackEvent::ClipStarted { clip_id } if clip_id == "opening-line")));
     }
 
     #[test]

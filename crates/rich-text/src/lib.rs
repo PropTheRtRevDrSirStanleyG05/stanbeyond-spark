@@ -390,45 +390,51 @@ pub struct LaidOutLine {
 /// estimate (see module docs) — the renderer re-measures exactly.
 pub fn layout(text: &StyledText, max_width_px: f32) -> Vec<LaidOutLine> {
     let max_w = max_width_px.max(1.0);
-    // Tokenize into words: Vec<(char, style)> per word, plus '\n' markers.
     #[derive(Debug)]
     enum Token {
         Word(Vec<(char, TextStyle)>),
+        Spaces(Vec<(char, TextStyle)>),
         Newline,
     }
-    let mut tokens: Vec<Token> = Vec::new();
-    let mut cur: Vec<(char, TextStyle)> = Vec::new();
+    let mut tokens = Vec::new();
+    let mut word = Vec::new();
+    let mut spaces = Vec::new();
     for run in &text.runs {
         for ch in run.text.chars() {
             match ch {
                 '\n' => {
-                    if !cur.is_empty() {
-                        tokens.push(Token::Word(std::mem::take(&mut cur)));
+                    if !word.is_empty() {
+                        tokens.push(Token::Word(std::mem::take(&mut word)));
+                    }
+                    if !spaces.is_empty() {
+                        tokens.push(Token::Spaces(std::mem::take(&mut spaces)));
                     }
                     tokens.push(Token::Newline);
                 }
                 ' ' => {
-                    if !cur.is_empty() {
-                        tokens.push(Token::Word(std::mem::take(&mut cur)));
+                    if !word.is_empty() {
+                        tokens.push(Token::Word(std::mem::take(&mut word)));
                     }
+                    spaces.push((ch, run.style.clone()));
                 }
-                _ => cur.push((ch, run.style.clone())),
+                _ => {
+                    if !spaces.is_empty() {
+                        tokens.push(Token::Spaces(std::mem::take(&mut spaces)));
+                    }
+                    word.push((ch, run.style.clone()));
+                }
             }
         }
     }
-    if !cur.is_empty() {
-        tokens.push(Token::Word(cur));
+    if !word.is_empty() {
+        tokens.push(Token::Word(word));
     }
-
-    let word_width =
-        |w: &[(char, TextStyle)]| -> f32 { w.iter().map(|(_, s)| s.char_advance_px()).sum() };
-    let space_width = |segments: &[(String, TextStyle)]| -> f32 {
-        segments
-            .last()
-            .map(|(_, s)| s.char_advance_px())
-            .unwrap_or_else(|| TextStyle::default().char_advance_px())
+    if !spaces.is_empty() {
+        tokens.push(Token::Spaces(spaces));
+    }
+    let chars_width = |chars: &[(char, TextStyle)]| -> f32 {
+        chars.iter().map(|(_, style)| style.char_advance_px()).sum()
     };
-    // One line under construction: (text, style) segments + width + max font.
     struct Line {
         segments: Vec<(String, TextStyle)>,
         width: f32,
@@ -449,8 +455,8 @@ pub fn layout(text: &StyledText, max_width_px: f32) -> Vec<LaidOutLine> {
             for (ch, style) in chars {
                 self.width += style.char_advance_px();
                 self.max_font = self.max_font.max(style.font_size_px);
-                if let Some((text, s)) = self.segments.last_mut() {
-                    if *s == *style {
+                if let Some((text, existing)) = self.segments.last_mut() {
+                    if *existing == *style {
                         text.push(*ch);
                         continue;
                     }
@@ -458,28 +464,19 @@ pub fn layout(text: &StyledText, max_width_px: f32) -> Vec<LaidOutLine> {
                 self.segments.push((ch.to_string(), style.clone()));
             }
         }
-        fn push_space(&mut self) {
-            if self.is_empty() {
-                return;
-            }
-            let style = self
-                .segments
-                .last()
-                .map(|(_, s)| s.clone())
-                .unwrap_or_default();
-            let w = style.char_advance_px();
-            self.segments.push((" ".to_string(), style));
-            self.width += w;
-        }
         fn finish(self) -> LaidOutLine {
-            let text: String = self.segments.iter().map(|(t, _)| t.as_str()).collect();
-            let runs: Vec<StyledRun> = self
+            let text: String = self
+                .segments
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect();
+            let runs = self
                 .segments
                 .into_iter()
                 .map(|(text, style)| StyledRun { text, style })
                 .collect();
             LaidOutLine {
-                text: text.trim_end().to_string(),
+                text,
                 width_px: self.width,
                 height_px: if self.max_font > 0.0 {
                     self.max_font * 1.2
@@ -490,90 +487,75 @@ pub fn layout(text: &StyledText, max_width_px: f32) -> Vec<LaidOutLine> {
             }
         }
     }
-
-    let mut lines: Vec<LaidOutLine> = Vec::new();
+    let mut lines = Vec::new();
     let mut line = Line::new();
+    let mut pending_spaces: Vec<(char, TextStyle)> = Vec::new();
     for token in tokens {
         match token {
+            Token::Spaces(spaces) => pending_spaces.extend(spaces),
             Token::Newline => {
+                line.push_chars(&pending_spaces);
+                pending_spaces.clear();
                 lines.push(std::mem::replace(&mut line, Line::new()).finish());
             }
             Token::Word(word) => {
-                let w = word_width(&word);
-                if w <= max_w {
-                    // Normal word: wrap to a new line if it does not fit.
-                    let sep = if line.is_empty() {
-                        0.0
-                    } else {
-                        space_width(&line.segments)
-                    };
-                    if !line.is_empty() && line.width + sep + w > max_w {
+                let word_width = chars_width(&word);
+                let separator_width = chars_width(&pending_spaces);
+                if word_width <= max_w {
+                    if !line.is_empty() && line.width + separator_width + word_width > max_w {
                         lines.push(std::mem::replace(&mut line, Line::new()).finish());
+                    } else {
+                        line.push_chars(&pending_spaces);
                     }
-                    if !line.is_empty() {
-                        line.push_space();
-                    }
+                    pending_spaces.clear();
                     line.push_chars(&word);
                 } else {
-                    // Word wider than the box: hard-break it into chunks.
-                    let mut rest: &[(char, TextStyle)] = &word;
+                    let mut rest = word.as_slice();
                     let mut first_chunk = true;
-                    loop {
-                        // Space before the word's first chunk only.
-                        let sep = if first_chunk && !line.is_empty() {
-                            space_width(&line.segments)
+                    while !rest.is_empty() {
+                        let sep = if first_chunk {
+                            separator_width
                         } else {
                             0.0
                         };
                         let avail = max_w - line.width - sep;
                         let mut take = 0usize;
-                        let mut acc = 0.0f32;
-                        for (i, (_, s)) in rest.iter().enumerate() {
-                            let a = s.char_advance_px();
-                            if acc + a > avail {
+                        let mut acc = 0.0;
+                        for (i, (_, style)) in rest.iter().enumerate() {
+                            let advance = style.char_advance_px();
+                            if acc + advance > avail {
                                 break;
                             }
-                            acc += a;
+                            acc += advance;
                             take = i + 1;
                             if acc >= avail {
                                 break;
                             }
                         }
                         if take == 0 && line.is_empty() {
-                            // A single glyph wider than the whole box:
-                            // take it anyway (overflow is unavoidable).
                             take = 1;
                         }
                         if take == 0 {
-                            // Even one char does not fit on this line:
-                            // finish the line and retry on a fresh one.
                             lines.push(std::mem::replace(&mut line, Line::new()).finish());
                             continue;
                         }
-                        if first_chunk && !line.is_empty() {
-                            line.push_space();
+                        if first_chunk {
+                            line.push_chars(&pending_spaces);
+                            pending_spaces.clear();
                         }
                         line.push_chars(&rest[..take]);
                         rest = &rest[take..];
                         first_chunk = false;
-                        if rest.is_empty() {
-                            break;
+                        if !rest.is_empty() {
+                            lines.push(std::mem::replace(&mut line, Line::new()).finish());
                         }
-                        lines.push(std::mem::replace(&mut line, Line::new()).finish());
                     }
                 }
             }
         }
     }
+    line.push_chars(&pending_spaces);
     lines.push(line.finish());
-    if lines.is_empty() {
-        lines.push(LaidOutLine {
-            text: String::new(),
-            width_px: 0.0,
-            height_px: 0.0,
-            runs: Vec::new(),
-        });
-    }
     lines
 }
 
@@ -649,6 +631,20 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "one");
         assert_eq!(lines[1].text, "two");
+    }
+
+    #[test]
+    fn layout_preserves_leading_spaces_before_a_hard_wrapped_word() {
+        let input = "  abcdef";
+        let lines = layout(&StyledText::plain(input), 40.0);
+        let flattened = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("");
+
+        assert_eq!(flattened, input);
+        assert!(lines.iter().all(|line| line.width_px <= 40.0 + 1e-4));
     }
 
     impl LaidOutLine {
@@ -792,6 +788,30 @@ mod tests {
         let json = serde_json::to_string(&st).unwrap();
         let back: StyledText = serde_json::from_str(&json).unwrap();
         assert_eq!(st, back);
+    }
+
+    #[test]
+    fn layout_preserves_literal_spaces_and_newline_boundaries() {
+        for input in ["a  b", "  a", "a  ", "   ", "a  \nb", "a\n  b", "a \n b"] {
+            let lines = layout(&StyledText::plain(input), 1000.0);
+            assert_eq!(
+                lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                input
+            );
+            for line in &lines {
+                assert_eq!(
+                    line.runs
+                        .iter()
+                        .map(|run| run.text.as_str())
+                        .collect::<String>(),
+                    line.text
+                );
+            }
+        }
     }
 
     #[test]

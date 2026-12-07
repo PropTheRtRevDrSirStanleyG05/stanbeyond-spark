@@ -340,9 +340,9 @@ pub fn build_from_spec(
                             material,
                         )
                     })
-                    .unwrap_or_else(|_| unit_cube_body(origin, material))
+                    .or_else(|_| unit_cube_body(origin, material))?
                 }
-                _ => unit_cube_body(origin, material),
+                _ => unit_cube_body(origin, material)?,
             };
             Ok(SoftBodyInstance::Fem(body))
         }
@@ -350,7 +350,10 @@ pub fn build_from_spec(
 }
 
 /// 1 m cube FEM body centred on `origin` (the documented fallback).
-fn unit_cube_body(origin: [f32; 3], material: NeoHookeanMaterial) -> TetrahedralBody {
+fn unit_cube_body(
+    origin: [f32; 3],
+    material: NeoHookeanMaterial,
+) -> Result<TetrahedralBody, SoftBodyError> {
     let half = 0.5;
     let positions = [
         [origin[0] - half, origin[1] - half, origin[2] - half],
@@ -377,7 +380,6 @@ fn unit_cube_body(origin: [f32; 3], material: NeoHookeanMaterial) -> Tetrahedral
         [1, 6, 5],
     ];
     TetrahedralBody::from_convex_surface(positions.to_vec(), triangles.to_vec(), material)
-        .expect("unit cube is a valid convex FEM surface")
 }
 
 #[cfg(test)]
@@ -486,6 +488,19 @@ mod tests {
         match &instance {
             SoftBodyInstance::Fem(body) => assert_eq!(body.tetrahedra.len(), 12),
             _ => panic!("expected FEM body"),
+        }
+    }
+    #[test]
+    fn fem_no_mesh_fallback_propagates_non_finite_origin_errors() {
+        for origin in [
+            [f32::NAN, 0.0, 0.0],
+            [0.0, f32::INFINITY, 0.0],
+            [0.0, 0.0, f32::NEG_INFINITY],
+        ] {
+            assert!(
+                build_from_spec(&spec(SoftBodyKind::Fem), origin, None).is_err(),
+                "non-finite origin {origin:?} should return an error"
+            );
         }
     }
 

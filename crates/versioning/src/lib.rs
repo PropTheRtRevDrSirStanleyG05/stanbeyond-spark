@@ -15,7 +15,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -42,6 +42,8 @@ pub enum VersionError {
     PointNotFound(String),
     #[error("project file missing: {0}")]
     ProjectMissing(PathBuf),
+    #[error("invalid project file name '{0}' (expected one file name inside the project directory)")]
+    InvalidProjectFile(String),
     #[error("serde error: {0}")]
     Serde(#[from] serde_json::Error),
 }
@@ -100,7 +102,11 @@ impl VersionStore {
             project_file,
             mode: StoreMode::CopyFallback,
         };
-        if !force_fallback && git_available() && store.ensure_repo().is_ok() {
+        if !force_fallback
+            && project_file_is_valid(&store.project_file)
+            && git_available()
+            && store.ensure_repo().is_ok()
+        {
             store.mode = StoreMode::Git;
         }
         store
@@ -109,8 +115,16 @@ impl VersionStore {
     pub fn mode(&self) -> StoreMode {
         self.mode
     }
+
+    /// Path to the configured project file. An invalid configured name
+    /// never produces a path outside the project directory; persistence
+    /// operations return [`VersionError::InvalidProjectFile`] instead.
     pub fn project_path(&self) -> PathBuf {
-        self.project_dir.join(&self.project_file)
+        if project_file_is_valid(&self.project_file) {
+            self.project_dir.join(&self.project_file)
+        } else {
+            self.project_dir.clone()
+        }
     }
     fn versions_dir(&self) -> PathBuf {
         self.project_dir.join(".versions")
@@ -144,6 +158,7 @@ impl VersionStore {
     /// Save the current project file as a new restore point.
     /// `message` is shown in the editor's restore-point list.
     pub fn save_snapshot(&self, message: impl Into<String>) -> Result<RestorePoint, VersionError> {
+        validate_project_file(&self.project_file)?;
         let message = message.into();
         let path = self.project_path();
         if !path.exists() {
@@ -221,6 +236,7 @@ impl VersionStore {
     /// List restore points, newest first. Each entry carries its time
     /// + message for the editor's one-click list.
     pub fn list_points(&self) -> Result<Vec<RestorePoint>, VersionError> {
+        validate_project_file(&self.project_file)?;
         match self.mode {
             StoreMode::Git => {
                 let mut points = self.list_git().unwrap_or_default();
@@ -331,6 +347,7 @@ impl VersionStore {
     /// as a fresh restore point ("pre-rollback snapshot ..."), so the
     /// rollback itself is undoable. Returns the pre-rollback point.
     pub fn restore(&self, id: &str) -> Result<RestorePoint, VersionError> {
+        validate_project_file(&self.project_file)?;
         // Confirm the point exists before touching anything.
         let point = self
             .list_points()?
@@ -348,6 +365,25 @@ impl VersionStore {
             }
         }
         Ok(pre)
+    }
+}
+
+fn project_file_is_valid(project_file: &str) -> bool {
+    let path = Path::new(project_file);
+    !project_file.is_empty()
+        && !project_file.contains('/')
+        && !project_file.contains('\\')
+        && path.components().count() == 1
+        && matches!(path.components().next(), Some(Component::Normal(_)))
+}
+
+fn validate_project_file(project_file: &str) -> Result<(), VersionError> {
+    if project_file_is_valid(project_file) {
+        Ok(())
+    } else {
+        Err(VersionError::InvalidProjectFile(
+            project_file.to_string(),
+        ))
     }
 }
 
@@ -531,6 +567,33 @@ mod tests {
             Err(VersionError::ProjectMissing(_))
         ));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn copy_fallback_rejects_project_paths_outside_the_project_root() {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "versioning-path-escape-{n}-{}",
+            std::process::id()
+        ));
+        let project_dir = root.join("project");
+        let outside = root.join("outside.json");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(&outside, b"must remain outside the project").unwrap();
+
+        let traversal = VersionStore::open_copy_fallback(&project_dir, "../outside.json");
+        let traversal_result = traversal.save_snapshot("must be rejected");
+        let absolute = VersionStore::open_copy_fallback(
+            &project_dir,
+            outside.to_string_lossy().into_owned(),
+        );
+        let absolute_result = absolute.save_snapshot("must also be rejected");
+        let outside_contents = fs::read(&outside).unwrap();
+        let _ = fs::remove_dir_all(root);
+
+        assert!(traversal_result.is_err(), "parent traversal must be rejected");
+        assert!(absolute_result.is_err(), "absolute paths must be rejected");
+        assert_eq!(outside_contents, b"must remain outside the project");
     }
 
     #[test]

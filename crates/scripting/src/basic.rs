@@ -1560,6 +1560,31 @@ fn is_identifier(s: &str) -> bool {
         && s.chars()
             .enumerate()
             .all(|(i, c)| c.is_ascii_alphabetic() || c == '_' || (i > 0 && c.is_ascii_digit()))
+        && !matches!(
+            s,
+            "and"
+                | "break"
+                | "do"
+                | "else"
+                | "elseif"
+                | "end"
+                | "false"
+                | "for"
+                | "function"
+                | "goto"
+                | "if"
+                | "in"
+                | "local"
+                | "nil"
+                | "not"
+                | "or"
+                | "repeat"
+                | "return"
+                | "then"
+                | "true"
+                | "until"
+                | "while"
+        )
 }
 
 #[cfg(test)]
@@ -1965,6 +1990,30 @@ end"#
             transpile("FUNCTION f()\nPRINT 1").is_err(),
             "unclosed FUNCTION"
         );
+    }
+    #[test]
+    fn function_names_and_parameters_reject_lua_reserved_words_with_source_line() {
+        assert_eq!(
+            transpile("REM header\nFUNCTION end()"),
+            Err(BasicError {
+                line: 2,
+                message: "FUNCTION needs a name and parameters (e.g. FUNCTION add(a, b))"
+                    .to_string(),
+            })
+        );
+        assert_eq!(
+            transpile("FUNCTION f(end)"),
+            Err(BasicError {
+                line: 1,
+                message: "FUNCTION needs a name and parameters (e.g. FUNCTION add(a, b))"
+                    .to_string(),
+            })
+        );
+        // Basic keywords not reserved by Lua remain valid identifiers.
+        assert!(transpile("FUNCTION endif(endif)\nENDFUNCTION").is_ok());
+        // Lua keywords are case-sensitive, so capitalized spellings
+        // remain valid identifiers in the emitted Lua code.
+        assert!(transpile("FUNCTION End(End)\nENDFUNCTION").is_ok());
     }
 
     #[test]

@@ -10,18 +10,19 @@ use serde::{Deserialize, Serialize};
 
 /// One tick of observed play.
 ///
-/// `deaths` / `damage_taken` are cumulative counters supplied by the
-/// driver. The MCP driver reports 0 for both (the scene has no such
-/// counters — see the crate docs); scripted / game drivers supply
-/// real values.
+/// `deaths` / `damage_taken` are cumulative within the current playtest
+/// session. The runner baselines live play-session counters at the first
+/// snapshot so earlier gameplay is not attributed to this run. The MCP
+/// driver reports 0 for both when the scene has no such counters; scripted
+/// / game drivers supply real values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TickObservation {
     pub tick: u64,
     /// Player position; `None` when the scene has no `Player` object.
     pub player_pos: Option<[f32; 3]>,
-    /// Cumulative deaths so far in this session.
+    /// Cumulative deaths so far in this playtest session.
     pub deaths: u32,
-    /// Cumulative damage taken so far in this session.
+    /// Cumulative damage taken so far in this playtest session.
     pub damage_taken: f32,
     /// Objective progress 0.0–1.0 (1.0 = reached the goal). Derived
     /// from distance to the goal object when one exists, else 0.0.

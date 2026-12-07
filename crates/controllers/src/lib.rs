@@ -371,11 +371,17 @@ fn move_toward(current: f32, target: f32, max_delta: f32) -> f32 {
     }
 }
 
+fn finite_axis(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 fn normalise(x: f32, y: f32) -> (f32, f32) {
-    // Clamp before squaring: infinite axes otherwise make len infinite
-    // and inf/inf yields NaN, poisoning movement and aim outputs.
-    let x = x.clamp(-1.0, 1.0);
-    let y = y.clamp(-1.0, 1.0);
+    let x = finite_axis(x);
+    let y = finite_axis(y);
     let len = (x * x + y * y).sqrt();
     if len > 1e-6 {
         (x / len, y / len)
@@ -415,8 +421,9 @@ pub fn step(
     let dt = dt.clamp(0.0, 0.1);
     match kind {
         ControllerKind::Platformer => {
-            let target_vx = input.move_x.clamp(-1.0, 1.0) * params.speed;
-            let rate = if input.move_x.abs() > 0.01 {
+            let move_x = finite_axis(input.move_x);
+            let target_vx = move_x * params.speed;
+            let rate = if move_x.abs() > 0.01 {
                 params.acceleration
             } else {
                 // No input: decelerate (friction) at the drag rate
@@ -429,9 +436,9 @@ pub fn step(
             if jumped {
                 vy = params.jump_force;
             }
-            let heading = if input.move_x > 0.01 {
+            let heading = if move_x > 0.01 {
                 0.0
-            } else if input.move_x < -0.01 {
+            } else if move_x < -0.01 {
                 180.0
             } else {
                 state.facing_deg
@@ -446,11 +453,13 @@ pub fn step(
             }
         }
         ControllerKind::TopDown => {
-            let (dx, dy) = normalise(input.move_x, input.move_y);
+            let move_x = finite_axis(input.move_x);
+            let move_y = finite_axis(input.move_y);
+            let (dx, dy) = normalise(move_x, move_y);
             let target = (dx * params.speed, dy * params.speed);
             let vx = move_toward(state.velocity.x, target.0, params.acceleration * dt);
             let vy = move_toward(state.velocity.y, target.1, params.acceleration * dt);
-            let (vx, vy) = if input.move_x.abs() < 0.01 && input.move_y.abs() < 0.01 {
+            let (vx, vy) = if move_x.abs() < 0.01 && move_y.abs() < 0.01 {
                 // No input: decay toward rest at the drag rate.
                 let decay = (1.0 - params.drag * dt).max(0.0);
                 (state.velocity.x * decay, state.velocity.y * decay)
@@ -507,7 +516,7 @@ pub fn step(
                 0.0
             };
             let heading = state.facing_deg
-                + params.turn_rate_deg * input.move_x.clamp(-1.0, 1.0) * speed_factor * dt;
+                + params.turn_rate_deg * finite_axis(input.move_x) * speed_factor * dt;
             let heading_rad = heading.to_radians();
             let velocity = Vec3::new(
                 heading_rad.cos() * speed_scalar,
@@ -732,6 +741,39 @@ mod tests {
     }
 
     #[test]
+    fn platformer_non_finite_move_axis_is_neutral() {
+        let params = platformer_params();
+        let mut state = BodyState::at_rest(1.0);
+        state.velocity = Vec3::new(2.0, 1.0, 0.0);
+        state.facing_deg = 30.0;
+        let nan_input = ControllerInput {
+            move_x: f32::NAN,
+            ..Default::default()
+        };
+        let neutral = ControllerInput::default();
+        let out = step(
+            ControllerKind::Platformer,
+            params,
+            nan_input,
+            state,
+            1.0 / 60.0,
+        );
+        let expected = step(
+            ControllerKind::Platformer,
+            params,
+            neutral,
+            state,
+            1.0 / 60.0,
+        );
+        assert_eq!(out, expected, "NaN movement is neutral");
+        assert!(
+            out.velocity.x.is_finite() && out.velocity.y.is_finite() && out.velocity.z.is_finite()
+        );
+        assert!(out.force.x.is_finite() && out.force.y.is_finite() && out.force.z.is_finite());
+        assert!(out.heading_deg.is_finite() && out.speed.is_finite());
+    }
+
+    #[test]
     fn top_down_step_moves_toward_input_direction() {
         let params = ControllerKind::TopDown.default_params();
         let mut state = BodyState::at_rest(1.0);
@@ -765,6 +807,31 @@ mod tests {
             state.velocity = out.velocity;
         }
         assert!(out.speed < 0.01, "drag stops it, got {}", out.speed);
+    }
+
+    #[test]
+    fn top_down_non_finite_move_axis_is_neutral() {
+        let params = ControllerKind::TopDown.default_params();
+        let mut state = BodyState::at_rest(1.0);
+        state.velocity = Vec3::new(3.0, 0.0, 0.0);
+        let nan_input = ControllerInput {
+            move_x: f32::NAN,
+            ..Default::default()
+        };
+        let neutral = ControllerInput::default();
+
+        let out = step(
+            ControllerKind::TopDown,
+            params,
+            nan_input,
+            state,
+            1.0 / 60.0,
+        );
+        let expected = step(ControllerKind::TopDown, params, neutral, state, 1.0 / 60.0);
+
+        assert_eq!(out, expected, "NaN movement is neutral");
+        assert!(out.velocity.x.is_finite() && out.velocity.y.is_finite());
+        assert!(out.heading_deg.is_finite() && out.speed.is_finite());
     }
 
     #[test]
@@ -832,6 +899,27 @@ mod tests {
         );
         // Acceleration is integrated into velocity; do not apply it again as force.
         assert_eq!(out.force, Vec3::zero());
+    }
+
+    #[test]
+    fn car_non_finite_move_axis_is_neutral() {
+        let params = ControllerKind::Car.default_params();
+        let mut state = BodyState::at_rest(1.0);
+        state.velocity = Vec3::new(5.0, 0.0, 0.0);
+        state.facing_deg = 15.0;
+        let nan_input = ControllerInput {
+            move_x: f32::NAN,
+            ..Default::default()
+        };
+        let neutral = ControllerInput::default();
+        let out = step(ControllerKind::Car, params, nan_input, state, 1.0 / 60.0);
+        let expected = step(ControllerKind::Car, params, neutral, state, 1.0 / 60.0);
+        assert_eq!(out, expected, "NaN steering is neutral");
+        assert!(
+            out.velocity.x.is_finite() && out.velocity.y.is_finite() && out.velocity.z.is_finite()
+        );
+        assert!(out.force.x.is_finite() && out.force.y.is_finite() && out.force.z.is_finite());
+        assert!(out.heading_deg.is_finite() && out.speed.is_finite());
     }
 
     #[test]

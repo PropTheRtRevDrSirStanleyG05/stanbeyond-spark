@@ -62,6 +62,8 @@
 //!   counters, read live by [`McpDriver`] from `read_scene` (see
 //!   the `driver` module docs for what counts as a death / damage
 //!   and the `record_*` call-site spec for the host play loop).
+//!   Reports subtract the first snapshot, so counters from earlier
+//!   play in the same session are not attributed to this run.
 //!   They are 0 only when the play loop recorded nothing — e.g. the
 //!   standalone server's simulated play test, where nothing ever
 //!   hits the player. Difficulty verdicts from a live session can

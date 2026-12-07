@@ -290,7 +290,7 @@ pub fn fracture(
                 let piece_speed = speed * (0.4 + 0.6 * proximity);
                 let velocity = [
                     away[0] * piece_speed + jitter(id, 0) * 0.15 * speed,
-                    away[1] * piece_speed + jitter(id, 1) * 0.15 * speed + 0.5,
+                    away[1] * piece_speed + jitter(id, 1) * 0.15 * speed,
                     away[2] * piece_speed + jitter(id, 2) * 0.15 * speed,
                 ];
                 pieces.push(Piece {
@@ -563,6 +563,36 @@ mod tests {
             }
             // Hull is a real 8-vertex box.
             assert_eq!(piece.hull_vertices().len(), 8);
+        }
+    }
+
+    #[test]
+    fn low_and_zero_speed_fragments_do_not_launch_toward_impact() {
+        let impact = [0.0, 3.0, 0.0]; // above the prop; fragments lie below it
+        for speed in [0.01, 0.0] {
+            let mut prop = crate_prop();
+            prop.plan.min_piece_speed = speed;
+            prop.plan.max_piece_speed = speed;
+            let pieces = match fracture(&prop, 10.0, impact, [0.0, -1.0, 0.0]).unwrap() {
+                FractureResult::Fractured { pieces } => pieces,
+                FractureResult::Intact { .. } => panic!("threshold impact must fracture"),
+            };
+
+            for piece in &pieces {
+                let center_from_impact = sub(piece.center, impact);
+                let dot: f32 = piece.velocity[0] * center_from_impact[0]
+                    + piece.velocity[1] * center_from_impact[1]
+                    + piece.velocity[2] * center_from_impact[2];
+                assert!(
+                    dot >= 0.0,
+                    "speed {speed}: piece {} velocity {:?} points toward impact (dot {dot})",
+                    piece.id,
+                    piece.velocity
+                );
+                if speed == 0.0 {
+                    assert_eq!(piece.velocity, [0.0; 3], "zero-speed plan stays at zero");
+                }
+            }
         }
     }
 

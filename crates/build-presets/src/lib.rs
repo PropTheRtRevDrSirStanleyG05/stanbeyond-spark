@@ -95,8 +95,11 @@ pub enum QualityMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LightingTier {
+    #[serde(rename = "raster_pbr")]
     Raster,
+    #[serde(rename = "ray_traced_shadows_reflections")]
     RtShadowsReflections,
+    #[serde(rename = "ray_traced_global_illumination")]
     RtGlobalIllumination,
     FullPathTracing,
 }
@@ -284,6 +287,29 @@ mod tests {
         // Target serialises as lowercase, matching the dropdown values.
         let json = serde_json::to_string(&ExportTarget::AppImage).unwrap();
         assert_eq!(json, "\"appimage\"");
+    }
+
+    #[test]
+    fn lighting_tier_serde_names_match_engine_core() {
+        let cases = [
+            (LightingTier::Raster, "\"raster_pbr\""),
+            (
+                LightingTier::RtShadowsReflections,
+                "\"ray_traced_shadows_reflections\"",
+            ),
+            (
+                LightingTier::RtGlobalIllumination,
+                "\"ray_traced_global_illumination\"",
+            ),
+            (LightingTier::FullPathTracing, "\"full_path_tracing\""),
+        ];
+        for (tier, expected) in cases {
+            assert_eq!(serde_json::to_string(&tier).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_str::<LightingTier>(expected).unwrap(),
+                tier
+            );
+        }
     }
 
     #[test]

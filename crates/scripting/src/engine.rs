@@ -56,6 +56,7 @@ use mlua::{
 #[cfg(not(target_family = "wasm"))]
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -71,14 +72,63 @@ use crate::ScriptError;
 pub(crate) struct Shared {
     pub(crate) scene: Scene,
     pub(crate) next_id: Option<u64>,
-    pub(crate) logs: Vec<String>,
+    pub(crate) logs: VecDeque<String>,
+    pub(crate) log_bytes: usize,
     /// Bounded renderer-independent commands emitted by Lua or Basic.
     pub(crate) draw_commands: Vec<ScriptDrawCommand>,
     /// The active control-binding profile (edited by BIND etc.).
     pub(crate) controls: InputMap,
 }
 
+pub(crate) const MAX_CAPTURED_LOG_ENTRIES: usize = 1024;
+pub(crate) const MAX_CAPTURED_LOG_BYTES: usize = 1024 * 1024;
+const MAX_CAPTURED_LOG_ENTRY_BYTES: usize = 16 * 1024;
+const LOG_TRUNCATION_MARKER: &str = "…[truncated]";
+
 impl Shared {
+    /// Retain only recent log messages within both the entry and byte caps.
+    /// Oversized messages keep their UTF-8-safe prefix and are marked.
+    pub(crate) fn push_log(&mut self, mut message: String) {
+        if message.len() > MAX_CAPTURED_LOG_ENTRY_BYTES {
+            let prefix_limit = MAX_CAPTURED_LOG_ENTRY_BYTES - LOG_TRUNCATION_MARKER.len();
+            let mut prefix_end = prefix_limit;
+            while !message.is_char_boundary(prefix_end) {
+                prefix_end -= 1;
+            }
+            let mut truncated = String::with_capacity(MAX_CAPTURED_LOG_ENTRY_BYTES);
+            truncated.push_str(&message[..prefix_end]);
+            truncated.push_str(LOG_TRUNCATION_MARKER);
+            message = truncated;
+        }
+
+        let message_bytes = message.len();
+        while self.logs.len() >= MAX_CAPTURED_LOG_ENTRIES
+            || self.log_bytes.saturating_add(message_bytes) > MAX_CAPTURED_LOG_BYTES
+        {
+            let Some(oldest) = self.logs.pop_front() else {
+                break;
+            };
+            self.log_bytes = self.log_bytes.saturating_sub(oldest.len());
+        }
+        self.log_bytes += message_bytes;
+        self.logs.push_back(message);
+    }
+
+    pub(crate) fn extend_logs(&mut self, messages: impl IntoIterator<Item = String>) {
+        for message in messages {
+            self.push_log(message);
+        }
+    }
+
+    pub(crate) fn recent_logs(&self) -> Vec<String> {
+        self.logs.iter().cloned().collect()
+    }
+
+    pub(crate) fn clear_logs(&mut self) {
+        self.logs.clear();
+        self.log_bytes = 0;
+    }
+
     pub(crate) fn allocate_object_id(&mut self) -> Option<String> {
         let next = self.next_id?;
         self.next_id = next.checked_add(1);
@@ -324,7 +374,8 @@ impl ScriptEngine {
         let state = Arc::new(Mutex::new(Shared {
             scene,
             next_id,
-            logs: Vec::new(),
+            logs: VecDeque::new(),
+            log_bytes: 0,
             draw_commands: Vec::new(),
             controls: InputMap::default(),
         }));
@@ -446,8 +497,7 @@ impl ScriptEngine {
                             Ok(true)
                         }
                         None => {
-                            s.logs
-                                .push(format!("move_object: unknown object id `{}`", id));
+                            s.push_log(format!("move_object: unknown object id `{}`", id));
                             Ok(false)
                         }
                     }
@@ -461,13 +511,12 @@ impl ScriptEngine {
                 .create_function(move |lua, (id, key, value): (String, String, Value)| {
                     let mut s = st.lock().unwrap();
                     let Some(obj) = find_object_mut(&mut s.scene, &id) else {
-                        s.logs
-                            .push(format!("set_property: unknown object id `{}`", id));
+                        s.push_log(format!("set_property: unknown object id `{}`", id));
                         return Ok(false);
                     };
                     let ok = apply_property(lua, obj, &key, &value)?;
                     if !ok {
-                        s.logs.push(format!(
+                        s.push_log(format!(
                             "set_property: unknown key `{}` for object `{}`",
                             key, id
                         ));
@@ -500,8 +549,7 @@ impl ScriptEngine {
                 .position(|o| o.id == id)
                 .or_else(|| s.scene.objects.iter().position(|o| o.name == id))
             else {
-                s.logs
-                    .push(format!("destroy_object: unknown object id `{}`", id));
+                s.push_log(format!("destroy_object: unknown object id `{}`", id));
                 return Ok(false);
             };
             s.scene.objects.remove(pos);
@@ -561,8 +609,7 @@ impl ScriptEngine {
                     if path.trim().is_empty() {
                         st.lock()
                             .unwrap()
-                            .logs
-                            .push("import_glb: empty path".to_string());
+                            .push_log("import_glb: empty path".to_string());
                         return Ok(None);
                     }
                     let name = match name {
@@ -579,13 +626,12 @@ impl ScriptEngine {
                     };
                     let mut s = st.lock().unwrap();
                     let Some(id) = s.allocate_object_id() else {
-                        s.logs
-                            .push("import_glb: object ID space exhausted".to_string());
+                        s.push_log("import_glb: object ID space exhausted".to_string());
                         return Ok(None);
                     };
                     let obj = GameObject::model_3d(&id, &name, &path);
                     s.scene.objects.push(obj);
-                    s.logs.push(format!("imported GLB {} as {}", path, name));
+                    s.push_log(format!("imported GLB {} as {}", path, name));
                     Ok(Some(id))
                 })?;
         globals.set("import_glb", import_glb)?;
@@ -600,7 +646,7 @@ impl ScriptEngine {
                     Ok(true)
                 }
                 None => {
-                    s.logs.push(format!(
+                    s.push_log(format!(
                         "set_quality: unknown mode `{}` (expected AUTO, RASTER, RAYTRACED or PATHTRACING)",
                         mode
                     ));
@@ -624,7 +670,7 @@ impl ScriptEngine {
                     let mut s = st.lock().unwrap();
                     let action = action.to_ascii_lowercase();
                     if !KNOWN_ACTIONS.contains(&action.as_str()) {
-                        s.logs.push(format!(
+                        s.push_log(format!(
                             "bind_control: unknown action `{}` (expected one of {})",
                             action,
                             KNOWN_ACTIONS.join(", ")
@@ -647,7 +693,7 @@ impl ScriptEngine {
                     let mut s = st.lock().unwrap();
                     let action = action.to_ascii_lowercase();
                     if !KNOWN_ACTIONS.contains(&action.as_str()) {
-                        s.logs.push(format!(
+                        s.push_log(format!(
                             "bind_control_add: unknown action `{}` (expected one of {})",
                             action,
                             KNOWN_ACTIONS.join(", ")
@@ -667,7 +713,7 @@ impl ScriptEngine {
             let mut s = st.lock().unwrap();
             let action = action.to_ascii_lowercase();
             if !KNOWN_ACTIONS.contains(&action.as_str()) {
-                s.logs.push(format!(
+                s.push_log(format!(
                     "unbind_control: unknown action `{}` (expected one of {})",
                     action,
                     KNOWN_ACTIONS.join(", ")
@@ -706,7 +752,7 @@ impl ScriptEngine {
                 lines.push(format!("{}: {}", action, labels.join(", ")));
             }
             let n = lines.len() as u64;
-            s.logs.extend(lines);
+            s.extend_logs(lines);
             Ok(n)
         })?;
         globals.set("list_controls", list_controls)?;
@@ -750,7 +796,7 @@ impl ScriptEngine {
         let st = self.state.clone();
         let print_fn = self.lua.create_function(move |_, args: MultiValue| {
             let parts: Vec<String> = args.iter().map(value_to_string).collect();
-            st.lock().unwrap().logs.push(parts.join("\t"));
+            st.lock().unwrap().push_log(parts.join("\t"));
             Ok(())
         })?;
         globals.set("print", print_fn.clone())?;
@@ -919,8 +965,7 @@ impl ScriptEngine {
                         trace_state
                             .lock()
                             .unwrap()
-                            .logs
-                            .push(format!("trace: line {line}"));
+                            .push_log(format!("trace: line {line}"));
                     }
                 }
                 _ => {}
@@ -1044,14 +1089,15 @@ impl ScriptEngine {
         state.scene = scene;
     }
 
-    /// Lines captured by Lua `print` / `log`, plus engine warnings.
+    /// Most recent captured output and engine warnings, oldest first.
+    /// The retained history is bounded by entry count and total bytes.
     pub fn logs(&self) -> Vec<String> {
-        self.state.lock().unwrap().logs.clone()
+        self.state.lock().unwrap().recent_logs()
     }
 
     /// Clear the captured log.
     pub fn clear_logs(&self) {
-        self.state.lock().unwrap().logs.clear();
+        self.state.lock().unwrap().clear_logs();
     }
 }
 
@@ -1098,7 +1144,7 @@ fn finite_f32(value: f64) -> Option<f32> {
     narrowed.is_finite().then_some(narrowed)
 }
 
-fn finite_vec3(x: f64, y: f64, z: f64) -> Option<Vec3> {
+pub(crate) fn finite_vec3(x: f64, y: f64, z: f64) -> Option<Vec3> {
     Some(Vec3::new(finite_f32(x)?, finite_f32(y)?, finite_f32(z)?))
 }
 
@@ -2281,6 +2327,44 @@ ENDIF
             msg.contains("line 3") && msg.contains("unclosed"),
             "Basic error should name line 3, got: {msg}"
         );
+    }
+
+    #[test]
+    fn captured_logs_are_bounded_and_keep_the_most_recent_messages() {
+        let engine = ScriptEngine::new().unwrap();
+        {
+            let mut shared = engine.state.lock().unwrap();
+            for index in 0..MAX_CAPTURED_LOG_ENTRIES + 2 {
+                shared.push_log(format!("entry-{index}"));
+            }
+        }
+        let entries = engine.logs();
+        assert_eq!(entries.len(), MAX_CAPTURED_LOG_ENTRIES);
+        assert_eq!(entries.first().map(String::as_str), Some("entry-2"));
+        assert_eq!(entries.last().map(String::as_str), Some("entry-1025"));
+
+        engine.clear_logs();
+        {
+            let mut shared = engine.state.lock().unwrap();
+            let large_utf8 = "🌱".repeat(MAX_CAPTURED_LOG_ENTRY_BYTES);
+            for index in 0..100 {
+                shared.push_log(format!("latest-{index}:{large_utf8}"));
+            }
+            let retained_bytes: usize = shared.logs.iter().map(String::len).sum();
+            assert_eq!(shared.log_bytes, retained_bytes);
+            assert!(retained_bytes <= MAX_CAPTURED_LOG_BYTES);
+        }
+        let entries = engine.logs();
+        assert!(entries.len() < MAX_CAPTURED_LOG_ENTRIES);
+        assert!(entries
+            .iter()
+            .all(|entry| entry.len() <= MAX_CAPTURED_LOG_ENTRY_BYTES));
+        assert!(entries.last().unwrap().starts_with("latest-99:"));
+        assert!(entries.last().unwrap().ends_with(LOG_TRUNCATION_MARKER));
+
+        engine.clear_logs();
+        assert!(engine.logs().is_empty());
+        assert_eq!(engine.state.lock().unwrap().log_bytes, 0);
     }
 
     #[test]

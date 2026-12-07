@@ -22,7 +22,7 @@
 //! most urgent transitions first.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -210,10 +210,8 @@ impl Enemy {
     }
 
     fn transition(&mut self, next: EnemyState) {
-        if next != self.state {
-            self.state = next;
-            self.state_time = 0.0;
-        }
+        self.state = next;
+        self.state_time = 0.0;
     }
 
     /// One headless step: advance `dt` seconds, evaluate rows in order,
@@ -318,9 +316,35 @@ fn next_rand(state: &mut u64) -> u64 {
 }
 
 /// A small registry of enemies, for the game loop to step in bulk.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct EnemyRegistry {
     pub enemies: Vec<Enemy>,
+}
+
+impl<'de> Deserialize<'de> for EnemyRegistry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct EnemyRegistryData {
+            enemies: Vec<Enemy>,
+        }
+
+        let data = EnemyRegistryData::deserialize(deserializer)?;
+        let mut ids = HashSet::with_capacity(data.enemies.len());
+        for enemy in &data.enemies {
+            if !ids.insert(enemy.id.as_str()) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate enemy id '{}'",
+                    enemy.id
+                )));
+            }
+        }
+        Ok(Self {
+            enemies: data.enemies,
+        })
+    }
 }
 
 impl EnemyRegistry {
@@ -576,6 +600,29 @@ mod tests {
     }
 
     #[test]
+    fn timer_self_transition_resets_state_time() {
+        let mut e = Enemy::new("sentry", (0.0, 0.0));
+        e.state = EnemyState::Idle;
+        e.state_time = 0.8;
+        e.rows = vec![AiRow::new(
+            EnemyState::Idle,
+            Condition::TimerElapsed { seconds: 1.0 },
+            EnemyState::Idle,
+        )];
+        let ctx = AiContext::new("player", (100.0, 0.0));
+
+        e.step(0.3, &ctx);
+
+        assert_eq!(e.state, EnemyState::Idle);
+        assert_eq!(e.state_time, 0.0, "self-transition resets the timer");
+
+        e.step(0.5, &ctx);
+
+        assert_eq!(e.state, EnemyState::Idle);
+        assert_eq!(e.state_time, 0.5, "timer accumulates after the reset");
+    }
+
+    #[test]
     fn flag_condition_gates_transition() {
         let mut e = Enemy::new("boss", (0.0, 0.0));
         e.state = EnemyState::Idle;
@@ -656,6 +703,18 @@ mod tests {
         let e = guard();
         let back = Enemy::from_json(&e.to_json().unwrap()).unwrap();
         assert_eq!(e, back);
+    }
+
+    #[test]
+    fn registry_deserialization_rejects_duplicate_enemy_ids() {
+        let registry = EnemyRegistry {
+            enemies: vec![
+                Enemy::new("duplicate", (0.0, 0.0)),
+                Enemy::new("duplicate", (1.0, 0.0)),
+            ],
+        };
+        let serialized = serde_json::to_string(&registry).unwrap();
+        assert!(serde_json::from_str::<EnemyRegistry>(&serialized).is_err());
     }
 
     #[test]

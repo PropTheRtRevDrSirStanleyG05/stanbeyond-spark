@@ -170,6 +170,15 @@ impl<S: RollbackSim> RollbackSession<S> {
         self.input_delay
     }
 
+    /// The greatest remote tick accepted ahead of the local simulation.
+    /// The allowance covers the configured input delay plus the wire
+    /// protocol's complete redundancy window.
+    pub fn max_acceptable_future_tick(&self) -> u64 {
+        self.current_tick.saturating_add(
+            u64::from(self.input_delay) + crate::transport::INPUT_REDUNDANCY as u64,
+        )
+    }
+
     /// Next tick to simulate.
     pub fn current_tick(&self) -> u64 {
         self.current_tick
@@ -523,9 +532,18 @@ impl<S: RollbackSim> RollbackSession<S> {
     /// [`confirmed_prefix`](Self::confirmed_prefix)): a checksum sent
     /// from a predicted state goes stale when its sender rolls back,
     /// so comparing it early would report a false desync.
-    pub fn note_remote_checksum(&mut self, tick: u64, sum: u64) {
+    pub fn note_remote_checksum(&mut self, tick: u64, sum: u64) -> bool {
+        let oldest_acceptable_tick = self.current_tick.saturating_sub(self.max_history as u64);
+        let newest_acceptable_tick = self.max_acceptable_future_tick();
+        self.remote_checksums.retain(|&pending_tick, _| {
+            pending_tick >= oldest_acceptable_tick && pending_tick <= newest_acceptable_tick
+        });
+        if tick < oldest_acceptable_tick || tick > newest_acceptable_tick {
+            return false;
+        }
         self.remote_checksums.insert(tick, sum);
         self.verify_pending_checksums();
+        true
     }
 
     /// Compare every held remote checksum against the local one, for
@@ -818,6 +836,26 @@ mod tests {
             Some(future),
             "the confirmed input becomes the prediction source after it is applied"
         );
+    }
+
+    #[test]
+    fn pending_remote_checksums_are_bounded_to_recent_simulated_ticks() {
+        let mut session = RollbackSession::with_options(DeterministicSim::new(), 0, 0, 4);
+
+        session.note_remote_checksum(u64::MAX, 123);
+        assert!(
+            !session.remote_checksums.contains_key(&u64::MAX),
+            "an impossible far-future checksum must not be retained"
+        );
+
+        for tick in 0..100 {
+            session.advance();
+            session.note_remote_checksum(tick, tick);
+            assert!(
+                session.remote_checksums.len() <= 4,
+                "pending checksums exceeded the four-tick history bound"
+            );
+        }
     }
 
     #[test]

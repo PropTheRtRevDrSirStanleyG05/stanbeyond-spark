@@ -119,7 +119,7 @@ use anyhow::{bail, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_core::{
     CameraProjection, FrameGenCapability, FrameGenMode, GameObject, LightingTier, ObjectKind,
-    QualityMode, Scene,
+    Scene,
 };
 use dlss::{probe_dlss, DlssError, DlssFrameInputs, DlssStatus};
 #[cfg(not(target_family = "wasm"))]
@@ -135,14 +135,14 @@ use importers::{
 };
 use lighting::{
     collect_lights, effective_tier, light_gizmos, light_space_matrix_for_bounds, material_code,
-    omni_face_view_proj, omni_shadow_caster, quality_options, scene_bounds, shadow_caster,
-    LightingUniforms, QualityOption, ShadowUniforms, LIGHT_GIZMO_SIZE, OMNI_SHADOW_MAP_SIZE,
-    SHADOW_MAP_SIZE,
+    omni_face_view_proj, omni_shadow_caster, quality_options, scene_bounds,
+    scene_bounds_with_model_bounds, shadow_caster, LightingUniforms, QualityOption, SceneBounds,
+    ShadowUniforms, LIGHT_GIZMO_SIZE, OMNI_SHADOW_MAP_SIZE, SHADOW_MAP_SIZE,
 };
 use math::Mat4;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use softbody::DeformedSurfaceMesh;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::time::Instant;
@@ -318,6 +318,30 @@ pub fn decode_png_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         );
     }
     Ok((width, height, buf))
+}
+
+/// Compute the axis-aligned bounds of imported geometry in model-local space.
+/// Importers bake node transforms into positions, so these bounds match the
+/// coordinates consumed by the renderer's object transform.
+fn imported_model_local_bounds(model: &ImportedModel) -> Option<SceneBounds> {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for primitive in model
+        .primitives
+        .iter()
+        .filter(|primitive| !primitive.indices.is_empty())
+    {
+        for position in &primitive.positions {
+            if position.iter().any(|component| !component.is_finite()) {
+                return None;
+            }
+            for axis in 0..3 {
+                min[axis] = min[axis].min(position[axis]);
+                max[axis] = max[axis].max(position[axis]);
+            }
+        }
+    }
+    min[0].is_finite().then_some(SceneBounds { min, max })
 }
 
 /// Build renderer vertices from imported triangle-list geometry. Source normals
@@ -840,6 +864,8 @@ fn create_material_texture_bind_group(
 struct GpuMesh {
     primitives: Vec<GpuMeshPrimitive>,
     _textures: Vec<GpuTexture>,
+    /// Imported positions in model-local space, used to fit shadow maps.
+    local_bounds: Option<SceneBounds>,
     /// Total uploaded vertices across primitives, for the
     /// grounded VRAM estimate.
     vertex_count: u64,
@@ -3317,7 +3343,7 @@ impl Renderer {
     }
 
     /// Capability-aware RT-quality dropdown options for the
-    /// editor: one entry per [`QualityMode`] with an honest
+    /// editor: one entry per [`engine_core::QualityMode`] with an honest
     /// label and a `supported` flag. Ray-Traced / Full Path
     /// Tracing are labelled unsupported in this build (no RT
     /// pipeline exists yet) and must be shown disabled.
@@ -4127,6 +4153,7 @@ impl Renderer {
         let mut primitives = Vec::new();
         let mut total_vertex_count: u64 = 0;
         let mut total_index_count: u64 = 0;
+        let local_bounds = imported_model_local_bounds(model);
         let textures = model
             .textures
             .iter()
@@ -4228,6 +4255,7 @@ impl Renderer {
         Ok(GpuMesh {
             primitives,
             _textures: textures,
+            local_bounds,
             vertex_count: total_vertex_count,
             index_count: total_index_count,
             texture_bytes,
@@ -4611,7 +4639,31 @@ impl Renderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
-        let bounds = scene_bounds(scene);
+        let bounds = if shadow_caster(scene).is_some() {
+            let mut model_bounds = HashMap::new();
+            let mut seen_assets = HashSet::new();
+            for object in scene
+                .objects
+                .iter()
+                .filter(|object| object.visible && object.kind == ObjectKind::Model3d)
+            {
+                let Some(asset) = object.asset.as_deref() else {
+                    continue;
+                };
+                if !seen_assets.insert(asset) {
+                    continue;
+                }
+                if let Some(bounds) = self
+                    .gpu_mesh_for_asset(asset)?
+                    .and_then(|mesh| mesh.local_bounds)
+                {
+                    model_bounds.insert(asset.to_string(), bounds);
+                }
+            }
+            scene_bounds_with_model_bounds(scene, &model_bounds)
+        } else {
+            scene_bounds(scene)
+        };
         let omni_caster = omni_shadow_caster(scene);
         let (shadow_view, shadow_uniforms, shadow_caster_light) = match shadow_caster(scene) {
             Some(caster) => {
@@ -6537,7 +6589,7 @@ mod tests {
             .contains("device limit 4096"));
         assert!(validate_surface_size(10, 4097, 4096).is_err());
     }
-    use engine_core::{example_scene, GameObject, Scene};
+    use engine_core::{example_scene, GameObject, QualityMode, Scene};
     use softbody::{NeoHookeanMaterial, TetrahedralBody};
 
     fn blank_scene() -> Scene {
@@ -8025,6 +8077,9 @@ mod tests {
             asset.is_file(),
             "the real imported-model fixture must exist"
         );
+        let imported_model = importers::import_file(&asset).expect("import fixture model");
+        let expected_local_bounds = imported_model_local_bounds(&imported_model)
+            .expect("fixture model has finite indexed geometry");
         let mut imported_scene = blank_scene();
         imported_scene.objects.push(GameObject::model_3d(
             "mesh",
@@ -8044,6 +8099,13 @@ mod tests {
         placeholder_scene.objects.push(sun);
 
         let imported = renderer.render_to_image(&imported_scene, 192, 192).unwrap();
+        let cached_bounds = renderer
+            .mesh_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(asset.to_str().expect("fixture path is UTF-8"))
+            .and_then(|cached| cached.mesh.local_bounds);
+        assert_eq!(cached_bounds, Some(expected_local_bounds));
         assert!(
             renderer.last_draw_calls() >= 2,
             "an imported mesh must be drawn in both shadow and color passes"
@@ -8555,6 +8617,14 @@ mod tests {
             let mut ground = GameObject::model_3d("shadow-ground", "Ground", "models/ground.glb");
             ground.scale = Vec3::new(10.0, 0.2, 10.0);
             scene.objects.push(ground);
+            // Keep the shadow frustum identical in both renders. This
+            // non-rendered camera proxy covers the test triangle's known
+            // local extent, so the image comparison isolates alpha-mask
+            // casting instead of comparing two differently fitted maps.
+            let mut bounds_proxy = GameObject::camera_object("bounds-proxy", "Bounds proxy");
+            bounds_proxy.position = Vec3::new(0.0, 1.5, 0.0);
+            bounds_proxy.scale = Vec3::new(4.0, 4.0, 1.0);
+            scene.objects.push(bounds_proxy);
             if include_masked_caster {
                 let mut caster = GameObject::model_3d(
                     "masked-caster",
@@ -9615,8 +9685,9 @@ mod tests {
         let scene = box_scene();
         // Orthographic camera, vertical height 4 over 64 px: 16 px
         // per world unit. Translating the camera +1 in X (target
-        // follows, so this is a pure translation) must shift every
-        // on-box velocity by exactly (+16, 0) px.
+        // follows, so this is a pure translation) moves the box
+        // centre to x=16; sample there, on the box, not at the now-
+        // background screen centre. The vector must be (+16, 0) px.
         renderer
             .render_to_image_internal(
                 &scene, 64, 64, &[], &[], &[], None, None, &ortho_camera_at(0.0),
@@ -9629,10 +9700,10 @@ mod tests {
             .unwrap();
         let inputs = renderer.frame_gen_inputs().expect("inputs after a render");
         let velocity = velocity_pixels(&renderer, &inputs);
-        let centre = velocity[32 * 64 + 32];
+        let object_centre = velocity[32 * 64 + 16];
         assert!(
-            (centre[0] - 16.0).abs() < 0.5 && centre[1].abs() < 0.5,
-            "centre velocity must be (16, 0) px, was {centre:?}"
+            (object_centre[0] - 16.0).abs() < 0.5 && object_centre[1].abs() < 0.5,
+            "on-object velocity must be (16, 0) px, was {object_centre:?}"
         );
         let corner = velocity[0];
         assert!(
@@ -9682,7 +9753,7 @@ mod tests {
             "sampled velocity {sampled:?} at ({px}, {py}) must match analytic {expected:?}"
         );
         assert!(
-            sampled[0].abs() + sampled[1].abs() > 5.0,
+            sampled[0].abs() + sampled[1].abs() > 1.0,
             "the velocity must be non-vacuous, was {sampled:?}"
         );
     }

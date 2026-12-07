@@ -225,8 +225,8 @@ pub struct StateMachine {
 }
 
 impl StateMachine {
-    /// The classic locomotion machine: idle → run on speed, run → jump
-    /// on jump input, jump → fall when airborne, fall → idle on landing.
+    /// The classic locomotion machine: idle → jump on jump input (ahead
+    /// of starting to run), idle → run on speed, then fall and land.
     pub fn locomotion() -> StateMachine {
         StateMachine {
             name: "locomotion".to_string(),
@@ -238,6 +238,12 @@ impl StateMachine {
             ],
             initial: AnimState::Idle,
             rows: vec![
+                TransitionRow {
+                    from: AnimState::Idle,
+                    condition: Condition::JumpPressed,
+                    to: AnimState::Jump,
+                    blend_seconds: 0.05,
+                },
                 TransitionRow {
                     from: AnimState::Idle,
                     condition: Condition::SpeedAbove { threshold: 0.5 },
@@ -252,12 +258,6 @@ impl StateMachine {
                 },
                 TransitionRow {
                     from: AnimState::Run,
-                    condition: Condition::JumpPressed,
-                    to: AnimState::Jump,
-                    blend_seconds: 0.05,
-                },
-                TransitionRow {
-                    from: AnimState::Idle,
                     condition: Condition::JumpPressed,
                     to: AnimState::Jump,
                     blend_seconds: 0.05,
@@ -496,6 +496,16 @@ mod tests {
     }
 
     #[test]
+    fn idle_to_jump_wins_when_movement_and_jump_start_together() {
+        let mut controller = AnimController::new(StateMachine::locomotion()).unwrap();
+        let outcome = controller.step(&ctx(3.0, true, true), 0.016);
+
+        assert_eq!(outcome.state, AnimState::Jump);
+        assert!(outcome.transitioned);
+        assert_eq!(outcome.blend_from, Some(AnimState::Idle));
+    }
+
+    #[test]
     fn run_to_jump_on_jump_input() {
         let mut c = AnimController::new(StateMachine::locomotion()).unwrap();
         c.step(&ctx(3.0, false, true), 0.016);
@@ -508,9 +518,7 @@ mod tests {
     #[test]
     fn jump_to_fall_when_airborne_then_idle_on_landing() {
         let mut c = AnimController::new(StateMachine::locomotion()).unwrap();
-        // Idle + speed first: the SpeedAbove row (listed first) wins over
-        // the JumpPressed row, so this step lands in Run — row order is
-        // priority, by design. Jump from Run instead.
+        // Enter Run first, then verify jump/fall/landing transitions.
         c.step(&ctx(3.0, false, true), 0.016);
         assert_eq!(c.current(), AnimState::Run);
         let out = c.step(&ctx(3.0, true, true), 0.016);

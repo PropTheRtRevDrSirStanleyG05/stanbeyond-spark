@@ -49,7 +49,10 @@ value is a clean `WorldStateError::BadSaveData`, never a panic.
 Standalone store: `WorldStateStore::new(dir)` reads/writes
 `world_state.json` in a directory the caller passes explicitly
 (again because the saves directory is not exposed by `save-system`).
-A missing file loads as an empty world state.
+A missing file loads as an empty world state. An unversioned legacy
+plain-variable file is migrated to v1 automatically by `load`
+(`load_migrated` remains available for callers preferring an explicit
+migration call). Unknown format versions are rejected.
 
 ## Editor-UI seam (for the shell/editor worker)
 
@@ -72,9 +75,6 @@ were sufficient.
 ## What is NOT here (honest gaps)
 
 - No UI, no cloud saves — local JSON only, same as `save-system`.
-- No version migration yet — `format_version` is recorded (1) so a
-  future loader can branch; a future-schema file currently fails as a
-  serde error, same as `save-system`'s `Corrupt` behaviour.
 - No per-object undo — deltas accumulate; "reset world" is all-or-nothing.
 - NPC positions are last-known snapshots, not live tracking — the
   runtime must call `set_npc_position` (e.g. from

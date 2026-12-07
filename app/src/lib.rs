@@ -101,6 +101,7 @@ pub const DEFAULT_PROJECT_PATH: &str = "stanbeyond-project.json";
 pub struct PlaySession {
     scene: Scene,
     world: PhysicsWorld,
+    step_accumulator: f32,
     ticks: u64,
     /// Live play score (event rows add to it).
     score: u32,
@@ -123,6 +124,9 @@ pub struct PlaySession {
     /// fracture prop names from the seams tick) — feeds
     /// `on_destroy` rows via the next tick's contexts.
     destroyed_last_tick: Vec<String>,
+    /// Display names of objects removed by event rows on the previous
+    /// tick; `on_destroy` accepts either an object ID or its name.
+    destroyed_names_last_tick: Vec<String>,
     /// Last tick's applied event actions (sounds / spawns / scene
     /// change / texts / pause / resume), for the shell / UI.
     last_applied: AppliedActions,
@@ -210,6 +214,7 @@ impl PlaySession {
             seams: PlaySeamsState::new(),
             seams_input: PlaySeamsInput::default(),
             destroyed_last_tick: Vec::new(),
+            destroyed_names_last_tick: Vec::new(),
             last_applied: AppliedActions::default(),
             last_seams_report: None,
             paused: false,
@@ -221,6 +226,7 @@ impl PlaySession {
             spawn_counter: 0,
             #[cfg(not(target_family = "wasm"))]
             script_runtime: None,
+            step_accumulator: 0.0,
             #[cfg(not(target_family = "wasm"))]
             script_accumulator: 0.0,
             #[cfg(all(feature = "native-audio", not(target_family = "wasm")))]
@@ -289,6 +295,7 @@ impl PlaySession {
             seams: PlaySeamsState::new(),
             seams_input: PlaySeamsInput::default(),
             destroyed_last_tick: Vec::new(),
+            destroyed_names_last_tick: Vec::new(),
             last_applied: AppliedActions::default(),
             last_seams_report: None,
             paused: false,
@@ -303,6 +310,7 @@ impl PlaySession {
                 draw_commands,
                 error: None,
             }),
+            step_accumulator: 0.0,
             script_accumulator: 0.0,
             #[cfg(all(feature = "native-audio", not(target_family = "wasm")))]
             _audio_output: None,
@@ -352,12 +360,11 @@ impl PlaySession {
         }
     }
 
-    /// Advance `dt` seconds of game time through the world's fixed-
-    /// timestep accumulator (whole ticks run, a leftover fraction
-    /// waits for the next call) and sync positions back. The
-    /// per-tick hooks (events, PlayStats, seams) run once per tick
-    /// actually stepped, with this call's collisions on the first
-    /// pass only.
+    /// Advance `dt` seconds of game time through the fixed-timestep
+    /// accumulator. Complete ticks run individually so a pause action
+    /// stops this call before later physics ticks can advance. A leftover
+    /// fraction waits for the next call, subject to the per-call catch-up
+    /// cap. Collision starts are delivered on the tick that produces them.
     pub fn step_seconds(&mut self, dt: f32) {
         #[cfg(not(target_family = "wasm"))]
         if self.script_runtime.is_some() {
@@ -367,16 +374,40 @@ impl PlaySession {
         if self.paused {
             return;
         }
-        let ticks = self.world.step(dt);
-        self.world.sync_to_scene(&mut self.scene);
-        let collisions = self.take_started_collisions();
-        let mut first = Some(collisions);
+        if dt <= 0.0 || !dt.is_finite() {
+            return;
+        }
+        self.step_accumulator += dt;
+        if !self.step_accumulator.is_finite() {
+            self.step_accumulator = 0.0;
+            return;
+        }
+        let tick_ratio = self.step_accumulator as f64 / PLAY_TIMESTEP as f64;
+        let ticks = if tick_ratio >= physics::MAX_TICKS_PER_STEP as f64 {
+            physics::MAX_TICKS_PER_STEP
+        } else {
+            let nearest_tick = tick_ratio.round();
+            let rounding_tolerance = tick_ratio.abs().max(1.0) * f32::EPSILON as f64 * 2.0;
+            if (tick_ratio - nearest_tick).abs() <= rounding_tolerance {
+                nearest_tick as usize
+            } else {
+                tick_ratio.floor() as usize
+            }
+        };
         for _ in 0..ticks {
+            self.step_accumulator = (self.step_accumulator - PLAY_TIMESTEP).max(0.0);
+            self.step_play_tick();
             if self.paused {
+                // Discard elapsed time after the tick that paused play;
+                // it must not become a backlog on a later resume.
+                self.step_accumulator = 0.0;
                 break;
             }
-            let tick_collisions = first.take().unwrap_or_default();
-            self.post_physics_tick(tick_collisions);
+        }
+        if self.step_accumulator >= PLAY_TIMESTEP {
+            // Match PhysicsWorld's catch-up policy: drop whole-tick
+            // backlog rather than spiralling on a long stall.
+            self.step_accumulator = 0.0;
         }
     }
 
@@ -541,6 +572,8 @@ impl PlaySession {
                     .map(|v| (obj.id.clone(), [v.x, v.y, v.z]))
             })
             .collect();
+        let mut destroyed_for_events = self.destroyed_last_tick.clone();
+        destroyed_for_events.extend(self.destroyed_names_last_tick.iter().cloned());
         let tick_input = TickInput {
             collisions: &collisions,
             elapsed_ticks: self.ticks,
@@ -551,7 +584,7 @@ impl PlaySession {
             keys_pressed: &[],
             keys_released: &[],
             clicked_object: None,
-            destroyed_since_last_tick: &self.destroyed_last_tick,
+            destroyed_since_last_tick: &destroyed_for_events,
             velocities: &velocities,
         };
         let contexts = build_contexts(&self.scene, &tick_input);
@@ -559,7 +592,53 @@ impl PlaySession {
         // `previous_score` becomes the score as of this tick,
         // pre-apply, so next tick's `on_score_change` sees the delta.
         self.previous_score = self.score;
-        let applied = apply_actions(&mut self.scene, &actions, &mut self.score);
+        let mut names_by_id = HashMap::new();
+        let mut applied = AppliedActions::default();
+        for action in &actions {
+            // Resolve the target against the live scene immediately
+            // before applying the action. This handles both ids and
+            // display names, including objects spawned by earlier
+            // actions in the same ordered tick.
+            if let EventAction::DestroyObject(reference) = action {
+                let target = self
+                    .scene
+                    .objects
+                    .iter()
+                    .find(|obj| obj.id.as_str() == reference.as_str())
+                    .or_else(|| {
+                        self.scene
+                            .objects
+                            .iter()
+                            .find(|obj| obj.name.as_str() == reference.as_str())
+                    });
+                if let Some(obj) = target {
+                    names_by_id.insert(obj.id.clone(), obj.name.clone());
+                }
+            }
+            let action_applied = apply_actions(
+                &mut self.scene,
+                std::slice::from_ref(action),
+                &mut self.score,
+            );
+            // Spawn now, at this action's place in the ordered event
+            // list. Deferring it until after all actions could make a
+            // later destroy erase its template before the clone exists.
+            for spawn in &action_applied.spawned {
+                self.spawn_object_from_template(spawn);
+            }
+            applied.sounds.extend(action_applied.sounds);
+            applied.destroyed.extend(action_applied.destroyed);
+            applied.spawned.extend(action_applied.spawned);
+            if action_applied.scene_change.is_some() {
+                applied.scene_change = action_applied.scene_change;
+            }
+            applied.texts.extend(action_applied.texts);
+            applied.pause |= action_applied.pause;
+            applied.resume |= action_applied.resume;
+            applied.score_delta = applied
+                .score_delta
+                .saturating_add(action_applied.score_delta);
+        }
         // Destroyed objects leave the physics world too: without
         // this their rigid bodies + colliders survived the scene
         // object and kept colliding as ghosts. `remove_body` is a
@@ -579,16 +658,9 @@ impl PlaySession {
         // platform is a scene edit, not a teleport.
         for action in &actions {
             if let EventAction::MoveObject { id, position } = action {
-                self.world.set_body_position(
-                    id,
-                    Vec3::new(position[0], position[1], position[2]),
-                );
+                self.world
+                    .set_body_position(id, Vec3::new(position[0], position[1], position[2]));
             }
-        }
-        // Spawned objects join the scene AND the physics world now
-        // (their specs are picked up by the registration pass below).
-        for spawn in &applied.spawned {
-            self.spawn_object_from_template(spawn);
         }
         if applied.pause {
             self.paused = true;
@@ -597,6 +669,11 @@ impl PlaySession {
             self.paused = false;
         }
         self.destroyed_last_tick = applied.destroyed.clone();
+        self.destroyed_names_last_tick = applied
+            .destroyed
+            .iter()
+            .filter_map(|id| names_by_id.get(id).cloned())
+            .collect();
         self.last_applied = applied;
 
         // -- PlayStats diffing ----------------------------------------
@@ -823,6 +900,9 @@ impl PlaySession {
     /// but execute the script between each individual physics tick.
     #[cfg(not(target_family = "wasm"))]
     fn step_scripted_seconds(&mut self, dt: f32) {
+        if self.paused {
+            return;
+        }
         if dt <= 0.0 || !dt.is_finite() {
             return;
         }
@@ -846,9 +926,16 @@ impl PlaySession {
         for _ in 0..ticks {
             self.script_accumulator = (self.script_accumulator - PLAY_TIMESTEP).max(0.0);
             if self.paused {
+                self.script_accumulator = 0.0;
                 break;
             }
             self.step_scripted_tick();
+            if self.paused {
+                // Do not carry elapsed time from after this pause-triggering
+                // tick into the session after it is resumed.
+                self.script_accumulator = 0.0;
+                break;
+            }
         }
         if self.script_accumulator >= PLAY_TIMESTEP {
             self.script_accumulator = 0.0;
@@ -1443,6 +1530,56 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
+    fn scripted_step_seconds_does_not_accumulate_time_while_paused() {
+        let source = "function on_start() end\nfunction on_update(dt) end";
+        let mut session =
+            PlaySession::new_with_script(script_marker_scene(), ScriptLanguage::Lua, source)
+                .unwrap();
+        let half_tick = PLAY_TIMESTEP / 2.0;
+
+        session.set_paused(true);
+        session.step_seconds(half_tick);
+        assert_eq!(session.tick_count(), 0);
+
+        session.set_paused(false);
+        session.step_seconds(half_tick);
+        assert_eq!(session.tick_count(), 0, "paused elapsed time is discarded");
+        session.step_seconds(half_tick);
+        assert_eq!(
+            session.tick_count(),
+            1,
+            "active elapsed time still accumulates"
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn scripted_pause_discards_fractional_backlog_before_resume() {
+        let mut scene = script_marker_scene();
+        scene.events.push(event_row(
+            "on_start",
+            None,
+            "always",
+            "pause_game",
+            None,
+            None,
+        ));
+        let source = "function on_start() end\nfunction on_update(dt) end";
+        let mut session = PlaySession::new_with_script(scene, ScriptLanguage::Lua, source).unwrap();
+
+        session.step_seconds(PLAY_TIMESTEP * 1.5);
+        assert_eq!(session.tick_count(), 1);
+        assert!(session.paused());
+
+        session.set_paused(false);
+        session.step_seconds(PLAY_TIMESTEP / 2.0);
+        assert_eq!(session.tick_count(), 1, "post-pause fraction was discarded");
+        session.step_seconds(PLAY_TIMESTEP / 2.0);
+        assert_eq!(session.tick_count(), 2);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
     fn editor_play_factory_runs_selected_lua_and_basic_and_keeps_physics_only_mode() {
         let cases = [
             (
@@ -1879,7 +2016,7 @@ mod tests {
         ));
         scene.events.push(event_row(
             "on_destroy",
-            Some("obj-vase"),
+            Some("Vase"),
             "always",
             "add_score",
             None,
@@ -1907,6 +2044,40 @@ mod tests {
         // on_start never refires.
         session.step_ticks(1);
         assert_eq!(session.score(), 18);
+    }
+
+    #[test]
+    fn play_tick_destroy_by_name_feeds_name_to_on_destroy() {
+        let mut scene = empty_scene();
+        scene
+            .objects
+            .push(GameObject::sprite_2d("obj-vase", "Vase", ""));
+        scene.events.push(event_row(
+            "every_frame",
+            None,
+            "always",
+            "destroy_object",
+            Some("Vase"),
+            None,
+        ));
+        scene.events.push(event_row(
+            "on_destroy",
+            Some("Vase"),
+            "always",
+            "add_score",
+            None,
+            Some("7"),
+        ));
+        let mut session = PlaySession::new(scene);
+
+        session.step_ticks(1);
+        assert_eq!(session.destroyed_last_tick(), ["obj-vase"]);
+        session.step_ticks(1);
+        assert_eq!(
+            session.score(),
+            7,
+            "on_destroy matches the removed object's name"
+        );
     }
 
     #[test]
@@ -2041,9 +2212,7 @@ mod tests {
         session.step_ticks(2);
         let pos = session.scene().objects[0].position;
         assert!(
-            (pos.x - 0.0).abs() < 0.1
-                && (pos.y - 5.0).abs() < 0.5
-                && (pos.z - 0.0).abs() < 0.1,
+            (pos.x - 0.0).abs() < 0.1 && (pos.y - 5.0).abs() < 0.5 && (pos.z - 0.0).abs() < 0.1,
             "player teleported to the respawn point, pos=({:.2}, {:.2}, {:.2})",
             pos.x,
             pos.y,
@@ -2076,8 +2245,7 @@ mod tests {
         player.physics.is_static = false;
         player.physics.shape = Shape::Box;
         scene.objects.push(player);
-        let mut session: Box<dyn editor::PlaySessionAdapter> =
-            Box::new(PlaySession::new(scene));
+        let mut session: Box<dyn editor::PlaySessionAdapter> = Box::new(PlaySession::new(scene));
         session.step_ticks(120);
         assert!(
             session.scene().objects[0].position.y < KILL_PLANE_Y,
@@ -2087,8 +2255,7 @@ mod tests {
         assert_eq!(session.play_stats().falls, 1);
         assert_eq!(session.play_stats().deaths, 1);
 
-        let mut chat =
-            editor::ChatSession::new_without_byok().expect("session must start");
+        let mut chat = editor::ChatSession::new_without_byok().expect("session must start");
         chat.sync_play_stats(session.play_stats());
         let mut editor_state = editor::EditorState::new_empty("PlayStats flow");
         let report = chat
@@ -2096,8 +2263,14 @@ mod tests {
             .expect("read_scene must succeed");
         let report: serde_json::Value =
             serde_json::from_str(&report).expect("read_scene returns JSON");
-        assert_eq!(report["play_stats"]["deaths"], 1, "synced death visible: {report}");
-        assert_eq!(report["play_stats"]["falls"], 1, "synced fall visible: {report}");
+        assert_eq!(
+            report["play_stats"]["deaths"], 1,
+            "synced death visible: {report}"
+        );
+        assert_eq!(
+            report["play_stats"]["falls"], 1,
+            "synced fall visible: {report}"
+        );
         assert_eq!(report["play_stats"]["kills"], 0);
         assert_eq!(report["play_stats"]["damage_taken"], 0.0);
     }
@@ -2230,6 +2403,41 @@ mod tests {
     }
 
     #[test]
+    fn step_seconds_pause_does_not_advance_physics_past_the_pausing_tick() {
+        let mut scene = falling_box_scene();
+        scene.events.push(event_row(
+            "every_frame",
+            None,
+            "always",
+            "pause_game",
+            None,
+            None,
+        ));
+        let mut session = PlaySession::new(scene);
+        let mut reference = PlaySession::new(falling_box_scene());
+
+        session.step_seconds(PLAY_TIMESTEP * 3.0);
+        reference.step_ticks(1);
+        assert_eq!(session.tick_count(), 1, "the first tick triggers pause");
+        assert!(session.paused());
+        assert!(
+            (session.scene().objects[0].position.y - reference.scene().objects[0].position.y).abs()
+                < 1e-6,
+            "physics must match exactly one fixed tick"
+        );
+
+        session.set_paused(false);
+        session.step_seconds(PLAY_TIMESTEP);
+        reference.step_ticks(1);
+        assert_eq!(session.tick_count(), 2);
+        assert!(
+            (session.scene().objects[0].position.y - reference.scene().objects[0].position.y).abs()
+                < 1e-6,
+            "elapsed time beyond the pause must not be replayed after resume"
+        );
+    }
+
+    #[test]
     fn spawn_object_request_creates_object_with_physics_body() {
         let mut scene = empty_scene();
         let mut coin = GameObject::sprite_2d("obj-coin", "Coin", "");
@@ -2265,6 +2473,66 @@ mod tests {
         // on_start never refires.
         session.step_ticks(1);
         assert_eq!(session.scene().objects.len(), 2);
+    }
+
+    #[test]
+    fn spawn_and_destroy_actions_preserve_event_order() {
+        let mut spawn_then_destroy = empty_scene();
+        spawn_then_destroy
+            .objects
+            .push(GameObject::sprite_2d("obj-coin", "Coin", ""));
+        spawn_then_destroy.events.push(event_row(
+            "on_start",
+            None,
+            "always",
+            "spawn_object",
+            Some("obj-coin"),
+            Some("5, 0, 0"),
+        ));
+        spawn_then_destroy.events.push(event_row(
+            "on_start",
+            None,
+            "always",
+            "destroy_object",
+            Some("obj-coin"),
+            None,
+        ));
+        let mut session = PlaySession::new(spawn_then_destroy);
+        session.step_ticks(1);
+        assert!(session
+            .scene()
+            .objects
+            .iter()
+            .any(|obj| obj.id == "obj-coin-spawn-1"));
+        assert!(!session
+            .scene()
+            .objects
+            .iter()
+            .any(|obj| obj.id == "obj-coin"));
+
+        let mut destroy_then_spawn = empty_scene();
+        destroy_then_spawn
+            .objects
+            .push(GameObject::sprite_2d("obj-coin", "Coin", ""));
+        destroy_then_spawn.events.push(event_row(
+            "on_start",
+            None,
+            "always",
+            "destroy_object",
+            Some("obj-coin"),
+            None,
+        ));
+        destroy_then_spawn.events.push(event_row(
+            "on_start",
+            None,
+            "always",
+            "spawn_object",
+            Some("obj-coin"),
+            Some("5, 0, 0"),
+        ));
+        let mut session = PlaySession::new(destroy_then_spawn);
+        session.step_ticks(1);
+        assert!(session.scene().objects.is_empty());
     }
 
     #[test]

@@ -19,8 +19,8 @@
 // fragment shader compares the fragment's light-space depth against
 // it. A point or spot light with `shadows` on (the first such light
 // in the scene) gets a cube shadow map: the fragment shader
-// compares the fragment's distance from the light against the
-// cube depth. The omni caster is identified by matching the
+// compares the fragment's face-forward perspective depth against
+// the cube depth. The omni caster is identified by matching the
 // light's position against `shadow_uniforms.omni_position`, so
 // other shadowed point/spot lights are not wrongly shadowed by
 // a map that is not theirs.
@@ -254,7 +254,14 @@ fn shade(in: VertexOutput) -> vec4<f32> {
             if (light.shadows == 1u && shadow_uniforms.omni_active == 1u
                 && all(light.position == shadow_uniforms.omni_position)) {
                 let omni_dir = in.world_pos - shadow_uniforms.omni_position;
-                let omni_depth = length(omni_dir) / max(shadow_uniforms.omni_range, 0.001);
+                // Cube face-forward distance is the dominant absolute
+                // direction component. Compare using the same nonlinear
+                // perspective depth mapping used to render the cube map.
+                let face_distance = max(abs(omni_dir.x), max(abs(omni_dir.y), abs(omni_dir.z)));
+                let near = 0.1;
+                let far = shadow_uniforms.omni_range;
+                let omni_depth = far / (far - near)
+                    - (far * near) / ((far - near) * max(face_distance, 0.001));
                 shadow_factor = textureSampleCompare(
                     point_shadow_map, point_shadow_sampler, omni_dir, omni_depth - 0.005);
             }
@@ -283,7 +290,14 @@ fn shade(in: VertexOutput) -> vec4<f32> {
             if (light.shadows == 1u && shadow_uniforms.omni_active == 1u
                 && all(light.position == shadow_uniforms.omni_position)) {
                 let omni_dir = in.world_pos - shadow_uniforms.omni_position;
-                let omni_depth = length(omni_dir) / max(shadow_uniforms.omni_range, 0.001);
+                // Cube face-forward distance is the dominant absolute
+                // direction component. Compare using the same nonlinear
+                // perspective depth mapping used to render the cube map.
+                let face_distance = max(abs(omni_dir.x), max(abs(omni_dir.y), abs(omni_dir.z)));
+                let near = 0.1;
+                let far = shadow_uniforms.omni_range;
+                let omni_depth = far / (far - near)
+                    - (far * near) / ((far - near) * max(face_distance, 0.001));
                 shadow_factor = textureSampleCompare(
                     point_shadow_map, point_shadow_sampler, omni_dir, omni_depth - 0.005);
             }
@@ -400,7 +414,12 @@ fn vs_velocity(v: VelocityVertexInput, i: VelocityInstanceInput) -> VelocityOutp
 fn fs_velocity(in: VelocityOutput) -> @location(0) vec2<f32> {
     var mv = vec2<f32>(0.0);
     if (in.prev_clip.w > 0.0001) {
-        let curr_ndc = in.position.xy / in.position.w;
+        // In a fragment stage, builtin position is in framebuffer
+        // coordinates (not the vertex's clip-space position).
+        let curr_ndc = vec2<f32>(
+            2.0 * in.position.x / frame_gen.resolution.x - 1.0,
+            1.0 - 2.0 * in.position.y / frame_gen.resolution.y,
+        );
         let prev_ndc = in.prev_clip.xy / in.prev_clip.w;
         mv = vec2<f32>(
             (prev_ndc.x - curr_ndc.x) * frame_gen.resolution.x * 0.5,

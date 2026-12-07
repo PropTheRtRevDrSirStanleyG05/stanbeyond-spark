@@ -68,6 +68,33 @@ fn read_manifest(path: &Path) -> Result<ModManifest, String> {
     Ok(manifest)
 }
 
+fn has_adjacent_plugin(manifest_path: &Path, file_name: &str) -> bool {
+    let Some(stem) = file_name.strip_suffix(".manifest.json") else {
+        return false;
+    };
+    let Some(parent) = manifest_path.parent() else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let plugin = entry.path();
+        plugin.is_file()
+            && plugin.file_stem().and_then(|value| value.to_str()) == Some(stem)
+            && plugin
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(|extension| {
+                    NATIVE_EXTS
+                        .iter()
+                        .any(|supported| extension.eq_ignore_ascii_case(supported))
+                        || extension == "wasm"
+                })
+                .unwrap_or(false)
+    })
+}
+
 /// Scan folders for mods. Returns `(entries, scan_errors)`; a bad
 /// manifest or a native library without a manifest is reported in
 /// `scan_errors`, never silently dropped. Missing folders are skipped.
@@ -87,6 +114,15 @@ pub fn scan_mod_dirs(dirs: &[PathBuf]) -> (Vec<ModEntry>, Vec<String>) {
         for ent in read.flatten() {
             let path = ent.path();
             let fname = ent.file_name().to_string_lossy().to_string();
+            let is_native_library = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(|extension| {
+                    NATIVE_EXTS
+                        .iter()
+                        .any(|supported| extension.eq_ignore_ascii_case(supported))
+                })
+                .unwrap_or(false);
             if path.is_dir() {
                 let manifest_path = path.join("manifest.json");
                 if manifest_path.is_file() {
@@ -107,6 +143,9 @@ pub fn scan_mod_dirs(dirs: &[PathBuf]) -> (Vec<ModEntry>, Vec<String>) {
                 continue;
             }
             if fname == "manifest.json" || fname.ends_with(".manifest.json") {
+                if has_adjacent_plugin(&path, &fname) {
+                    continue;
+                }
                 match read_manifest(&path) {
                     Ok(mut m) => {
                         if m.requires_opt_in() {
@@ -170,11 +209,7 @@ pub fn scan_mod_dirs(dirs: &[PathBuf]) -> (Vec<ModEntry>, Vec<String>) {
                     folder: folder.clone(),
                     path: path.to_string_lossy().to_string(),
                 });
-            } else if NATIVE_EXTS
-                .iter()
-                .any(|ext| fname.ends_with(&format!(".{ext}")))
-                || fname.ends_with(".wasm")
-            {
+            } else if is_native_library || fname.ends_with(".wasm") {
                 // Native library (.dll/.so) or sandboxed WASM plugin:
                 // both need an adjacent <name>.manifest.json to be
                 // detected as a mod.

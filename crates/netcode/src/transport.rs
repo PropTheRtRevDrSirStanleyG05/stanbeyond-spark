@@ -459,13 +459,19 @@ impl UdpTransport {
     /// there is no TIME_WAIT. Datagrams queued on the old socket
     /// are lost, which UDP tolerates.)
     ///
-    /// Used by the auth-rejection path: the host answers a
-    /// rejected `Hello` by connecting briefly to the sender,
-    /// sending `AuthRejected`, and disconnecting again — the
-    /// rejection must reach the sender, and the host must stay
-    /// able to hear the next (good) `Hello` afterwards.
+    /// Used by the auth-rejection path, which briefly connects to a
+    /// rejected `Hello` sender to deliver `AuthRejected`, and by the
+    /// collaboration host after `Bye`. In both cases the socket must
+    /// return to an unconnected state to receive a later peer's `Hello`.
     pub fn disconnect(&mut self) -> io::Result<()> {
         let addr = self.socket.local_addr()?;
+        // Keep a valid transport value while closing the connected socket.
+        // Binding the replacement before dropping it fails with AddrInUse.
+        let placeholder_addr = SocketAddr::new(addr.ip(), 0);
+        let placeholder = UdpSocket::bind(placeholder_addr)?;
+        placeholder.set_nonblocking(true)?;
+        let old_socket = std::mem::replace(&mut self.socket, placeholder);
+        drop(old_socket);
         let socket = UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
         self.socket = socket;
@@ -859,6 +865,20 @@ mod tests {
             }
         );
         assert!(b.recv_all().is_empty(), "second drain must be empty");
+    }
+
+    #[test]
+    fn disconnect_rebinds_same_local_address() {
+        let mut transport = UdpTransport::bind_ephemeral().unwrap();
+        let original_addr = transport.local_addr().unwrap();
+        let peer = UdpTransport::bind_ephemeral().unwrap();
+        transport.connect_peer(peer.local_addr().unwrap()).unwrap();
+
+        transport.disconnect().unwrap();
+
+        assert_eq!(transport.local_addr().unwrap(), original_addr);
+        assert!(UdpSocket::bind(original_addr).is_err());
+        assert!(transport.connect_peer(peer.local_addr().unwrap()).is_ok());
     }
 
     #[test]

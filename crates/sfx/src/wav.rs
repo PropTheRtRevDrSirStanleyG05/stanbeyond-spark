@@ -27,19 +27,49 @@ pub enum WavError {
     BadMagic,
     #[error("unsupported WAV format (only 16-bit mono PCM is written here)")]
     UnsupportedFormat,
+    #[error("PCM data is too large for classic RIFF/WAV size fields")]
+    SizeOverflow,
+    #[error("WAV output buffer could not be allocated")]
+    AllocationFailed,
+    #[error("sample rate is too high for a 16-bit mono WAV byte rate")]
+    ByteRateOverflow,
+}
+
+fn wav_header_sizes(sample_count: usize) -> Result<(u32, u32), WavError> {
+    let data_len = sample_count.checked_mul(2).ok_or(WavError::SizeOverflow)?;
+    let riff_size = data_len.checked_add(36).ok_or(WavError::SizeOverflow)?;
+    Ok((
+        u32::try_from(data_len).map_err(|_| WavError::SizeOverflow)?,
+        u32::try_from(riff_size).map_err(|_| WavError::SizeOverflow)?,
+    ))
 }
 
 /// Write mono `f32` samples (clamped to [-1, 1]) as 16-bit PCM WAV bytes.
+///
+/// Panics if the samples cannot fit classic RIFF size fields or the output
+/// allocation fails. Use [`try_write_wav`] when those failures must be handled.
 pub fn write_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+    try_write_wav(samples, sample_rate).expect("cannot encode samples as a classic RIFF/WAV file")
+}
+
+/// Fallible variant of [`write_wav`]. Returns an error instead of emitting
+/// a WAV whose 32-bit RIFF/data lengths would wrap or whose output cannot be
+/// reserved.
+pub fn try_write_wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, WavError> {
     let byte_rate = sample_rate
         .checked_mul(2)
-        .expect("sample rate is too high for a 16-bit mono WAV byte rate");
-    let data_len = samples.len() * 2;
-    let mut out = Vec::with_capacity(44 + data_len);
+        .ok_or(WavError::ByteRateOverflow)?;
+    let (data_len, riff_size) = wav_header_sizes(samples.len())?;
+    let capacity = 44usize
+        .checked_add(data_len as usize)
+        .ok_or(WavError::SizeOverflow)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(capacity)
+        .map_err(|_| WavError::AllocationFailed)?;
     let push_u32 = |v: u32, out: &mut Vec<u8>| out.extend_from_slice(&v.to_le_bytes());
     let push_u16 = |v: u16, out: &mut Vec<u8>| out.extend_from_slice(&v.to_le_bytes());
     out.extend_from_slice(b"RIFF");
-    push_u32(36 + data_len as u32, &mut out);
+    push_u32(riff_size, &mut out);
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"fmt ");
     push_u32(16, &mut out); // fmt chunk size
@@ -50,12 +80,12 @@ pub fn write_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     push_u16(2, &mut out); // block align
     push_u16(16, &mut out); // bits per sample
     out.extend_from_slice(b"data");
-    push_u32(data_len as u32, &mut out);
+    push_u32(data_len, &mut out);
     for &s in samples {
         let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
         out.extend_from_slice(&v.to_le_bytes());
     }
-    out
+    Ok(out)
 }
 
 /// Parse the 44-byte header of a WAV written by [`write_wav`]
@@ -141,6 +171,22 @@ mod tests {
         assert!(
             result.is_err(),
             "unsupported byte rate must not wrap into the header"
+        );
+    }
+
+    #[test]
+    fn wav_rejects_payloads_that_exceed_riff_size_fields_without_allocating() {
+        let largest_sample_count = usize::try_from((u64::from(u32::MAX) - 36) / 2).unwrap();
+        let (data_len, riff_size) = wav_header_sizes(largest_sample_count).unwrap();
+        assert_eq!(data_len, u32::MAX - 37);
+        assert_eq!(riff_size, u32::MAX - 1);
+        assert_eq!(
+            wav_header_sizes(largest_sample_count + 1),
+            Err(WavError::SizeOverflow)
+        );
+        assert_eq!(
+            try_write_wav(&[], 2_147_483_648),
+            Err(WavError::ByteRateOverflow)
         );
     }
 

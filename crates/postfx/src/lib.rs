@@ -165,7 +165,11 @@ impl Effect {
                 focus_distance,
                 aperture,
             } => Effect::DepthOfField {
-                focus_distance: finite_clamp(focus_distance, 0.1, f32::MAX, 0.1),
+                focus_distance: if focus_distance.is_finite() && focus_distance > 0.0 {
+                    focus_distance
+                } else {
+                    0.1
+                },
                 aperture: finite_clamp(aperture, 0.0, 1.0, 0.0),
             },
             Effect::MotionBlur { strength } => Effect::MotionBlur {
@@ -368,7 +372,11 @@ pub fn evaluate_frame(
     stats: FrameStats,
 ) -> FrameEffectReport {
     let mut applied: Vec<AppliedEffect> = Vec::new();
-    let focus_distance = finite_clamp(stats.focus_distance, 0.1, f32::MAX, 0.1);
+    let focus_distance = if stats.focus_distance.is_finite() && stats.focus_distance > 0.0 {
+        stats.focus_distance
+    } else {
+        0.1
+    };
     let merge = |applied: &mut Vec<AppliedEffect>, effect: Effect, weight: f32| {
         let kind = effect.kind_name();
         if let Some(existing) = applied.iter_mut().find(|a| a.effect.kind_name() == kind) {
@@ -758,6 +766,49 @@ mod tests {
             Effect::DepthOfField {
                 focus_distance: 2.5,
                 aperture: 0.4
+            }
+        );
+    }
+
+    #[test]
+    fn dof_clamping_preserves_positive_near_field_focus_distance() {
+        let effect = Effect::DepthOfField {
+            focus_distance: 0.01,
+            aperture: 0.4,
+        };
+
+        assert_eq!(
+            effect.clamped(),
+            Effect::DepthOfField {
+                focus_distance: 0.01,
+                aperture: 0.4,
+            }
+        );
+    }
+
+    #[test]
+    fn dof_frame_evaluation_preserves_positive_near_field_focus_distance() {
+        let chain = EffectChain {
+            effects: vec![Effect::DepthOfField {
+                focus_distance: 99.0,
+                aperture: 0.4,
+            }],
+        };
+        let report = evaluate_frame(
+            &chain,
+            &[],
+            [0.0, 0.0, 0.0],
+            FrameStats {
+                focus_distance: 0.01,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            report.applied[0].effect,
+            Effect::DepthOfField {
+                focus_distance: 0.01,
+                aperture: 0.4,
             }
         );
     }

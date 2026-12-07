@@ -23,7 +23,7 @@
 //! 5,000 / 10,000 units); the debug overlay can show the current
 //! origin and the rebase count. No other UI exists here.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Default distance (world units) the player may drift from the origin
 /// before a rebase is triggered.
@@ -142,16 +142,45 @@ pub fn rebase_render_positions(positions: &mut [RenderPos], offset: WorldPos) {
 
 /// Stateful manager: holds the current origin and rebases it when the
 /// player drifts beyond the threshold.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct OriginManager {
     origin: WorldPos,
     rebase_threshold: f64,
     pub rebase_count: u64,
 }
 
+impl<'de> Deserialize<'de> for OriginManager {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct OriginManagerData {
+            origin: WorldPos,
+            rebase_threshold: f64,
+            rebase_count: u64,
+        }
+
+        let data = OriginManagerData::deserialize(deserializer)?;
+        if !(data.rebase_threshold.is_finite() && data.rebase_threshold > 0.0) {
+            return Err(serde::de::Error::custom(
+                "rebase_threshold must be finite and positive",
+            ));
+        }
+        Ok(Self {
+            origin: data.origin,
+            rebase_threshold: data.rebase_threshold,
+            rebase_count: data.rebase_count,
+        })
+    }
+}
+
 impl OriginManager {
     pub fn new(rebase_threshold: f64) -> Self {
-        assert!(rebase_threshold > 0.0, "rebase_threshold must be positive");
+        assert!(
+            rebase_threshold.is_finite() && rebase_threshold > 0.0,
+            "rebase_threshold must be finite and positive"
+        );
         Self {
             origin: WorldPos::zero(),
             rebase_threshold,
@@ -172,7 +201,10 @@ impl OriginManager {
     }
 
     pub fn set_rebase_threshold(&mut self, threshold: f64) {
-        assert!(threshold > 0.0, "rebase_threshold must be positive");
+        assert!(
+            threshold.is_finite() && threshold > 0.0,
+            "rebase_threshold must be finite and positive"
+        );
         self.rebase_threshold = threshold;
     }
 
@@ -395,5 +427,40 @@ mod tests {
             "distance unexpectedly overflowed: {distance}"
         );
         assert!((distance / 1.0e200 - 2.0_f64.sqrt()).abs() < 1e-15);
+    }
+
+    #[test]
+    fn deserialization_rejects_nonpositive_rebase_thresholds() {
+        for threshold in [0.0, -1.0] {
+            let json = format!(
+                r#"{{"origin":{{"x":0.0,"y":0.0,"z":0.0}},"rebase_threshold":{threshold},"rebase_count":0}}"#
+            );
+            assert!(
+                serde_json::from_str::<OriginManager>(&json).is_err(),
+                "threshold {threshold} must be rejected"
+            );
+        }
+
+        let valid = OriginManager::new(5_000.0);
+        let json = serde_json::to_string(&valid).unwrap();
+        let round_trip: OriginManager = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip.rebase_threshold(), 5_000.0);
+    }
+
+    #[test]
+    fn manager_rejects_nonfinite_thresholds() {
+        for threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                std::panic::catch_unwind(|| OriginManager::new(threshold)).is_err(),
+                "constructor must reject {threshold}"
+            );
+
+            let mut manager = OriginManager::new(5_000.0);
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                manager.set_rebase_threshold(threshold);
+            }))
+            .is_err(), "setter must reject {threshold}");
+            assert_eq!(manager.rebase_threshold(), 5_000.0);
+        }
     }
 }

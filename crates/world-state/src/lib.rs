@@ -198,7 +198,17 @@ impl WorldState {
     }
 
     pub fn from_json(text: &str) -> Result<Self, WorldStateError> {
-        let state: Self = serde_json::from_str(text)?;
+        let value: serde_json::Value = serde_json::from_str(text)?;
+        Self::from_current_value(value)
+    }
+
+    fn from_current_value(value: serde_json::Value) -> Result<Self, WorldStateError> {
+        if value.get("format_version").is_none() || value.get("deltas").is_none() {
+            return Err(WorldStateError::BadSaveData(
+                "current world-state JSON requires `format_version` and `deltas`; use `migrate` for legacy plain variables".to_string(),
+            ));
+        }
+        let state: Self = serde_json::from_value(value)?;
         state.validate_format_version()?;
         state.validate()?;
         Ok(state)
@@ -247,13 +257,7 @@ impl WorldState {
         match save.variables.get(SAVE_VARIABLE_KEY) {
             None => Ok(None),
             Some(value) => {
-                let state: Self = serde_json::from_value(value.clone())
-                    .map_err(|e| WorldStateError::BadSaveData(e.to_string()))?;
-                state
-                    .validate_format_version()
-                    .map_err(|e| WorldStateError::BadSaveData(e.to_string()))?;
-                state
-                    .validate()
+                let state = Self::from_current_value(value.clone())
                     .map_err(|e| WorldStateError::BadSaveData(e.to_string()))?;
                 Ok(Some(state))
             }
@@ -293,14 +297,11 @@ impl WorldStateStore {
         Ok(path)
     }
 
-    /// Load the stored delta set. A missing file is an empty world
-    /// state (first playthrough), not an error.
+    /// Load the stored delta set, migrating supported older formats.
+    /// A missing file is an empty world state (first playthrough),
+    /// not an error; unknown versions are rejected.
     pub fn load(&self) -> Result<WorldState, WorldStateError> {
-        let path = self.path();
-        if !path.exists() {
-            return Ok(WorldState::new());
-        }
-        WorldState::from_json(&fs::read_to_string(path)?)
+        self.load_migrated()
     }
 
     /// Load the stored delta set, migrating an older format when
@@ -325,9 +326,7 @@ impl WorldStateStore {
             })?,
         };
         let version = u32::try_from(version).map_err(|_| {
-            WorldStateError::BadSaveData(format!(
-                "format_version {version} does not fit in u32"
-            ))
+            WorldStateError::BadSaveData(format!("format_version {version} does not fit in u32"))
         })?;
         migrate(version, &text)
     }
@@ -715,6 +714,17 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_store_load_migrates_legacy_world_facts() {
+        let dir = temp_dir("ordinary-load-migrate-v0");
+        let store = WorldStateStore::new(&dir);
+        fs::write(store.path(), r#"{"destroyed:barrel-1":true}"#).unwrap();
+
+        let state = store.load().unwrap();
+        assert!(state.is_destroyed("barrel-1"));
+        assert_eq!(state.format_version, FORMAT_VERSION);
+    }
+
+    #[test]
     fn missing_world_state_file_loads_as_empty() {
         let dir = temp_dir("missing");
         let store = WorldStateStore::new(&dir);
@@ -777,6 +787,26 @@ mod tests {
             WorldState::from_save(&save),
             Err(WorldStateError::BadSaveData(_))
         ));
+    }
+
+    #[test]
+    fn legacy_plain_variables_are_not_parsed_as_an_empty_current_state() {
+        let legacy = r#"{"destroyed:barrel-1":true}"#;
+        assert!(matches!(
+            WorldState::from_json(legacy),
+            Err(WorldStateError::BadSaveData(_))
+        ));
+
+        let mut save = GameSave::new(1, "village");
+        save.variables.insert(
+            SAVE_VARIABLE_KEY.to_string(),
+            serde_json::json!({"destroyed:barrel-1": true}),
+        );
+        assert!(matches!(
+            WorldState::from_save(&save),
+            Err(WorldStateError::BadSaveData(_))
+        ));
+        assert!(migrate(0, legacy).unwrap().is_destroyed("barrel-1"));
     }
 
     #[test]

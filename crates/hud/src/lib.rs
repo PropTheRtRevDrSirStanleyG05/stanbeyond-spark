@@ -592,7 +592,7 @@ pub fn render_preview(layout: &Layout, values: &HashMap<String, f32>) -> Vec<Dra
                         width: abs[2],
                         height: row_h,
                         fill: [0.0, 0.0, 0.0, 0.0],
-                        text: item.clone(),
+                        text: substitute(item, values),
                         z_order: widget.z_order,
                     });
                 }
@@ -844,6 +844,19 @@ mod tests {
             (items[1].y - 40.0).abs() < 0.01,
             "second row starts at 40px"
         );
+    }
+
+    #[test]
+    fn menu_item_text_substitutes_values() {
+        let mut layout = layout_800x600();
+        let mut menu = HudWidget::new("menu", WidgetKind::Menu, [200.0, 120.0]);
+        menu.menu_items = vec!["Score: {score}".to_string()];
+        layout.add(menu);
+        let values = HashMap::from([("score".to_string(), 42.0)]);
+
+        let rects = render_preview(&layout, &values);
+        let item = rects.iter().find(|rect| rect.kind == "menu_item").unwrap();
+        assert_eq!(item.text, "Score: 42");
     }
 
     #[test]

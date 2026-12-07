@@ -218,9 +218,10 @@ impl Default for TickInput<'_> {
 /// Build one [`EventContext`] per scene object from the tick inputs.
 /// Every context carries the full collision list (the evaluator
 /// de-duplicates pairs itself) and the shared tick state (score,
-/// keys, clicks, destroys).
+/// keys, clicks, destroys). When the scene has no objects, return one
+/// object-less context so scene-level events still receive that state.
 pub fn build_contexts(scene: &Scene, input: &TickInput<'_>) -> Vec<EventContext> {
-    scene
+    let mut contexts: Vec<EventContext> = scene
         .objects
         .iter()
         .map(|obj| EventContext {
@@ -244,7 +245,23 @@ pub fn build_contexts(scene: &Scene, input: &TickInput<'_>) -> Vec<EventContext>
                 .copied()
                 .unwrap_or([0.0, 0.0, 0.0]),
         })
-        .collect()
+        .collect();
+    if contexts.is_empty() {
+        contexts.push(EventContext {
+            collisions_since_last_tick: input.collisions.to_vec(),
+            elapsed_ticks: input.elapsed_ticks,
+            play_stats: input.play_stats,
+            score: input.score,
+            previous_score: input.previous_score,
+            keys_down: input.keys_down.to_vec(),
+            keys_pressed: input.keys_pressed.to_vec(),
+            keys_released: input.keys_released.to_vec(),
+            clicked_object: input.clicked_object.clone(),
+            destroyed_since_last_tick: input.destroyed_since_last_tick.to_vec(),
+            ..EventContext::default()
+        });
+    }
+    contexts
 }
 
 /// Everything [`apply_actions`] reports back that it cannot do itself
@@ -299,29 +316,31 @@ pub fn apply_actions(
                 out.score_delta = out.score_delta.saturating_add(*n);
             }
             EventAction::DestroyObject(id) => {
-                let before = scene.objects.len();
-                scene.objects.retain(|obj| obj.id != *id);
-                if scene.objects.len() < before {
-                    out.destroyed.push(id.clone());
+                if let Some(index) = find_scene_object_index(scene, id) {
+                    let object_id = scene.objects[index].id.clone();
+                    scene.objects.retain(|obj| obj.id != object_id);
+                    out.destroyed.push(object_id);
                 }
             }
             EventAction::PlaySound(name) => out.sounds.push(name.clone()),
             EventAction::SetVisible { id, visible } => {
-                if let Some(obj) = scene.objects.iter_mut().find(|obj| obj.id == *id) {
-                    obj.visible = *visible;
+                if let Some(index) = find_scene_object_index(scene, id) {
+                    scene.objects[index].visible = *visible;
                 }
             }
             EventAction::MoveObject { id, position } => {
-                if let Some(obj) = scene.objects.iter_mut().find(|obj| obj.id == *id) {
-                    obj.position.x = position[0];
-                    obj.position.y = position[1];
-                    obj.position.z = position[2];
+                if let Some(index) = find_scene_object_index(scene, id) {
+                    scene.objects[index].position.x = position[0];
+                    scene.objects[index].position.y = position[1];
+                    scene.objects[index].position.z = position[2];
                 }
             }
-            EventAction::SpawnObject { template, position } => out.spawned.push(SpawnRequest {
-                template: template.clone(),
-                position: *position,
-            }),
+            EventAction::SpawnObject { template, position } => {
+                out.spawned.push(SpawnRequest {
+                    template: template.clone(),
+                    position: *position,
+                });
+            }
             EventAction::ChangeScene(name) => out.scene_change = Some(name.clone()),
             EventAction::ShowText(text) => out.texts.push(text.clone()),
             EventAction::PauseGame => out.pause = true,
@@ -329,6 +348,14 @@ pub fn apply_actions(
         }
     }
     out
+}
+
+fn find_scene_object_index(scene: &Scene, reference: &str) -> Option<usize> {
+    scene
+        .objects
+        .iter()
+        .position(|obj| obj.id == reference)
+        .or_else(|| scene.objects.iter().position(|obj| obj.name == reference))
 }
 
 /// Evaluate every enabled row in `scene` against `contexts` and
@@ -1225,6 +1252,45 @@ mod tests {
     }
 
     #[test]
+    fn build_contexts_preserves_shared_state_for_empty_scene() {
+        let mut scene = example_scene();
+        scene.objects.clear();
+        scene.events = vec![row(
+            "on_destroy",
+            Some("Vase"),
+            "always",
+            None,
+            "add_score",
+            None,
+            Some("7"),
+        )];
+        let destroyed = ["Vase".to_string()];
+        let velocities = HashMap::new();
+        let input = TickInput {
+            collisions: &[],
+            elapsed_ticks: 2,
+            play_stats: PlayStats::default(),
+            score: 0,
+            previous_score: 0,
+            keys_down: &[],
+            keys_pressed: &[],
+            keys_released: &[],
+            clicked_object: None,
+            destroyed_since_last_tick: &destroyed,
+            velocities: &velocities,
+        };
+
+        let contexts = build_contexts(&scene, &input);
+        assert_eq!(contexts.len(), 1);
+        assert!(contexts[0].object_id.is_empty());
+        assert_eq!(contexts[0].destroyed_since_last_tick, destroyed);
+        assert_eq!(
+            evaluate_event_rows(&scene, &contexts),
+            vec![EventAction::AddScore(7)]
+        );
+    }
+
+    #[test]
     fn object_is_moving_and_touching_conditions() {
         let mut scene = example_scene();
         scene.events = vec![
@@ -1316,6 +1382,64 @@ mod tests {
             scene.objects[0].position,
             Vec3::new(5.0, 6.0, 7.0)
         );
+        assert!(!scene.objects[0].visible);
+    }
+
+    #[test]
+    fn event_actions_target_objects_by_display_name() {
+        let mut scene = example_scene();
+        scene.events = vec![
+            row(
+                "on_start",
+                None,
+                "always",
+                None,
+                "destroy_object",
+                Some("Coin"),
+                None,
+            ),
+            row(
+                "on_start",
+                None,
+                "always",
+                None,
+                "move_to",
+                Some("Oak Tree"),
+                Some("5, 6, 7"),
+            ),
+            row(
+                "on_start",
+                None,
+                "always",
+                None,
+                "set_visible",
+                Some("Oak Tree"),
+                Some("false"),
+            ),
+        ];
+        let coin = ctx_for(&scene, "obj-coin");
+        let actions = evaluate_event_rows(&scene, &[coin]);
+        assert_eq!(
+            actions,
+            vec![
+                EventAction::DestroyObject("Coin".to_string()),
+                EventAction::MoveObject {
+                    id: "Oak Tree".to_string(),
+                    position: [5.0, 6.0, 7.0],
+                },
+                EventAction::SetVisible {
+                    id: "Oak Tree".to_string(),
+                    visible: false,
+                },
+            ]
+        );
+
+        let mut score = 0;
+        let applied = apply_actions(&mut scene, &actions, &mut score);
+        assert_eq!(applied.destroyed, vec!["obj-coin".to_string()]);
+        assert_eq!(scene.objects.len(), 1);
+        assert_eq!(scene.objects[0].id, "obj-tree");
+        assert_eq!(scene.objects[0].position, Vec3::new(5.0, 6.0, 7.0));
         assert!(!scene.objects[0].visible);
     }
 

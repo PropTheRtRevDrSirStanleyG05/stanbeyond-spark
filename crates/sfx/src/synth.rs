@@ -12,8 +12,8 @@ pub enum Oscillator {
     Square,
     Triangle,
     Sawtooth,
-    /// White noise (used for explosions / hits; `noise_mix` blends it
-    /// with the oscillator instead — see `SfxParams::noise_mix`).
+    /// White noise (used for explosions / hits). When selected, noise
+    /// is the waveform; `noise_mix` blends noise into tonal waveforms.
     Noise,
 }
 
@@ -118,7 +118,8 @@ pub struct SfxParams {
     /// Overall gain 0.0–1.0 (before the mixer).
     pub volume: f32,
     pub envelope: Envelope,
-    /// 0.0 = pure oscillator, 1.0 = pure noise (blended per-sample).
+    /// 0.0 = pure tonal oscillator, 1.0 = pure noise (blended per-sample).
+    /// Ignored when `oscillator` is `Noise`, which is already pure noise.
     pub noise_mix: f32,
     /// PRNG seed for the noise (fixed -> deterministic renders).
     pub seed: u64,
@@ -204,7 +205,11 @@ pub fn render(params: &SfxParams, sample_rate: u32) -> Vec<f32> {
         phase = (phase + (freq / f64::from(sample_rate)) as f32).fract();
         let osc = params.oscillator.sample(phase);
         let noise = rng.noise();
-        let mixed = osc * (1.0 - noise_mix) + noise * noise_mix;
+        let mixed = if params.oscillator == Oscillator::Noise {
+            noise
+        } else {
+            osc * (1.0 - noise_mix) + noise * noise_mix
+        };
         let env = envelope.level(t, duration_secs);
         out.push((mixed * env * volume).clamp(-1.0, 1.0));
     }
@@ -314,6 +319,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(render(&p, 44100), render(&p, 44100));
+    }
+
+    #[test]
+    fn standalone_noise_oscillator_is_audible_with_default_noise_mix() {
+        let p = SfxParams {
+            oscillator: Oscillator::Noise,
+            duration_secs: 0.1,
+            volume: 1.0,
+            noise_mix: 0.0,
+            ..Default::default()
+        };
+        let rendered = render(&p, 44100);
+        assert!(!rendered.is_empty());
+        assert!(rendered.iter().any(|sample| *sample != 0.0));
+        assert_eq!(rendered, render(&p, 44100));
     }
 
     #[test]

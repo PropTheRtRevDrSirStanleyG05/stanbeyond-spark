@@ -296,12 +296,22 @@ impl<S: RollbackSim> NetSession<S> {
 
     /// Set (or replace) the token this joiner sends in every
     /// `Hello`, and clear any recorded auth failure so the
-    /// handshake resumes. No-op for a host (hosts check tokens,
-    /// they do not send them) — use
+    /// handshake resumes. Empty clears the join token; overlong tokens
+    /// return an error and leave the previous token unchanged. No-op for
+    /// a host (hosts check tokens, they do not send them) — use
     /// [`host_with_token`](Self::host_with_token) to set a host token.
-    pub fn set_join_token(&mut self, token: impl Into<String>) {
-        self.auth.token = Some(token.into());
+    pub fn set_join_token(&mut self, token: impl Into<String>) -> Result<(), String> {
+        if self.role == Role::Host {
+            return Ok(());
+        }
+        let token = token.into();
+        self.auth = if token.is_empty() {
+            SessionAuth::open()
+        } else {
+            SessionAuth::with_token(token)?
+        };
         self.last_auth_error = None;
+        Ok(())
     }
 
     /// Join a session at `host_addr`. Binds an ephemeral loopback
@@ -317,16 +327,24 @@ impl<S: RollbackSim> NetSession<S> {
     /// Join a session at `host_addr` with a token: the token is
     /// carried in every `Hello` until the `JoinAck` arrives. A host
     /// that requires a different token answers `AuthRejected`
-    /// (see [`last_auth_error`](Self::last_auth_error)).
+    /// (see [`last_auth_error`](Self::last_auth_error)). Overlong
+    /// tokens return an `InvalidInput` error before the first `Hello`.
     pub fn join_with_token(
         sim: S,
         host_addr: SocketAddr,
         token: impl Into<String>,
     ) -> std::io::Result<Self> {
+        let token = token.into();
+        let auth = if token.is_empty() {
+            SessionAuth::open()
+        } else {
+            SessionAuth::with_token(token)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+        };
         let mut session = Self::new(sim, 1, Role::Joiner, UdpTransport::bind_ephemeral()?);
         session.peer = Some(host_addr);
         session.transport.connect_peer(host_addr)?;
-        session.auth.token = Some(token.into());
+        session.auth = auth;
         session.send_hello();
         Ok(session)
     }
@@ -651,8 +669,20 @@ impl<S: RollbackSim> NetSession<S> {
                 if slot as usize != remote {
                     return;
                 }
-                if !inputs.is_empty() && base_tick.checked_add((inputs.len() - 1) as u64).is_none()
-                {
+                let last_tick = if inputs.is_empty() {
+                    None
+                } else {
+                    match base_tick.checked_add((inputs.len() - 1) as u64) {
+                        Some(tick) => Some(tick),
+                        None => {
+                            self.stats.messages_rejected += 1;
+                            return;
+                        }
+                    }
+                };
+                if last_tick.is_some_and(|tick| {
+                    tick > self.rollback.max_acceptable_future_tick()
+                }) {
                     self.stats.messages_rejected += 1;
                     return;
                 }
@@ -669,8 +699,11 @@ impl<S: RollbackSim> NetSession<S> {
                 if Some(from) != self.peer {
                     return;
                 }
-                self.stats.checksums_received += 1;
-                self.rollback.note_remote_checksum(tick, sum);
+                if self.rollback.note_remote_checksum(tick, sum) {
+                    self.stats.checksums_received += 1;
+                } else {
+                    self.stats.messages_rejected += 1;
+                }
             }
             Message::Entity { packet } => {
                 if Some(from) != self.peer {
@@ -1024,6 +1057,28 @@ mod tests {
     }
 
     #[test]
+    fn overlong_join_tokens_are_rejected_without_panicking() {
+        let host_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let overlong = "x".repeat(MAX_AUTH_TOKEN_LEN + 1);
+
+        let result =
+            NetSession::join_with_token(DeterministicSim::new(), host_addr, overlong.clone());
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("overlong join token must be rejected"),
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
+        let mut join = NetSession::join(DeterministicSim::new(), host_addr).unwrap();
+        join.set_join_token("valid-token").unwrap();
+        let error = join
+            .set_join_token(overlong)
+            .expect_err("overlong setter token must be rejected");
+        assert!(error.contains("maximum"), "unexpected error: {error}");
+        assert_eq!(join.auth().join_token(), "valid-token");
+    }
+
+    #[test]
     fn auth_token_accepts_match_and_rejects_mismatch() {
         // Host requires a token; joiner with the right token connects.
         let mut host =
@@ -1086,6 +1141,22 @@ mod tests {
             host2.peer_addr().is_none(),
             "rejected joiner must not become the peer"
         );
+
+        // A rejected joiner must not pin the host's connected UDP socket:
+        // a distinct joiner with the correct token must still be accepted.
+        let mut good =
+            NetSession::join_with_token(DeterministicSim::new(), host2_addr, "spark-7f3a").unwrap();
+        for _ in 0..2000 {
+            let hc = host2.pump_handshake();
+            let jc = good.pump_handshake();
+            if hc && jc {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(host2.is_connected(), "host must accept the correct joiner");
+        assert!(good.is_connected(), "correct-token joiner must connect");
+        assert_eq!(host2.peer_addr(), Some(good.local_addr().unwrap()));
     }
 
     #[test]
@@ -1103,7 +1174,7 @@ mod tests {
         }
         assert!(join.last_auth_error().is_some());
         // Correct the token: the failure clears and the handshake resumes.
-        join.set_join_token("spark-7f3a");
+        join.set_join_token("spark-7f3a").unwrap();
         assert!(join.last_auth_error().is_none());
         for _ in 0..2000 {
             let hc = host.pump_handshake();
@@ -1158,6 +1229,70 @@ mod tests {
         assert_eq!(join.role(), Role::Joiner);
         assert_eq!(host.peer_addr(), Some(join.local_addr().unwrap()));
         assert_eq!(join.peer_addr(), Some(host_addr));
+    }
+
+    #[test]
+    fn future_input_packets_are_limited_to_the_redundancy_horizon() {
+        let mut session = NetSession::host(DeterministicSim::new(), "127.0.0.1:0").unwrap();
+        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        session.peer = Some(peer);
+        session.connected = true;
+        let last_allowed = u64::from(session.rollback.input_delay()) + INPUT_REDUNDANCY as u64;
+        let input = PlayerInput {
+            buttons: BUTTON_JUMP,
+            move_x: 42,
+            move_y: -9,
+        };
+
+        session.handle_message(
+            Message::Input {
+                slot: 1,
+                base_tick: last_allowed,
+                inputs: vec![input],
+            },
+            peer,
+        );
+        assert_eq!(session.rollback.input_used(last_allowed, 1), Some(input));
+
+        session.handle_message(
+            Message::Input {
+                slot: 1,
+                base_tick: last_allowed + 1,
+                inputs: vec![input],
+            },
+            peer,
+        );
+        assert_eq!(session.rollback.input_used(last_allowed + 1, 1), None);
+        assert_eq!(session.stats().inputs_received, 1);
+        assert_eq!(session.stats().messages_rejected, 1);
+    }
+
+    #[test]
+    fn future_checksum_packets_are_limited_to_the_redundancy_horizon() {
+        let mut session = NetSession::host(DeterministicSim::new(), "127.0.0.1:0").unwrap();
+        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        session.peer = Some(peer);
+        session.connected = true;
+        let last_allowed = u64::from(session.rollback.input_delay()) + INPUT_REDUNDANCY as u64;
+
+        session.handle_message(
+            Message::Checksum {
+                tick: last_allowed,
+                sum: 123,
+            },
+            peer,
+        );
+        assert_eq!(session.stats().checksums_received, 1);
+
+        session.handle_message(
+            Message::Checksum {
+                tick: last_allowed + 1,
+                sum: 456,
+            },
+            peer,
+        );
+        assert_eq!(session.stats().checksums_received, 1);
+        assert_eq!(session.stats().messages_rejected, 1);
     }
 
     #[test]

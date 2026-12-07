@@ -333,8 +333,12 @@ impl TouchState {
     /// A finger went down in slot `slot` at (x, y) dp.
     pub fn touch_down(&mut self, slot: u32, x_dp: f32, y_dp: f32) {
         // Some input backends may reuse a slot without delivering an
-        // intervening up. Release its previous target before replacing it.
+        // intervening up. Release its previous target even if the new
+        // touch has invalid coordinates.
         self.touch_up(slot);
+        if !x_dp.is_finite() || !y_dp.is_finite() {
+            return;
+        }
         let Some(layout) = self.layout.clone() else {
             return;
         };
@@ -397,6 +401,9 @@ impl TouchState {
 
     /// A finger in slot `slot` moved to (x, y) dp.
     pub fn touch_move(&mut self, slot: u32, x_dp: f32, y_dp: f32) {
+        if !x_dp.is_finite() || !y_dp.is_finite() {
+            return;
+        }
         let Some(s) = self.slots.get_mut(&slot) else {
             return;
         };
@@ -456,20 +463,30 @@ impl TouchState {
         let Some(j) = &layout.joystick else {
             return;
         };
-        let mut dx = (x_dp - j.center_x_dp) / j.radius_dp;
-        let mut dy = (y_dp - j.center_y_dp) / j.radius_dp;
+        if !x_dp.is_finite()
+            || !y_dp.is_finite()
+            || !j.center_x_dp.is_finite()
+            || !j.center_y_dp.is_finite()
+            || !j.radius_dp.is_finite()
+            || j.radius_dp <= 0.0
+        {
+            return;
+        }
+        let radius = f64::from(j.radius_dp);
+        let mut dx = (f64::from(x_dp) - f64::from(j.center_x_dp)) / radius;
+        let mut dy = (f64::from(y_dp) - f64::from(j.center_y_dp)) / radius;
         // Clamp to the unit circle.
-        let len = (dx * dx + dy * dy).sqrt();
+        let len = dx.hypot(dy);
         if len > 1.0 {
             dx /= len;
             dy /= len;
         }
         // Dead zone.
-        let mag = (dx * dx + dy * dy).sqrt();
-        if mag < JOYSTICK_DEAD_ZONE {
+        let mag = dx.hypot(dy);
+        if mag < f64::from(JOYSTICK_DEAD_ZONE) {
             self.joystick_deflection = (0.0, 0.0);
         } else {
-            self.joystick_deflection = (dx, dy);
+            self.joystick_deflection = (dx as f32, dy as f32);
         }
     }
 }
@@ -771,5 +788,56 @@ mod audit_regressions {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].action, "jump");
         assert!(!events[0].pressed);
+    }
+
+    #[test]
+    fn nonfinite_touch_down_releases_reused_button_slot() {
+        let layout = generate_layout(&BindingProfile::defaults(), 800.0, 400.0);
+        let button = layout.button_for_action("jump").unwrap().clone();
+        let x = button.x_dp + button.width_dp / 2.0;
+        let y = button.y_dp + button.height_dp / 2.0;
+        let mut state = TouchState::new(layout);
+
+        state.touch_down(7, x, y);
+        assert!(state.is_pressed("jump"));
+        state.drain_events();
+
+        state.touch_down(7, f32::NAN, y);
+        assert!(!state.is_pressed("jump"));
+        assert_eq!(
+            state.drain_events(),
+            vec![TouchActionEvent {
+                action: "jump".to_string(),
+                pressed: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn nonfinite_joystick_moves_do_not_poison_deflection_and_valid_moves_recover() {
+        let layout = generate_layout(&BindingProfile::defaults(), 800.0, 400.0);
+        let joystick = layout.joystick.clone().unwrap();
+        let mut state = TouchState::new(layout);
+        state.touch_down(3, joystick.center_x_dp, joystick.center_y_dp);
+
+        for invalid_x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            state.touch_move(3, invalid_x, joystick.center_y_dp);
+            let (dx, dy) = state.joystick_deflection();
+            assert!(dx.is_finite() && dy.is_finite());
+            assert!((-1.0..=1.0).contains(&dx));
+            assert!((-1.0..=1.0).contains(&dy));
+            assert!(state.action_values().values().all(|value| value.is_finite()));
+
+            state.touch_move(
+                3,
+                joystick.center_x_dp + joystick.radius_dp * 0.5,
+                joystick.center_y_dp,
+            );
+            let (dx, dy) = state.joystick_deflection();
+            assert!((dx - 0.5).abs() < 0.01);
+            assert!(dy.abs() < 0.01);
+            assert!((state.action_values()["move_right"] - 0.5).abs() < 0.01);
+            state.touch_move(3, joystick.center_x_dp, joystick.center_y_dp);
+        }
     }
 }

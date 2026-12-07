@@ -86,6 +86,21 @@ pub trait CodecPipeline {
     fn close(&mut self);
 }
 
+fn checked_yuv_frame_len(y_plane: usize, uv_plane: usize, interleaved: bool) -> Option<usize> {
+    let chroma_len = if interleaved {
+        uv_plane
+    } else {
+        uv_plane.checked_mul(2)?
+    };
+    y_plane.checked_add(chroma_len)
+}
+
+fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
 /// Convert a YUV420 frame (I420 planar, NV12 semi-planar, or flexible
 /// treated as planar) to tightly packed RGBA, BT.601 limited range.
 /// `stride`/`slice_height` of 0 mean `width`/`height`. Returns an error
@@ -107,7 +122,11 @@ pub fn yuv420_to_rgba(
         return Err(invalid("odd YUV420 dimensions are not supported"));
     }
     let stride = if stride == 0 { width } else { stride };
-    let slice_height = if slice_height == 0 { height } else { slice_height };
+    let slice_height = if slice_height == 0 {
+        height
+    } else {
+        slice_height
+    };
     if stride < width || slice_height < height {
         return Err(invalid("stride/slice-height smaller than the frame"));
     }
@@ -139,15 +158,8 @@ pub fn yuv420_to_rgba(
             )));
         }
     };
-    let needed = if interleaved {
-        y_plane
-            .checked_add(uv_plane)
-            .ok_or_else(|| invalid("frame size overflows"))?
-    } else {
-        y_plane
-            .checked_add(uv_plane * 2)
-            .ok_or_else(|| invalid("frame size overflows"))?
-    };
+    let needed = checked_yuv_frame_len(y_plane, uv_plane, interleaved)
+        .ok_or_else(|| invalid("frame size overflows"))?;
     if yuv.len() < needed {
         return Err(invalid(&format!(
             "short YUV buffer: {} bytes for a {}x{} frame",
@@ -156,12 +168,23 @@ pub fn yuv420_to_rgba(
             height
         )));
     }
-    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    let rgba_len =
+        checked_rgba_len(width, height).ok_or_else(|| invalid("RGBA output size overflows"))?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(rgba_len)
+        .map_err(|_| invalid("RGBA output allocation failed"))?;
+    rgba.resize(rgba_len, 0);
     let u_plane = &yuv[y_plane..y_plane + uv_plane];
     let v_plane = if interleaved {
         &[][..]
     } else {
-        &yuv[y_plane + uv_plane..y_plane + uv_plane * 2]
+        let v_start = y_plane
+            .checked_add(uv_plane)
+            .ok_or_else(|| invalid("chroma offset overflows"))?;
+        let v_end = v_start
+            .checked_add(uv_plane)
+            .ok_or_else(|| invalid("chroma offset overflows"))?;
+        &yuv[v_start..v_end]
     };
     for row in 0..height as usize {
         for col in 0..width as usize {
@@ -903,6 +926,24 @@ mod tests {
         assert!(yuv420_to_rgba(&[0u8; 3], 2, 2, COLOR_FORMAT_YUV420_PLANAR, 2, 2).is_err());
         assert!(yuv420_to_rgba(&[0u8; 6], 0, 2, COLOR_FORMAT_YUV420_PLANAR, 2, 2).is_err());
         assert!(yuv420_to_rgba(&[0u8; 6], 3, 2, COLOR_FORMAT_YUV420_PLANAR, 3, 2).is_err());
+    }
+
+    #[test]
+    fn yuv420_rejects_size_overflow_before_allocation() {
+        assert_eq!(checked_rgba_len(u32::MAX, u32::MAX), None);
+        assert_eq!(checked_yuv_frame_len(0, usize::MAX, false), None);
+        assert_eq!(checked_yuv_frame_len(usize::MAX, 1, false), None);
+        assert!(matches!(
+            yuv420_to_rgba(
+                &[],
+                u32::MAX - 1,
+                u32::MAX - 1,
+                COLOR_FORMAT_YUV420_PLANAR,
+                0,
+                0
+            ),
+            Err(VideoError::Decoder(_))
+        ));
     }
 
     #[test]

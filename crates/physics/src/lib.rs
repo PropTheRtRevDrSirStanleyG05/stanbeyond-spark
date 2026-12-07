@@ -1477,10 +1477,7 @@ impl PhysicsWorld {
                 return false;
             };
             let body = &mut self.world3d.bodies[handle];
-            body.set_translation(
-                r3::Vector::new(position.x, position.y, position.z),
-                true,
-            );
+            body.set_translation(r3::Vector::new(position.x, position.y, position.z), true);
             body.set_linvel(r3::Vector::ZERO, true);
         }
         true
@@ -1777,9 +1774,12 @@ impl PhysicsWorld {
         if !max_distance.is_finite() || max_distance <= 0.0 {
             return None;
         }
-        let dir_len =
-            (direction.x * direction.x + direction.y * direction.y + direction.z * direction.z)
-                .sqrt();
+        // Convert before taking the norm: squaring large but finite
+        // f32 components can overflow and collapse the normalized ray
+        // to zero. f64 has ample range for every finite f32 input.
+        let dir_len = (direction.x as f64)
+            .hypot(direction.y as f64)
+            .hypot(direction.z as f64);
         if dir_len < 1e-9 {
             return None;
         }
@@ -1800,9 +1800,9 @@ impl PhysicsWorld {
         let ray = r3::Ray::new(
             r3::Vector::new(origin.x, origin.y, origin.z),
             r3::Vector::new(
-                direction.x / dir_len,
-                direction.y / dir_len,
-                direction.z / dir_len,
+                (direction.x as f64 / dir_len) as f32,
+                (direction.y as f64 / dir_len) as f32,
+                (direction.z as f64 / dir_len) as f32,
             ),
         );
         let (handle, hit) = query.cast_ray_and_get_normal(&ray, max_distance, true)?;
@@ -2684,7 +2684,12 @@ impl PhysicsWorld {
 /// `PhysicsProps.mass_kg`. Falls back to density 1.0 for degenerate input.
 fn density_for(mass_kg: f32, volume: f32) -> f32 {
     if mass_kg > 0.0 && volume > 0.0 && volume.is_finite() {
-        (mass_kg / volume).clamp(0.001, 1.0e6)
+        let density = mass_kg / volume;
+        if density.is_finite() && density > 0.0 {
+            density
+        } else {
+            1.0
+        }
     } else {
         1.0
     }
@@ -3799,8 +3804,14 @@ mod tests {
         assert_eq!(w.body_count(), 3);
         assert!(w.remove_body("box"));
         assert_eq!(w.body_count(), 2);
-        assert!(w.position_of("box2d").is_some(), "last record survived the swap");
-        assert!(w.position_of("ground").is_some(), "first record survived the swap");
+        assert!(
+            w.position_of("box2d").is_some(),
+            "last record survived the swap"
+        );
+        assert!(
+            w.position_of("ground").is_some(),
+            "first record survived the swap"
+        );
         assert!(w.remove_body("box2d"));
         assert_eq!(w.body_count(), 1);
         assert!(w.set_linear_velocity("ground", Vec3::zero()) == false);
@@ -3919,6 +3930,28 @@ mod tests {
             "fixed ground mass={mg} (expected +INFINITY)"
         );
         assert_eq!(w.mass("nope"), None);
+    }
+
+    #[test]
+    fn configured_mass_is_preserved_for_small_and_large_box_scales() {
+        let mut large = falling_box_3d();
+        large.id = "large".into();
+        large.scale = Vec3::new(100.0, 100.0, 100.0);
+        large.physics.mass_kg = 2.0;
+
+        let mut small = falling_box_3d();
+        small.id = "small".into();
+        small.scale = Vec3::new(0.01, 0.01, 0.01);
+        small.physics.mass_kg = 2.0;
+
+        let world = PhysicsWorld::from_scene(&scene_with(vec![large, small]));
+        for id in ["large", "small"] {
+            let actual = world.mass(id).expect("dynamic body mass");
+            assert!(
+                (actual - 2.0).abs() < 0.01,
+                "{id} simulated mass={actual}, expected configured mass 2 kg"
+            );
+        }
     }
 
     #[test]
@@ -4192,14 +4225,30 @@ mod tests {
                 None,
             )
             .expect("downward ray hits the box");
-        assert!((hit.distance - 4.5).abs() < 0.01, "hit distance={}", hit.distance);
-        assert!((hit.point.y - 5.5).abs() < 0.01, "hit point={:?}", hit.point);
         assert!(
-            hit.normal.y > 0.9,
-            "hit normal points up: {:?}",
-            hit.normal
+            (hit.distance - 4.5).abs() < 0.01,
+            "hit distance={}",
+            hit.distance
         );
+        assert!(
+            (hit.point.y - 5.5).abs() < 0.01,
+            "hit point={:?}",
+            hit.point
+        );
+        assert!(hit.normal.y > 0.9, "hit normal points up: {:?}", hit.normal);
         assert_eq!(hit.object_id.as_deref(), Some("box"));
+        // Finite f32 directions can still overflow a squared f32 norm;
+        // normalization must preserve their direction and hit distance.
+        let huge_hit = w
+            .cast_ray_3d(
+                Vec3::new(0.0, 10.0, 0.0),
+                Vec3::new(0.0, -f32::MAX, 0.0),
+                100.0,
+                None,
+            )
+            .expect("a very large finite downward direction still hits the box");
+        assert!((huge_hit.distance - hit.distance).abs() < 0.01);
+        assert_eq!(huge_hit.object_id.as_deref(), Some("box"));
         // Excluding the box, the same ray reaches the ground.
         let hit2 = w
             .cast_ray_3d(
@@ -4209,14 +4258,23 @@ mod tests {
                 Some("box"),
             )
             .expect("ray excluding the box hits the ground");
-        assert!((hit2.distance - 10.0).abs() < 0.01, "hit2 distance={}", hit2.distance);
+        assert!(
+            (hit2.distance - 10.0).abs() < 0.01,
+            "hit2 distance={}",
+            hit2.distance
+        );
         assert_eq!(hit2.object_id.as_deref(), Some("ground"));
         // Open sky beside the box: the ground is still there (20 m
         // wide), so a ray at x=9 hits it; a ray from below the ground
         // pointing down finds nothing.
         assert_eq!(w.ground_height_at(9.0, 0.0, 10.0, None), Some(0.0));
         assert_eq!(
-            w.cast_ray_3d(Vec3::new(0.0, -5.0, 0.0), Vec3::new(0.0, -1.0, 0.0), 10.0, None),
+            w.cast_ray_3d(
+                Vec3::new(0.0, -5.0, 0.0),
+                Vec3::new(0.0, -1.0, 0.0),
+                10.0,
+                None
+            ),
             None
         );
         // Bad inputs return None, never panic.

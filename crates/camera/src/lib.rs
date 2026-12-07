@@ -244,29 +244,70 @@ impl Camera {
         if !self.time.is_finite() {
             self.time = 0.0;
         }
+        // Camera fields are public and can be changed by editor controls or
+        // runtime code without going through a validating constructor.
+        if !self.position.0.is_finite() {
+            self.position.0 = 0.0;
+        }
+        if !self.position.1.is_finite() {
+            self.position.1 = 0.0;
+        }
+        if !self.zoom.is_finite() {
+            self.zoom = 1.0;
+        }
+        if !self.zoom_target.is_finite() {
+            self.zoom_target = self.zoom;
+        }
         // Follow.
         if matches!(self.mode, CameraMode::Follow | CameraMode::Zoom) {
-            if let Some((tx, ty)) = target {
-                let k = if dt > 0.0 {
-                    1.0 - (-self.smoothing * dt).exp()
+            if let Some((tx, ty)) = target.filter(|(x, y)| x.is_finite() && y.is_finite()) {
+                let smoothing = if self.smoothing.is_finite() {
+                    self.smoothing.max(0.0)
                 } else {
                     0.0
                 };
-                self.position.0 += (tx - self.position.0) * k;
-                self.position.1 += (ty - self.position.1) * k;
+                let k = if dt > 0.0 {
+                    1.0 - (-smoothing * dt).exp()
+                } else {
+                    0.0
+                };
+                // A convex blend avoids overflowing the intermediate
+                // `(target - position)` for large, opposite-sign values.
+                let keep = 1.0 - k;
+                self.position.0 = self.position.0 * keep + tx * k;
+                self.position.1 = self.position.1 * keep + ty * k;
             }
         }
         // Zoom interpolation (all modes: a Fixed camera can still zoom).
-        let kz = if dt > 0.0 {
-            1.0 - (-self.zoom_speed * dt).exp()
+        let zoom_speed = if self.zoom_speed.is_finite() {
+            self.zoom_speed.max(0.0)
         } else {
             0.0
         };
-        self.zoom += (self.zoom_target - self.zoom) * kz;
+        let kz = if dt > 0.0 {
+            1.0 - (-zoom_speed * dt).exp()
+        } else {
+            0.0
+        };
+        self.zoom = self.zoom * (1.0 - kz) + self.zoom_target * kz;
         // Shake decay.
-        if dt > 0.0 {
-            self.trauma = (self.trauma - self.trauma_decay * dt).max(0.0);
-        }
+        // Negative/non-finite decay is not energy gain. Sanitize trauma even
+        // on a zero-dt update so shake output can never inherit a NaN.
+        let decay = if self.trauma_decay.is_finite() {
+            self.trauma_decay.max(0.0)
+        } else {
+            0.0
+        };
+        let trauma = if self.trauma.is_finite() {
+            self.trauma.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.trauma = if dt > 0.0 {
+            (trauma - decay * dt).clamp(0.0, 1.0)
+        } else {
+            trauma
+        };
         let (sx, sy) = self.shake_offset();
         ViewTransform {
             center_x: self.position.0,
@@ -544,6 +585,73 @@ mod tests {
         assert_eq!(cam.trauma, 0.0);
         let t = cam.update(0.05, None);
         assert_eq!((t.shake_x, t.shake_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn negative_trauma_decay_does_not_increase_trauma() {
+        let mut cam = Camera::new("negative-decay");
+        cam.trauma = 0.5;
+        cam.trauma_decay = -1.0;
+
+        cam.update(1.0, None);
+
+        assert_eq!(cam.trauma, 0.5);
+        assert!((0.0..=1.0).contains(&cam.trauma));
+    }
+
+    #[test]
+    fn non_finite_trauma_is_reset_to_zero_during_update() {
+        let mut cam = Camera::new("nan-trauma");
+        cam.trauma = f32::NAN;
+
+        cam.update(1.0, None);
+
+        assert_eq!(cam.trauma, 0.0);
+    }
+
+    #[test]
+    fn invalid_follow_state_and_targets_cannot_poison_view() {
+        let mut cam = Camera::new("invalid-follow");
+        cam.position = (10.0, -4.0);
+        cam.smoothing = f32::NAN;
+
+        let unchanged = cam.update(1.0, Some((100.0, 50.0)));
+        assert_eq!((unchanged.center_x, unchanged.center_y), (10.0, -4.0));
+        assert!(unchanged.center_x.is_finite() && unchanged.center_y.is_finite());
+
+        cam.smoothing = 5.0;
+        let invalid_target = cam.update(1.0, Some((f32::NAN, f32::INFINITY)));
+        assert_eq!(
+            (invalid_target.center_x, invalid_target.center_y),
+            (10.0, -4.0)
+        );
+
+        cam.position = (f32::NAN, f32::INFINITY);
+        let recovered = cam.update(0.0, None);
+        assert_eq!((recovered.center_x, recovered.center_y), (0.0, 0.0));
+        assert!(recovered.center_x.is_finite() && recovered.center_y.is_finite());
+    }
+
+    #[test]
+    fn invalid_zoom_and_trauma_values_do_not_escape_update() {
+        let mut cam = Camera::new("invalid-zoom");
+        cam.zoom = 1.5;
+        cam.zoom_target = f32::NAN;
+        cam.zoom_speed = f32::INFINITY;
+        cam.trauma = f32::NAN;
+
+        let transform = cam.update(0.5, None);
+
+        assert_eq!(transform.zoom, 1.5);
+        assert_eq!(cam.zoom_target, 1.5);
+        assert_eq!(cam.trauma, 0.0);
+        assert!(transform.zoom.is_finite());
+        assert!(transform.shake_x.is_finite() && transform.shake_y.is_finite());
+
+        cam.zoom_target = 2.0;
+        cam.zoom_speed = 4.0;
+        let recovered = cam.update(0.5, None);
+        assert!(recovered.zoom > 1.5 && recovered.zoom <= 2.0);
     }
 
     #[test]

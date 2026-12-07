@@ -209,17 +209,31 @@ impl<S: AudioSink> VideoAudioSync<S> {
         match player.state {
             super::PlaybackState::Playing => {
                 if self.paused {
-                    self.sink.resume();
-                    self.paused = false;
-                    self.playing = true;
+                    if (player.position_secs - self.last_position).abs()
+                        > AUDIO_SEEK_JUMP_THRESHOLD_SECS
+                        || loop_play != self.last_loop
+                    {
+                        self.sink
+                            .play(track, player.position_secs, volume, loop_play)?;
+                        self.paused = false;
+                        self.playing = true;
+                    } else {
+                        if volume != self.last_volume {
+                            self.sink.set_volume(volume);
+                        }
+                        self.sink.resume();
+                        self.paused = false;
+                        self.playing = true;
+                    }
                 } else if !self.playing {
                     self.sink
                         .play(track, player.position_secs, volume, loop_play)?;
                     self.playing = true;
                 } else if (player.position_secs - self.last_position).abs()
                     > AUDIO_SEEK_JUMP_THRESHOLD_SECS
+                    || loop_play != self.last_loop
                 {
-                    // Seek / loop wrap while playing: restart at the new head.
+                    // Seek, loop wrap, or loop-mode change: restart at the new head.
                     self.sink
                         .play(track, player.position_secs, volume, loop_play)?;
                 } else if volume != self.last_volume {
@@ -521,5 +535,66 @@ mod tests {
         player.step(1.7);
         sync.sync(&player).unwrap();
         assert_eq!(sync.sink.calls[1], "play@0.20 vol=1.00 loop=true");
+    }
+
+    #[test]
+    fn sync_restarts_audio_when_loop_setting_changes() {
+        let mut sync = VideoAudioSync::new(MockAudioSink::default());
+        sync.attach_track(track());
+        let mut player = player();
+        player.play();
+        sync.sync(&player).unwrap();
+        assert_eq!(sync.sink.calls[0], "play@0.00 vol=1.00 loop=false");
+
+        player.asset.loop_video = true;
+        sync.sync(&player).unwrap();
+        assert_eq!(sync.sink.calls[1], "play@0.00 vol=1.00 loop=true");
+
+        player.asset.loop_video = false;
+        sync.sync(&player).unwrap();
+        assert_eq!(sync.sink.calls[2], "play@0.00 vol=1.00 loop=false");
+    }
+
+    #[test]
+    fn sync_repositions_audio_after_seek_while_paused() {
+        let mut sync = VideoAudioSync::new(MockAudioSink::default());
+        sync.attach_track(track());
+        let mut player = player();
+        player.play();
+        sync.sync(&player).unwrap();
+        player.step(1.0);
+        sync.sync(&player).unwrap();
+
+        player.pause();
+        sync.sync(&player).unwrap();
+        player.seek(5.0);
+        assert_eq!(player.state, PlaybackState::Paused);
+        sync.sync(&player).unwrap();
+        player.play();
+        sync.sync(&player).unwrap();
+
+        assert_eq!(
+            sync.sink.calls[3], "play@5.00 vol=1.00 loop=false",
+            "resuming after a paused seek must restart audio at the new playhead"
+        );
+    }
+
+    #[test]
+    fn sync_applies_volume_change_made_while_paused_before_resume() {
+        let mut sync = VideoAudioSync::new(MockAudioSink::default());
+        sync.attach_track(track());
+        let mut player = player();
+        player.play();
+        sync.sync(&player).unwrap();
+
+        player.pause();
+        sync.sync(&player).unwrap();
+        player.set_volume(0.25);
+        sync.sync(&player).unwrap();
+        player.play();
+        sync.sync(&player).unwrap();
+
+        assert_eq!(sync.sink.calls[2], "volume=0.25");
+        assert_eq!(sync.sink.calls[3], "resume");
     }
 }

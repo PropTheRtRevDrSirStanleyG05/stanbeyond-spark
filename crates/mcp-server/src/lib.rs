@@ -3938,6 +3938,35 @@ mod tests {
     }
 
     #[test]
+    fn mod_scan_recognizes_uppercase_windows_dll_extension() {
+        let root = tmp_dir("native-uppercase-dll");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("fx_pack.DLL"), b"native plugin placeholder").unwrap();
+        std::fs::write(
+            root.join("fx_pack.manifest.json"),
+            r#"{
+                "name": "Native FX Pack", "version": "0.3.0",
+                "engine_version": "0.1.0", "kind": "mod", "source": "native",
+                "entry_point": "stanbeyond_register", "library": "fx_pack.DLL",
+                "permissions": ["filesystem.read"],
+                "description": "Native effects plugin."
+            }"#,
+        )
+        .unwrap();
+
+        let (entries, errors) = crate::mods::scan_mod_dirs(&[root]);
+        assert!(errors.is_empty(), "scan errors: {errors:?}");
+        assert_eq!(entries.len(), 1, "entries: {entries:?}");
+        let native = entries
+            .iter()
+            .find(|entry| entry.path.ends_with("fx_pack.DLL"))
+            .expect("uppercase Windows DLL should be detected as a native plugin");
+        assert_eq!(native.manifest.name, "Native FX Pack");
+        assert!(native.manifest.requires_opt_in());
+        assert!(!native.manifest.enabled);
+    }
+
+    #[test]
     fn mods_list_detects_mods_and_reports_native_disabled() {
         let state = fresh();
         let root = mod_fixture_root("list");

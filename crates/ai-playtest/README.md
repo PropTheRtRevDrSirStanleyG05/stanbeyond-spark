@@ -93,6 +93,8 @@ modified). Tools used: `read_scene`, `run_play_test`, `move_object`,
   damage reducing health to 0), damage (one hit's magnitude),
   kill and fall — and where the host play loop calls `record_*` —
   is specified in `src/driver.rs` (the `record_*` call-site spec).
+  The underlying counters are cumulative, but each report subtracts the
+  first snapshot so earlier play is not attributed to the current run.
   Counters are 0 only when the play loop recorded nothing (e.g. the
   standalone simulated play test). Difficulty verdicts from a live
   session can therefore rest on real deaths, including `TooHard`.

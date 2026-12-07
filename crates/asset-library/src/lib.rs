@@ -415,6 +415,15 @@ fn cached_file_exists(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+fn https_authority(url: &str) -> Option<&str> {
+    let scheme = url.get(..8)?;
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    url.get(8..)
+        .and_then(|rest| rest.split(|c| c == '/' || c == '?' || c == '#').next())
+}
+
 /// Download one catalogue entry into `cache_dir` (created if needed)
 /// and return the local path. A file already in the cache is reused
 /// without re-downloading. Direct-file entries are fetched with the
@@ -427,13 +436,9 @@ pub fn download(entry: &AssetEntry, cache_dir: &Path) -> Result<PathBuf, AssetEr
             page_url: entry.source_url.clone(),
         });
     }
-    let https_authority = entry
-        .download_url
-        .strip_prefix("https://")
-        .and_then(|rest| rest.split(|c| c == '/' || c == '?' || c == '#').next())
-        .unwrap_or_default();
-    if https_authority.is_empty()
-        || https_authority.contains('@')
+    let authority = https_authority(&entry.download_url).unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
         || entry.download_url.chars().any(char::is_whitespace)
     {
         return Err(AssetError::InvalidDownloadUrl(entry.download_url.clone()));
@@ -842,6 +847,28 @@ mod tests {
 #[cfg(test)]
 mod audit_regressions {
     use super::*;
+
+    #[test]
+    fn https_scheme_is_ascii_case_insensitive_and_other_schemes_are_rejected() {
+        for url in [
+            "https://example.test/asset.glb",
+            "HTTPS://example.test/asset.glb",
+            "HtTpS://example.test/asset.glb",
+        ] {
+            assert_eq!(https_authority(url), Some("example.test"), "{url}");
+        }
+        for url in [
+            "http://example.test/asset.glb",
+            "ftp://example.test/asset.glb",
+            "file:///tmp/asset.glb",
+        ] {
+            assert!(https_authority(url).is_none(), "{url}");
+        }
+        assert_eq!(https_authority("https:///asset.glb"), Some(""));
+        assert!(https_authority("https://user@example.test/asset.glb")
+            .unwrap()
+            .contains('@'));
+    }
 
     #[test]
     fn direct_download_rejects_file_urls() {

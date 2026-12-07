@@ -40,10 +40,12 @@
 //! .child(crate::panels::build_presets::render_build_presets_panel(cx, &self.editor.build_presets_panel))
 //! ```
 
-use crate::panels::{Panel, PanelAction, PanelRow};
 #[cfg(feature = "gpui")]
 use crate::panels::render_panel;
-use build_presets::{apply, preset_for_target, BuildPreset, ExportTarget, FrameGenMode, LightingTier, QualityMode};
+use crate::panels::{Panel, PanelAction, PanelRow};
+use build_presets::{
+    apply, preset_for_target, BuildPreset, ExportTarget, FrameGenMode, LightingTier, QualityMode,
+};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -386,7 +388,10 @@ mod tests {
         assert_eq!(panel.resolved_preset().target_fps, 30);
         panel.apply(PanelAction::Cycle("target".into())); // html
         assert_eq!(panel.resolved_preset().name, "Web Balanced");
-        assert_eq!(panel.resolved_preset().lighting_tier, LightingTier::RtShadowsReflections);
+        assert_eq!(
+            panel.resolved_preset().lighting_tier,
+            LightingTier::RtShadowsReflections
+        );
     }
 
     #[test]
@@ -422,7 +427,7 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json["name"], "Mobile Low");
         assert_eq!(json["target_fps"], 30);
-        assert_eq!(json["lighting_tier"], "rt_shadows_reflections");
+        assert_eq!(json["lighting_tier"], "ray_traced_shadows_reflections");
         assert_eq!(json["target"], "apk");
         // And the file round-trips to the exact resolved preset —
         // the same struct the preset_json example prints.

@@ -53,7 +53,8 @@ pub struct EmitterParams {
     pub color_start: [f32; 4],
     /// RGBA colour at death; colour lerps start -> end over life.
     pub color_end: [f32; 4],
-    /// Shape extent: radius for Circle/Sphere/Cone, half-extents for Box.
+    /// Shape extent: radius for Circle/Sphere, [base radius, height] for
+    /// Cone, and half-extents for Box.
     pub extent: [f32; 3],
     /// Looping emitter (false = one-shot burst, stops after `burst_count`).
     pub looping: bool,
@@ -263,8 +264,13 @@ impl Emitter {
             ],
             EmitterShape::Cone => {
                 let a = self.rng.f32() * std::f32::consts::TAU;
-                let r = self.rng.f32().sqrt() * extent[0];
-                [a.cos() * r, 0.0, a.sin() * r]
+                // Uniform volume sampling: y is distributed by cbrt(u),
+                // then the disk radius scales linearly from the apex.
+                let height = extent[1];
+                let y = self.rng.f32().cbrt() * height;
+                let radial_scale = if height == 0.0 { 1.0 } else { y / height };
+                let r = self.rng.f32().sqrt() * extent[0] * radial_scale;
+                [a.cos() * r, y, a.sin() * r]
             }
         };
         let dir = self.spread_direction();
@@ -483,6 +489,31 @@ mod tests {
             let r =
                 (pt.position[0].powi(2) + pt.position[1].powi(2) + pt.position[2].powi(2)).sqrt();
             assert!(r <= 1.5 + 1e-6, "sphere spawn outside radius: {r}");
+        }
+    }
+
+    #[test]
+    fn cone_spawn_positions_respect_base_radius_and_height() {
+        let mut p = test_params();
+        p.shape = EmitterShape::Cone;
+        p.extent = [2.0, 3.0, 0.0];
+        p.rate_per_sec = 500.0;
+        let mut e = Emitter::new(p);
+        e.step(1.0);
+
+        assert_eq!(e.alive(), 500);
+        assert!(e
+            .particles
+            .iter()
+            .any(|particle| particle.position[1] > 0.0));
+        for particle in &e.particles {
+            let [x, y, z] = particle.position;
+            let radius = (x * x + z * z).sqrt();
+            assert!((0.0..=3.0).contains(&y), "cone height out of bounds: {y}");
+            assert!(
+                radius <= 2.0 * (y / 3.0) + 1e-5,
+                "outside cone: {particle:?}"
+            );
         }
     }
 

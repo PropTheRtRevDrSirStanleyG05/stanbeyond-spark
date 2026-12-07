@@ -55,6 +55,7 @@
 //! 698 KB) — it needs no downloader, and none is built for it.
 
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// HTTP timeout for the runtime download (7–8 MB files).
@@ -170,7 +171,9 @@ pub enum DlssDownloadError {
     Network(String),
     /// The server answered with a non-2xx status.
     HttpStatus(u16),
-    /// The response is over the byte cap.
+    /// The response is over the byte cap; the value is its
+    /// declared size or the number of bytes observed (a lower
+    /// bound when the body read was capped).
     TooLarge(u64),
     /// The downloaded bytes are not the expected size.
     SizeMismatch { expected: u64, actual: u64 },
@@ -197,7 +200,7 @@ impl std::fmt::Display for DlssDownloadError {
             ),
             DlssDownloadError::TooLarge(size) => write!(
                 f,
-                "DLSS runtime download failed: the response is {size} bytes, over the {DLSS_DOWNLOAD_MAX_BYTES}-byte cap — refusing to read it."
+                "DLSS runtime download failed: the response exceeds the {DLSS_DOWNLOAD_MAX_BYTES}-byte cap ({size} bytes declared or observed) — refusing to read it."
             ),
             DlssDownloadError::SizeMismatch { expected, actual } => write!(
                 f,
@@ -539,10 +542,21 @@ pub trait DlssFetcher {
 
 /// The production fetcher: a `reqwest` blocking client with a
 /// timeout, the engine user-agent, a non-2xx check, and a
-/// content-length cap — the same shape as the GLB downloader
-/// (`crates/glb-tab`), which already uses this feature set.
+/// bounded body read. Content-Length is checked early when
+/// available, but is not trusted as the only size limit.
 #[cfg(not(target_family = "wasm"))]
 pub struct ReqwestFetcher;
+
+/// Read at most `max_bytes + 1`: the extra byte distinguishes a
+/// body exactly at the limit from one that exceeds it, while
+/// keeping chunked or dishonest-length responses bounded too.
+fn read_bounded_body<R: Read>(reader: R, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
 
 #[cfg(not(target_family = "wasm"))]
 impl DlssFetcher for ReqwestFetcher {
@@ -565,13 +579,12 @@ impl DlssFetcher for ReqwestFetcher {
                 return Err(DlssDownloadError::TooLarge(len));
             }
         }
-        let bytes = resp
-            .bytes()
+        let bytes = read_bounded_body(resp, max_bytes)
             .map_err(|e| DlssDownloadError::Network(e.to_string()))?;
         if bytes.len() as u64 > max_bytes {
             return Err(DlssDownloadError::TooLarge(bytes.len() as u64));
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 }
 
@@ -670,6 +683,17 @@ pub fn download_runtime_default() -> Result<PathBuf, DlssDownloadError> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn bounded_body_read_stops_after_one_byte_over_limit() {
+        let body = std::io::Cursor::new(b"abcdef");
+        let bytes = read_bounded_body(body, 4).expect("read bounded body");
+        assert_eq!(bytes, b"abcde");
+
+        let body = std::io::Cursor::new(b"abcd");
+        let bytes = read_bounded_body(body, 4).expect("read body at limit");
+        assert_eq!(bytes, b"abcd");
+    }
 
     /// Unique scratch dir per test (no `tempfile` in
     /// dev-dependencies; the counter keeps parallel tests

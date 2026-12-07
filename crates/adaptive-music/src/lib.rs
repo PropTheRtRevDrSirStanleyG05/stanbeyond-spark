@@ -283,7 +283,7 @@ impl Mixer {
                     0.0
                 };
                 self.fade_times.insert(*kind, fade);
-                if (target - current).abs() > 1e-4 {
+                if target != current {
                     longest = longest.max(fade);
                 }
             }
@@ -378,6 +378,29 @@ mod tests {
         assert!((out.volumes[&LayerKind::Drums] - 0.8).abs() < 0.01);
         assert!((out.volumes[&LayerKind::Ambience]).abs() < 0.01);
         assert_eq!(out.crossfade_progress, 1.0);
+    }
+
+    #[test]
+    fn small_nonzero_crossfade_delta_still_tracks_progress() {
+        let set = MusicSet {
+            name: "tiny fade".into(),
+            layers: vec![Layer {
+                kind: LayerKind::Drums,
+                states: vec![GameplayState::Explore],
+                target_volume: 0.00005,
+                crossfade_seconds: 1.0,
+            }],
+        };
+        let mut mixer = Mixer::new(set).unwrap();
+
+        let halfway = mixer.update(GameplayState::Explore, 0.25);
+        let volume = halfway.volumes[&LayerKind::Drums];
+        assert!((volume - 0.0000125).abs() < 1e-8);
+        assert!((halfway.crossfade_progress - 0.25).abs() < 1e-6);
+
+        let settled = mixer.update(GameplayState::Explore, 0.75);
+        assert!((settled.volumes[&LayerKind::Drums] - 0.00005).abs() < 1e-8);
+        assert_eq!(settled.crossfade_progress, 1.0);
     }
 
     #[test]

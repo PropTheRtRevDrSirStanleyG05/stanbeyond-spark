@@ -576,6 +576,8 @@ pub fn sway_offset(wind: &Wind, instance: &Instance, time_secs: f32) -> [f32; 2]
         || !instance.sway_phase.is_finite()
         || !time_secs.is_finite()
         || !wind.max_sway().is_finite()
+        || wind.strength < 0.0
+        || wind.gust_strength < 0.0
     {
         return [0.0, 0.0];
     }
@@ -996,6 +998,43 @@ mod tests {
         for inst in &list {
             assert_eq!(sway_offset(&calm, inst, 42.0), [0.0, 0.0]);
         }
+    }
+
+    #[test]
+    fn sway_offset_fails_closed_for_negative_public_amplitudes() {
+        let negative_base = Wind {
+            direction: [1.0, 0.0],
+            strength: -1.0,
+            gust_strength: 1.5,
+            gust_frequency: 1.0,
+            gust_wave_number: 0.0,
+        };
+        let base_instance = Instance {
+            position: [0.0; 3],
+            scale: 1.0,
+            rotation_y: 0.0,
+            sway_phase: 0.0,
+        };
+        assert!(negative_base.max_sway() > 0.0);
+        assert_eq!(
+            sway_offset(&negative_base, &base_instance, std::f32::consts::FRAC_PI_2),
+            [0.0, 0.0]
+        );
+
+        let negative_gust = Wind {
+            strength: 1.5,
+            gust_strength: -1.0,
+            ..negative_base
+        };
+        let gust_instance = Instance {
+            sway_phase: -std::f32::consts::FRAC_PI_2,
+            ..base_instance
+        };
+        assert!(negative_gust.max_sway() > 0.0);
+        assert_eq!(
+            sway_offset(&negative_gust, &gust_instance, std::f32::consts::FRAC_PI_2),
+            [0.0, 0.0]
+        );
     }
 
     #[test]

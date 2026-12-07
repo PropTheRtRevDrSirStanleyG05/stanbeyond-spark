@@ -69,9 +69,13 @@ use wasmtime::{
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::WasiCtxBuilder;
 
-use crate::engine::{apply_property_value, parse_kind, read_property_value, PropValue, Shared};
+use crate::engine::{
+    apply_property_value, finite_vec3, parse_kind, read_property_value, PropValue, Shared,
+};
 use crate::ScriptError;
-use engine_core::{GameObject, Light, ObjectKind, Vec3};
+#[cfg(test)]
+use engine_core::Vec3;
+use engine_core::{GameObject, Light, ObjectKind};
 
 /// Fuel budget per plugin call (load/`on_start`/each `call_wasm`).
 /// Generous for a mod's startup code; an infinite loop still traps
@@ -231,7 +235,7 @@ fn write_guest_bytes(caller: &mut Caller<'_, WasmHost>, ptr: i32, bytes: &[u8]) 
 }
 
 /// Create an object the same way Lua's `create_object` does.
-/// Returns the 0-based object index, or -1 for an unknown kind or exhausted IDs.
+/// Returns the 0-based object index, or -1 for an unknown kind, invalid coordinates, or exhausted IDs.
 fn host_create_object(
     shared: &Arc<Mutex<Shared>>,
     name: &str,
@@ -244,6 +248,9 @@ fn host_create_object(
         Ok(k) => k,
         Err(_) => return -1,
     };
+    let Some(position) = finite_vec3(x, y, z) else {
+        return -1;
+    };
     let mut s = shared.lock().unwrap();
     let Some(id) = s.allocate_object_id() else {
         return -1;
@@ -251,7 +258,7 @@ fn host_create_object(
     let mut obj = GameObject::sprite_2d(&id, name, "");
     obj.kind = kind;
     obj.asset = None;
-    obj.position = Vec3::new(x as f32, y as f32, z as f32);
+    obj.position = position;
     if kind == ObjectKind::Sprite2d {
         obj.position.z = 0.0;
     }
@@ -260,6 +267,20 @@ fn host_create_object(
     }
     s.scene.objects.push(obj);
     (s.scene.objects.len() - 1) as i32
+}
+
+fn host_move_object(shared: &Arc<Mutex<Shared>>, index: i32, x: f64, y: f64, z: f64) -> i32 {
+    let Some(position) = finite_vec3(x, y, z) else {
+        return 0;
+    };
+    let mut s = shared.lock().unwrap();
+    match s.scene.objects.get_mut(index as usize) {
+        Some(obj) => {
+            obj.position = position;
+            1
+        }
+        None => 0,
+    }
 }
 
 fn register_env_functions(linker: &mut Linker<WasmHost>) -> Result<(), ScriptError> {
@@ -290,14 +311,7 @@ fn register_env_functions(linker: &mut Linker<WasmHost>) -> Result<(), ScriptErr
         "env",
         "move_object",
         |caller: Caller<'_, WasmHost>, index: i32, x: f64, y: f64, z: f64| -> i32 {
-            let mut s = caller.data().scene.lock().unwrap();
-            match s.scene.objects.get_mut(index as usize) {
-                Some(obj) => {
-                    obj.position = Vec3::new(x as f32, y as f32, z as f32);
-                    1
-                }
-                None => 0,
-            }
+            host_move_object(&caller.data().scene, index, x, y, z)
         },
     )?;
 
@@ -451,7 +465,7 @@ fn register_env_functions(linker: &mut Linker<WasmHost>) -> Result<(), ScriptErr
         "log",
         |mut caller: Caller<'_, WasmHost>, ptr: i32, len: i32| {
             if let Some(msg) = read_guest_str(&mut caller, ptr, len) {
-                caller.data().scene.lock().unwrap().logs.push(msg);
+                caller.data().scene.lock().unwrap().push_log(msg);
             }
         },
     )?;
@@ -635,7 +649,8 @@ mod tests {
         let shared = Arc::new(Mutex::new(Shared {
             scene,
             next_id: None,
-            logs: Vec::new(),
+            logs: Default::default(),
+            log_bytes: 0,
             draw_commands: Vec::new(),
             controls: input::InputMap::default(),
         }));
@@ -650,13 +665,62 @@ mod tests {
     }
 
     #[test]
+    fn wasm_host_rejects_non_finite_or_unrepresentable_coordinates() {
+        let shared = Arc::new(Mutex::new(Shared {
+            scene: crate::engine::empty_scene(),
+            next_id: Some(1),
+            logs: Default::default(),
+            log_bytes: 0,
+            draw_commands: Vec::new(),
+            controls: input::InputMap::default(),
+        }));
+
+        assert_eq!(
+            host_create_object(&shared, "bad-nan", "box", f64::NAN, 0.0, 0.0),
+            -1
+        );
+        assert_eq!(
+            host_create_object(&shared, "bad-infinity", "box", 0.0, f64::INFINITY, 0.0),
+            -1
+        );
+        assert_eq!(
+            host_create_object(&shared, "bad-range", "box", f64::MAX, 0.0, 0.0),
+            -1
+        );
+        assert!(shared.lock().unwrap().scene.objects.is_empty());
+
+        assert_eq!(
+            host_create_object(&shared, "valid", "box", 1.0, 2.0, 3.0),
+            0
+        );
+        let original = Vec3::new(1.0, 2.0, 3.0);
+        assert_eq!(
+            host_move_object(&shared, 0, f64::NAN, 0.0, 0.0),
+            0,
+            "invalid move returns the documented failure sentinel"
+        );
+        assert_eq!(host_move_object(&shared, 0, 0.0, f64::INFINITY, 0.0), 0);
+        assert_eq!(
+            shared.lock().unwrap().scene.objects[0].position,
+            original,
+            "failed moves leave the object unchanged"
+        );
+        assert_eq!(host_move_object(&shared, 0, 4.0, 5.0, 6.0), 1);
+        assert_eq!(
+            shared.lock().unwrap().scene.objects[0].position,
+            Vec3::new(4.0, 5.0, 6.0)
+        );
+    }
+
+    #[test]
     fn wasm_infinite_loop_traps_on_fuel() {
         let wat = r#"(module (memory (export "memory") 1)
           (func (export "on_start") (loop $l (br $l))))"#;
         let shared = Arc::new(Mutex::new(Shared {
             scene: crate::engine::empty_scene(),
             next_id: Some(1),
-            logs: Vec::new(),
+            logs: Default::default(),
+            log_bytes: 0,
             draw_commands: Vec::new(),
             controls: input::InputMap::default(),
         }));
@@ -737,5 +801,28 @@ mod tests {
         engine.load_wasm("bad-kind", &wasm_bytes(wat)).unwrap();
         assert_eq!(engine.logs(), vec!["bad kind -> -1"]);
         assert!(engine.scene().objects.is_empty());
+    }
+
+    #[test]
+    fn wasm_log_output_uses_the_shared_entry_cap() {
+        let wat = r#"(module
+          (import "env" "log" (func $log (param i32 i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "wasm log")
+          (func (export "on_start")
+            (local $i i32)
+            (loop $again
+              (call $log (i32.const 0) (i32.const 8))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $again (i32.lt_u (local.get $i) (i32.const 1030)))))
+        )"#;
+        let engine = test_engine();
+        engine.load_wasm("log-flood", &wasm_bytes(wat)).unwrap();
+
+        let logs = engine.logs();
+        assert_eq!(logs.len(), crate::engine::MAX_CAPTURED_LOG_ENTRIES);
+        assert!(logs.iter().all(|line| line == "wasm log"));
+        let bytes: usize = logs.iter().map(String::len).sum();
+        assert!(bytes <= crate::engine::MAX_CAPTURED_LOG_BYTES);
     }
 }

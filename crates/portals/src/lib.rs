@@ -359,12 +359,29 @@ pub fn traverse(
             };
             // Rebase: offset from the crossed portal, rotated by the
             // yaw difference between the two sides of the doorway.
-            // Reduce before subtracting: both inputs may be finite yet
-            // their direct f32 difference can overflow to infinity.
+            // Use f64 intermediates because finite f32 inputs can produce
+            // an overflowing f32 difference before the final mapping.
             let yaw_delta = (target.yaw_deg.rem_euclid(360.0) - portal.yaw_deg.rem_euclid(360.0))
                 .rem_euclid(360.0);
-            let offset = new_pos.sub(&portal.position).rotate_y(yaw_delta);
-            out.position = target.position.add(&offset);
+            let yaw_radians = (yaw_delta as f64).to_radians();
+            let (sin_yaw, cos_yaw) = yaw_radians.sin_cos();
+            let offset_x = new_pos.x as f64 - portal.position.x as f64;
+            let offset_y = new_pos.y as f64 - portal.position.y as f64;
+            let offset_z = new_pos.z as f64 - portal.position.z as f64;
+            let mapped = [
+                target.position.x as f64 + offset_x * cos_yaw + offset_z * sin_yaw,
+                target.position.y as f64 + offset_y,
+                target.position.z as f64 - offset_x * sin_yaw + offset_z * cos_yaw,
+            ];
+            let max_f32 = f32::MAX as f64;
+            if mapped
+                .iter()
+                .any(|component| !component.is_finite() || component.abs() > max_f32)
+            {
+                // Reject this traversal rather than returning an invalid pose.
+                continue;
+            }
+            out.position = Vec3::new(mapped[0] as f32, mapped[1] as f32, mapped[2] as f32);
             out.yaw_deg = (player.yaw_deg.rem_euclid(360.0) + yaw_delta).rem_euclid(360.0);
             out.cell = target.from_cell.clone();
             // Deliberately NOT setting loading_screen_requested.
@@ -890,6 +907,49 @@ mod tests {
         let (after, crossing) = traverse(&player, &prev, &new, &[pair]);
         assert_eq!(after.cell, "tavern");
         assert_eq!(crossing.unwrap().portal_id, "extreme");
+    }
+
+    #[test]
+    fn rebase_handles_finite_extreme_coordinates_without_overflow() {
+        let pair = PortalPair::new(
+            Portal::new(
+                "extreme",
+                "village",
+                "tavern",
+                Vec3::new(-f32::MAX, 0.0, 0.0),
+                90.0,
+                1.0,
+                2.0,
+                "return",
+            )
+            .unwrap(),
+            Portal::new(
+                "return",
+                "tavern",
+                "village",
+                Vec3::new(f32::MAX, 0.0, 0.0),
+                270.0,
+                1.0,
+                2.0,
+                "extreme",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let prev = Vec3::new(-f32::MAX, 0.0, 0.0);
+        let new = Vec3::new(f32::MAX, 0.0, 0.0);
+        let player = Player::new("village", prev, 0.0);
+
+        let (after, crossing) = traverse(&player, &prev, &new, &[pair]);
+
+        assert!(crossing.is_some());
+        assert_eq!(after.cell, "tavern");
+        assert!(after.position.x.is_finite());
+        assert!(after.position.y.is_finite());
+        assert!(after.position.z.is_finite());
+        assert_eq!(after.position.x, -f32::MAX);
+        assert_eq!(after.position.y, 0.0);
+        assert!(after.position.z.abs() <= f32::MAX * 1.0e-12);
     }
 
     #[test]

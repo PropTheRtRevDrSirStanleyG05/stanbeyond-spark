@@ -163,7 +163,7 @@ pub fn stereo_views(head: &Pose, ipd_m: f32, fov: Fov, render_size: (u32, u32)) 
 /// (NDC depth 0..1, Y-down), column-major `[f32; 16]`.
 ///
 /// With a symmetric 90° FOV, near 0.1, far 100:
-/// `m[0] = m[5] = 1`, `m[10] = -far/(far-near)`,
+/// `m[0] = 1`, `m[5] = -1`, `m[10] = -far/(far-near)`,
 /// `m[11] = -1`, `m[14] = -(far*near)/(far-near)`. A point on
 /// the near plane maps to NDC z = 0 and on the far plane to
 /// z = 1 — both are pinned by tests below.
@@ -171,7 +171,8 @@ pub fn projection_matrix_vulkan(fov: Fov, near: f32, far: f32) -> [f32; 16] {
     debug_assert!(near > 0.0 && far > near, "near must be > 0 and far > near");
     let (tan_left, tan_right, tan_up, tan_down) = fov.tangents();
     let tan_width = tan_right - tan_left;
-    let tan_height = tan_up - tan_down;
+    // Vulkan clip space is Y-down; the OpenXR helper uses down - up.
+    let tan_height = tan_down - tan_up;
     let mut m = [0.0f32; 16];
     m[0] = 2.0 / tan_width;
     m[5] = 2.0 / tan_height;
@@ -212,7 +213,7 @@ mod tests {
         let fov = Fov::symmetric(std::f32::consts::FRAC_PI_4);
         let m = projection_matrix_vulkan(fov, 0.1, 100.0);
         assert!(approx(m[0], 1.0));
-        assert!(approx(m[5], 1.0));
+        assert!(approx(m[5], -1.0));
         assert!(approx(m[8], 0.0));
         assert!(approx(m[9], 0.0));
         assert!(approx(m[10], -100.0 / 99.9));
@@ -242,11 +243,23 @@ mod tests {
             left: -0.5,
             right: 0.9,
             up: 0.7,
-            down: -0.7,
+            down: -0.3,
         };
         let m = projection_matrix_vulkan(fov, 0.1, 100.0);
         assert!(m[8] > 0.0);
         assert!(approx(m[0], 2.0 / (0.9f32.tan() - (-0.5f32).tan())));
+        let tan_up = 0.7f32.tan();
+        let tan_down = (-0.3f32).tan();
+        assert!(approx(m[5], 2.0 / (tan_down - tan_up)));
+        assert!(approx(m[9], (tan_up + tan_down) / (tan_down - tan_up)));
+        let upper = mat4_mul_point(m, [0.0, tan_up, -1.0]);
+        let lower = mat4_mul_point(m, [0.0, tan_down, -1.0]);
+        assert!(
+            approx(upper[1], -1.0),
+            "upper FOV edge maps to {}",
+            upper[1]
+        );
+        assert!(approx(lower[1], 1.0), "lower FOV edge maps to {}", lower[1]);
     }
 
     #[test]
